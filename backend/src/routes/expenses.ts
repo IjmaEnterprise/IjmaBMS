@@ -475,7 +475,90 @@ expenses.get('/balance-sheet', async (c) => {
      ), 0) as total FROM suppliers s`
   ).first<{ total: number }>();
 
-  const purPaidRow = await c.env.DB.prepare('SELECT COALESCE(SUM(paid_amount), 0) as total FROM purchases').first<{ total: number }>();
+  const purAggRow = await c.env.DB.prepare(
+    'SELECT COALESCE(SUM(final_payable), 0) as total_purchased, COALESCE(SUM(paid_amount), 0) as memo_paid FROM purchases'
+  ).first<{ total_purchased: number; memo_paid: number }>();
+  const supDuePaidRow = await c.env.DB.prepare(
+    "SELECT COALESCE(SUM(amount), 0) as total FROM party_payments WHERE party_type = 'supplier' AND payment_type != 'cash_paid'"
+  ).first<{ total: number }>();
+  const supOpeningRow = await c.env.DB.prepare(
+    'SELECT COALESCE(SUM(opening_due), 0) as total FROM suppliers'
+  ).first<{ total: number }>();
+  const { results: supplierRows } = await c.env.DB.prepare(
+    `SELECT
+       s.id,
+       s.name,
+       COALESCE(s.shop, '') as shop,
+       COALESCE(s.phone, '') as phone,
+       ROUND(COALESCE(s.opening_due, 0), 2) as opening_due,
+       COUNT(p.id) as memo_count,
+       ROUND(COALESCE(SUM(p.final_payable), 0), 2) as total_purchased,
+       ROUND(COALESCE(SUM(p.paid_amount), 0), 2) as memo_paid,
+       ROUND(COALESCE((SELECT SUM(amount) FROM party_payments WHERE party_type = 'supplier' AND party_id = s.id AND payment_type != 'cash_paid'), 0), 2) as due_paid
+     FROM suppliers s
+     LEFT JOIN purchases p ON p.supplier_id = s.id
+     GROUP BY s.id`
+  ).all<{
+    id: number;
+    name: string;
+    shop: string;
+    phone: string;
+    opening_due: number;
+    memo_count: number;
+    total_purchased: number;
+    memo_paid: number;
+    due_paid: number;
+  }>();
+  const unlinkedPur = await c.env.DB.prepare(
+    'SELECT COUNT(*) as memo_count, ROUND(COALESCE(SUM(final_payable), 0), 2) as total_purchased, ROUND(COALESCE(SUM(paid_amount), 0), 2) as memo_paid FROM purchases WHERE supplier_id IS NULL'
+  ).first<{ memo_count: number; total_purchased: number; memo_paid: number }>();
+
+  const supplierList = supplierRows
+    .map((r) => {
+      const totalPaid = +(Number(r.memo_paid || 0) + Number(r.due_paid || 0)).toFixed(2);
+      const totalBilled = +(Number(r.opening_due || 0) + Number(r.total_purchased || 0)).toFixed(2);
+      const remainingDue = +(totalBilled - totalPaid).toFixed(2);
+      return {
+        id: r.id,
+        name: r.name,
+        shop: r.shop,
+        phone: r.phone,
+        memo_count: Number(r.memo_count || 0),
+        opening_due: Number(r.opening_due || 0),
+        total_purchased: Number(r.total_purchased || 0),
+        memo_paid: Number(r.memo_paid || 0),
+        due_paid: Number(r.due_paid || 0),
+        total_paid: totalPaid,
+        remaining_due: remainingDue,
+      };
+    })
+    .filter((r) => r.memo_count > 0 || r.opening_due !== 0 || r.total_paid !== 0 || r.remaining_due !== 0)
+    .sort((a, b) => b.remaining_due - a.remaining_due || b.total_purchased - a.total_purchased);
+
+  if (unlinkedPur && Number(unlinkedPur.memo_count || 0) > 0) {
+    const tp = Number(unlinkedPur.total_purchased || 0);
+    const mp = Number(unlinkedPur.memo_paid || 0);
+    supplierList.push({
+      id: 0,
+      name: 'Walk-in / Unassigned Supplier',
+      shop: '',
+      phone: '',
+      memo_count: Number(unlinkedPur.memo_count || 0),
+      opening_due: 0,
+      total_purchased: tp,
+      memo_paid: mp,
+      due_paid: 0,
+      total_paid: mp,
+      remaining_due: +(tp - mp).toFixed(2),
+    });
+  }
+
+  const totalPurchasesBilled = +Number(purAggRow?.total_purchased || 0).toFixed(2);
+  const totalSupplierOpening = +Number(supOpeningRow?.total || 0).toFixed(2);
+  const totalPurchasesPaid = +(Number(purAggRow?.memo_paid || 0) + Number(supDuePaidRow?.total || 0)).toFixed(2);
+  const totalPayablePool = +(totalPurchasesBilled + totalSupplierOpening).toFixed(2);
+  const supplierPaidPct = totalPayablePool > 0 ? Math.min(100, +((totalPurchasesPaid / totalPayablePool) * 100).toFixed(1)) : 0;
+
   const capRow = await c.env.DB.prepare('SELECT COALESCE(SUM(amount), 0) as total FROM capital_entries').first<{ total: number }>();
   const salesProfitRow = await c.env.DB.prepare('SELECT COALESCE(SUM(total_profit), 0) as total FROM sales').first<{ total: number }>();
   const mfsProfitRow = await c.env.DB.prepare('SELECT COALESCE(SUM(commission), 0) as total FROM mobile_transactions').first<{ total: number }>();
@@ -518,10 +601,18 @@ expenses.get('/balance-sheet', async (c) => {
       total_liabilities_equity: +(supplierDue + totalCapital + netProfit - ownerDrawings).toFixed(2),
     },
     fund_utilization: {
-      purchases_paid: +Number(purPaidRow?.total || 0).toFixed(2),
+      purchases_paid: totalPurchasesPaid,
       fixed_assets: +fixedAssets.toFixed(2),
       security_deposits: +securityDeposits.toFixed(2),
       operating_expenses: +operatingExpenses.toFixed(2),
+    },
+    supplier_summary: {
+      opening_due: totalSupplierOpening,
+      total_purchased: totalPurchasesBilled,
+      total_paid: totalPurchasesPaid,
+      remaining_due: +supplierDue.toFixed(2),
+      paid_pct: supplierPaidPct,
+      suppliers: supplierList,
     },
   });
 });

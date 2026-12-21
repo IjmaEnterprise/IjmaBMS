@@ -1,6 +1,21 @@
 import { useEffect, useState } from 'react';
-import { Landmark, Trash2, Printer, Edit2 } from 'lucide-react';
+import { Link } from 'react-router-dom';
+import { Landmark, Trash2, Printer, Edit2, Truck, ArrowRight } from 'lucide-react';
 import { api } from '../api';
+
+interface SupplierPayRow {
+  id: number;
+  name: string;
+  shop: string;
+  phone: string;
+  memo_count: number;
+  opening_due: number;
+  total_purchased: number;
+  memo_paid: number;
+  due_paid: number;
+  total_paid: number;
+  remaining_due: number;
+}
 
 interface CapitalRow {
   id: number;
@@ -34,6 +49,14 @@ interface BalanceSheet {
     security_deposits: number;
     operating_expenses: number;
   };
+  supplier_summary?: {
+    opening_due: number;
+    total_purchased: number;
+    total_paid: number;
+    remaining_due: number;
+    paid_pct: number;
+    suppliers: SupplierPayRow[];
+  };
 }
 
 export default function BalanceSheetPage() {
@@ -42,6 +65,8 @@ export default function BalanceSheetPage() {
   const [accounts, setAccounts] = useState<{ id: number; name: string }[]>([]);
   const [bs, setBs] = useState<BalanceSheet | null>(null);
   const [editingCap, setEditingCap] = useState<CapitalRow | null>(null);
+  const [supFilter, setSupFilter] = useState<'all' | 'due' | 'paid'>('all');
+  const [supSearch, setSupSearch] = useState('');
 
   const [form, setForm] = useState({
     date: new Date().toISOString().slice(0, 10),
@@ -247,7 +272,15 @@ export default function BalanceSheetPage() {
         <div className="bg-white rounded-xl border border-slate-200 p-5 space-y-3 print:hidden">
           <h2 className="text-sm font-bold text-slate-800 uppercase">Where Your Cash Went (Fund Utilization)</h2>
           <div className="grid grid-cols-2 sm:grid-cols-5 gap-4 text-sm">
-            <div className="bg-slate-50 rounded-lg p-3"><span className="text-xs text-slate-500 block">Product Purchases Paid</span><b>৳ {bs.fund_utilization.purchases_paid.toLocaleString()}</b></div>
+            <div className="bg-slate-50 rounded-lg p-3">
+              <span className="text-xs text-slate-500 block">Product Purchases Paid</span>
+              <b>৳ {bs.fund_utilization.purchases_paid.toLocaleString()}</b>
+              {bs.supplier_summary && (
+                <span className="text-[11px] text-rose-600 block mt-0.5">
+                  Due: ৳ {bs.supplier_summary.remaining_due.toLocaleString()}
+                </span>
+              )}
+            </div>
             <div className="bg-slate-50 rounded-lg p-3"><span className="text-xs text-slate-500 block">Fixed Assets (Decor, Table...)</span><b>৳ {bs.fund_utilization.fixed_assets.toLocaleString()}</b></div>
             <div className="bg-slate-50 rounded-lg p-3"><span className="text-xs text-slate-500 block">Security &amp; Advance Rent</span><b>৳ {bs.fund_utilization.security_deposits.toLocaleString()}</b></div>
             <div className="bg-slate-50 rounded-lg p-3"><span className="text-xs text-slate-500 block">Operating Expenses (Rent, Bills)</span><b>৳ {bs.fund_utilization.operating_expenses.toLocaleString()}</b></div>
@@ -255,6 +288,175 @@ export default function BalanceSheetPage() {
           </div>
         </div>
       )}
+
+      {/* Supplier Product Payments & Remaining Due */}
+      {bs?.supplier_summary && (() => {
+        const ss = bs.supplier_summary;
+        const filteredSups = ss.suppliers.filter((s) => {
+          if (supFilter === 'due' && s.remaining_due <= 0) return false;
+          if (supFilter === 'paid' && s.remaining_due > 0) return false;
+          if (supSearch.trim()) {
+            const q = supSearch.toLowerCase();
+            return s.name.toLowerCase().includes(q) || s.shop.toLowerCase().includes(q);
+          }
+          return true;
+        });
+        const dueCount = ss.suppliers.filter((s) => s.remaining_due > 0).length;
+        return (
+          <div className="bg-white rounded-xl border border-slate-200 overflow-hidden">
+            <div className="p-5 border-b border-slate-200 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h2 className="text-sm font-bold text-slate-900 uppercase flex items-center gap-2">
+                    <Truck className="w-4 h-4 text-blue-600" />
+                    Supplier Product Payments &amp; Remaining Due
+                  </h2>
+                  <p className="text-xs text-slate-500">
+                    Total product purchases billed, amount paid to suppliers (memo + due payments), and remaining due
+                  </p>
+                </div>
+                <Link
+                  to="/customers"
+                  className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-medium print:hidden"
+                >
+                  Pay Supplier Due <ArrowRight className="w-3.5 h-3.5" />
+                </Link>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-sm">
+                <div className="rounded-lg bg-slate-50 border border-slate-200 p-3.5">
+                  <div className="text-xs text-slate-500">Total Product Purchased</div>
+                  <div className="text-lg font-bold text-slate-900 mt-0.5">৳ {ss.total_purchased.toLocaleString(undefined, { minimumFractionDigits: 2 })}</div>
+                  {ss.opening_due > 0 && (
+                    <div className="text-[11px] text-slate-500 mt-0.5">+ Opening Due: ৳ {ss.opening_due.toLocaleString()}</div>
+                  )}
+                </div>
+                <div className="rounded-lg bg-emerald-50 border border-emerald-200 p-3.5">
+                  <div className="text-xs text-emerald-700">Paid to Suppliers ({ss.paid_pct}%)</div>
+                  <div className="text-lg font-bold text-emerald-700 mt-0.5">৳ {ss.total_paid.toLocaleString(undefined, { minimumFractionDigits: 2 })}</div>
+                  <div className="text-[11px] text-emerald-600 mt-0.5">Cash paid on purchase memos &amp; due settlements</div>
+                </div>
+                <div className="rounded-lg bg-rose-50 border border-rose-200 p-3.5">
+                  <div className="text-xs text-rose-700">Remaining Due to Suppliers ({dueCount})</div>
+                  <div className="text-lg font-bold text-rose-700 mt-0.5">৳ {ss.remaining_due.toLocaleString(undefined, { minimumFractionDigits: 2 })}</div>
+                  <div className="text-[11px] text-rose-600 mt-0.5">Payable balance across all suppliers</div>
+                </div>
+              </div>
+
+              <div className="w-full h-2 bg-slate-100 rounded-full overflow-hidden">
+                <div style={{ width: `${ss.paid_pct}%` }} className="h-full bg-emerald-600 rounded-full transition-all" />
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 print:hidden">
+                <div className="flex items-center gap-1.5">
+                  {(
+                    [
+                      { key: 'all', label: `All (${ss.suppliers.length})` },
+                      { key: 'due', label: `Due Remaining (${dueCount})` },
+                      { key: 'paid', label: `Fully Paid (${ss.suppliers.length - dueCount})` },
+                    ] as const
+                  ).map((btn) => (
+                    <button
+                      key={btn.key}
+                      type="button"
+                      onClick={() => setSupFilter(btn.key)}
+                      className={`px-3 py-1 rounded-lg text-xs font-medium border ${
+                        supFilter === btn.key
+                          ? 'bg-slate-900 text-white border-slate-900'
+                          : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                      }`}
+                    >
+                      {btn.label}
+                    </button>
+                  ))}
+                </div>
+                <input
+                  type="text"
+                  placeholder="Search supplier..."
+                  value={supSearch}
+                  onChange={(e) => setSupSearch(e.target.value)}
+                  className="px-3 py-1.5 rounded-lg border border-slate-300 text-xs w-56"
+                />
+              </div>
+            </div>
+
+            <div className="overflow-x-auto">
+              <table className="w-full text-sm text-left">
+                <thead className="bg-slate-50 border-b border-slate-200 text-xs text-slate-600 uppercase">
+                  <tr>
+                    <th className="px-4 py-2.5">Supplier</th>
+                    <th className="px-4 py-2.5 text-center">Memos</th>
+                    <th className="px-4 py-2.5 text-right">Product Purchased (৳)</th>
+                    <th className="px-4 py-2.5 text-right">Paid to Supplier (৳)</th>
+                    <th className="px-4 py-2.5 text-right">Remaining Due (৳)</th>
+                    <th className="px-4 py-2.5 text-center">Status</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {filteredSups.map((s) => (
+                    <tr key={s.id} className="hover:bg-slate-50">
+                      <td className="px-4 py-2.5">
+                        <div className="font-medium text-slate-900">{s.name}</div>
+                        {s.shop && s.shop !== s.name && <div className="text-[11px] text-slate-500">{s.shop}</div>}
+                      </td>
+                      <td className="px-4 py-2.5 text-center text-xs text-slate-600">{s.memo_count}</td>
+                      <td className="px-4 py-2.5 text-right font-medium tabular-nums">
+                        ৳ {s.total_purchased.toLocaleString(undefined, { minimumFractionDigits: 2 })}
+                        {s.opening_due > 0 && (
+                          <div className="text-[10px] text-slate-400">+৳{s.opening_due.toLocaleString()} open</div>
+                        )}
+                      </td>
+                      <td className="px-4 py-2.5 text-right font-semibold text-emerald-700 tabular-nums">
+                        ৳ {s.total_paid.toLocaleString(undefined, { minimumFractionDigits: 2 })}
+                        {s.due_paid > 0 && (
+                          <div className="text-[10px] text-emerald-600">incl. ৳{s.due_paid.toLocaleString()} due paid</div>
+                        )}
+                      </td>
+                      <td className={`px-4 py-2.5 text-right font-bold tabular-nums ${s.remaining_due > 0 ? 'text-rose-600' : s.remaining_due < 0 ? 'text-blue-600' : 'text-emerald-600'}`}>
+                        {s.remaining_due < 0
+                          ? `Adv ৳ ${Math.abs(s.remaining_due).toLocaleString(undefined, { minimumFractionDigits: 2 })}`
+                          : `৳ ${s.remaining_due.toLocaleString(undefined, { minimumFractionDigits: 2 })}`}
+                      </td>
+                      <td className="px-4 py-2.5 text-center">
+                        <span
+                          className={`inline-block px-2 py-0.5 rounded-full text-[11px] font-semibold ${
+                            s.remaining_due <= 0
+                              ? 'bg-emerald-100 text-emerald-700'
+                              : s.total_paid > 0
+                              ? 'bg-amber-100 text-amber-800'
+                              : 'bg-rose-100 text-rose-700'
+                          }`}
+                        >
+                          {s.remaining_due < 0 ? 'Advance' : s.remaining_due === 0 ? 'Paid' : s.total_paid > 0 ? 'Partial' : 'Unpaid'}
+                        </span>
+                      </td>
+                    </tr>
+                  ))}
+                  {filteredSups.length === 0 && (
+                    <tr><td colSpan={6} className="px-4 py-6 text-center text-slate-400">No matching suppliers.</td></tr>
+                  )}
+                </tbody>
+                <tfoot className="bg-slate-50 border-t-2 border-slate-200 font-bold text-slate-900">
+                  <tr>
+                    <td className="px-4 py-2.5">Total ({filteredSups.length})</td>
+                    <td className="px-4 py-2.5 text-center">{filteredSups.reduce((a, x) => a + x.memo_count, 0)}</td>
+                    <td className="px-4 py-2.5 text-right tabular-nums">
+                      ৳ {filteredSups.reduce((a, x) => a + x.total_purchased, 0).toLocaleString(undefined, { minimumFractionDigits: 2 })}
+                    </td>
+                    <td className="px-4 py-2.5 text-right text-emerald-700 tabular-nums">
+                      ৳ {filteredSups.reduce((a, x) => a + x.total_paid, 0).toLocaleString(undefined, { minimumFractionDigits: 2 })}
+                    </td>
+                    <td className="px-4 py-2.5 text-right text-rose-700 tabular-nums">
+                      ৳ {filteredSups.reduce((a, x) => a + x.remaining_due, 0).toLocaleString(undefined, { minimumFractionDigits: 2 })}
+                    </td>
+                    <td />
+                  </tr>
+                </tfoot>
+              </table>
+            </div>
+          </div>
+        );
+      })()}
 
       {/* Capital Sources List */}
       <div className="bg-white rounded-xl border border-slate-200 overflow-x-auto print:hidden">

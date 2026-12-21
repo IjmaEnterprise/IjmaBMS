@@ -114,3 +114,16 @@
 - **Next Steps:**
   - Sign in to `http://localhost:5173/` to spot-check Dashboard (`2026-12-03` Memo `#108`), Sales Edit/View, Products, Reports, and Returns visually.
   - Pull on Home PC (`git pull --rebase origin main`) and deploy `backend` & `frontend` to Cloudflare Workers when ready.
+
+---
+
+## 2026-12-21 — Add Supplier Product Payments & Remaining Due Breakdown to Balance Sheet
+- **Changes Made:**
+  - Updated `GET /api/expenses/balance-sheet` (`backend/src/routes/expenses.ts`) to include subsequent supplier due settlements (`party_payments`) in `fund_utilization.purchases_paid` and return a complete `supplier_summary` (`opening_due`, `total_purchased`, `total_paid`, `remaining_due`, `paid_pct`, and per-supplier breakdown sorted by remaining due).
+  - Updated `frontend/src/pages/BalanceSheetPage.tsx` to display a dedicated **Supplier Product Payments & Remaining Due** section with summary KPI cards (Total Product Purchased, Paid to Suppliers + %, Remaining Due), progress bar, `All` / `Due Remaining` / `Fully Paid` filter tabs, supplier search, per-supplier table with totals, and a quick **Pay Supplier Due →** button linking to `/customers`. Also added a `Due` sub-label under `Product Purchases Paid` in Fund Utilization.
+- **Verification:**
+  - `backend` (`npm run typecheck`): 0 errors.
+  - `frontend` (`npm run build`): Passed.
+  - Live API check on real DB: `total_purchased = ৳468,342.26`, `total_paid = ৳381,468.84` (`81.5%`), `remaining_due = ৳86,873.42` across `13` active suppliers.
+- **Next Steps:**
+  - Optionally fix the 3 cash-book discrepancies identified earlier (T-Account Ledger double-subtraction overdraft, Day-Book historical date closing balance, and Dashboard Live Wallet Cash+Bank overlap).
