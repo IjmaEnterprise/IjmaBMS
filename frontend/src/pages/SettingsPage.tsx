@@ -310,11 +310,15 @@ export default function SettingsPage() {
                   try {
                     const text = await file.text();
                     const json = JSON.parse(text);
-                    const res = await api<{ restored_rows: number }>('/api/settings/restore', {
+                    const res = await api<{ restored_rows: number; skipped_rows?: number; errors?: string[] }>('/api/settings/restore', {
                       method: 'POST',
                       body: JSON.stringify({ tables: json.tables }),
                     });
-                    setRestoreMsg(`Database restored successfully! (${res.restored_rows} rows restored)`);
+                    const skipNote = res.skipped_rows ? `, ${res.skipped_rows} skipped` : '';
+                    setRestoreMsg(`Database restored! (${res.restored_rows} rows restored${skipNote})`);
+                    if (res.skipped_rows && res.errors?.length) {
+                      alert(`Restored ${res.restored_rows} rows, skipped ${res.skipped_rows} rows:\n\n${res.errors.slice(0, 5).join('\n')}`);
+                    }
                     loadAll();
                   } catch (err) {
                     alert(err instanceof Error ? err.message : 'Restore failed');
@@ -454,11 +458,15 @@ export default function SettingsPage() {
                   try {
                     const text = await file.text();
                     const json = JSON.parse(text);
-                    const res = await api<{ restored_rows: number }>('/api/settings/restore', {
+                    const res = await api<{ restored_rows: number; skipped_rows?: number; errors?: string[] }>('/api/settings/restore', {
                       method: 'POST',
                       body: JSON.stringify({ tables: json.tables }),
                     });
-                    setRestoreMsg(`Database restored successfully! (${res.restored_rows} rows restored)`);
+                    const skipNote = res.skipped_rows ? `, ${res.skipped_rows} skipped` : '';
+                    setRestoreMsg(`Database restored! (${res.restored_rows} rows restored${skipNote})`);
+                    if (res.skipped_rows && res.errors?.length) {
+                      alert(`Restored ${res.restored_rows} rows, skipped ${res.skipped_rows} rows:\n\n${res.errors.slice(0, 5).join('\n')}`);
+                    }
                     loadAll();
                   } catch (err) {
                     alert(err instanceof Error ? err.message : 'Restore failed');

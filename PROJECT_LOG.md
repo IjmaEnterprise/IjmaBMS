@@ -33,3 +33,21 @@
 - **Next Steps:**
   - Pull on Home PC (`git pull --rebase origin main`) to stay in sync.
   - Run local dev servers / D1 migrations or start next feature/update.
+
+---
+
+## 2026-12-21 — Fix Backup/Restore Missing Records & Complete D1 Schema Migrations
+- **Root Cause Found:**
+  - Migrations in `backend/migrations/` stopped at `0008_purchase_selling_price.sql`, missing newer tables (`party_payments`, `expenses`, `expense_categories`, `staff_members`, `staff_payments`, `recurring_bills`, `capital_entries`, `mobile_transactions`, `account_reconciliations`, `recharge_cards`, `card_transactions`, `returns`, `chart_of_accounts`, `journal_entries`, `journal_lines`, `accounting_periods`, `audit_logs`) and columns (`accounts.opening_date`, `accounts.cost_ratio`, `sale_items.sell_unit`).
+  - Because `accounts` failed to restore (`no such column: opening_date`) and D1 does not persist `PRAGMA foreign_keys = OFF` across statements, every `purchases`, `purchase_items`, `sales`, `sale_items`, and `stock_batches` row failed foreign-key checks silently during restore, leaving Dashboard, Sales, and Purchases empty.
+- **Changes Made:**
+  - Added `backend/migrations/0009_complete_schema.sql` with all missing tables, missing columns, default COA rows, and relaxed `accounts.type` constraint for `sim`/`flexiload`.
+  - Updated `backend/src/routes/settings.ts`: expanded backup/restore to all 33 tables, added `PRAGMA table_info` schema-aware column filtering, automatic `user_id` remapping to valid users on the target PC, nullable dangling FK cleanup, and detailed `table_stats` / `errors` reporting.
+  - Updated `frontend/src/pages/SettingsPage.tsx` to display `skipped_rows` and error details if any rows fail during restore.
+- **Verification:**
+  - `npx wrangler d1 migrations apply ijma_bms_db --local`: `0009_complete_schema.sql` applied (27 commands ✅).
+  - `backend` (`npm run typecheck`): Passing (0 errors).
+  - `frontend` (`npm run build`): Passing.
+- **Next Steps:**
+  - Re-upload your `.json` backup file in **Settings → Restore DB Backup** on `http://localhost:5173` and verify Dashboard, Sales, and Purchases history all populate completely.
+  - Note: Do **not** blindly run `0009_complete_schema.sql` against a remote production DB that already has `sale_items.sell_unit` without checking first (since `ALTER TABLE ADD COLUMN` throws if the column already exists on production).

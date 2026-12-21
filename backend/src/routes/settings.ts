@@ -95,36 +95,45 @@ settings.get('/audit-log', requireRole('admin'), async (c) => {
   return c.json({ items: results });
 });
 
-settings.get('/backup', requireRole('admin'), async (c) => {
-  const tableNames = [
-    'settings',
-    'accounts',
-    'main_categories',
-    'sub_categories',
-    'brands',
-    'discount_groups',
-    'products',
-    'variants',
-    'suppliers',
-    'customers',
-    'purchases',
-    'purchase_items',
-    'sales',
-    'sale_items',
-    'stock_batches',
-    'stock_moves',
-    'expenses',
-    'expense_categories',
-    'staff_members',
-    'staff_payments',
-    'recurring_bills',
-    'party_payments',
-    'mobile_transactions',
-    'account_transactions',
-  ];
+const BACKUP_TABLES_INSERT_ORDER = [
+  'settings',
+  'accounts',
+  'suppliers',
+  'customers',
+  'main_categories',
+  'sub_categories',
+  'brands',
+  'discount_groups',
+  'products',
+  'variants',
+  'expense_categories',
+  'expenses',
+  'recurring_bills',
+  'staff_members',
+  'staff_payments',
+  'capital_entries',
+  'recharge_cards',
+  'card_transactions',
+  'mobile_transactions',
+  'account_reconciliations',
+  'purchases',
+  'purchase_items',
+  'sales',
+  'sale_items',
+  'stock_batches',
+  'stock_moves',
+  'party_payments',
+  'account_transactions',
+  'returns',
+  'chart_of_accounts',
+  'journal_entries',
+  'journal_lines',
+  'accounting_periods',
+];
 
+settings.get('/backup', requireRole('admin'), async (c) => {
   const tables: Record<string, unknown[]> = {};
-  for (const tbl of tableNames) {
+  for (const tbl of BACKUP_TABLES_INSERT_ORDER) {
     try {
       const { results } = await c.env.DB.prepare(`SELECT * FROM ${tbl}`).all();
       tables[tbl] = results;
@@ -141,45 +150,29 @@ settings.get('/backup', requireRole('admin'), async (c) => {
 });
 
 settings.post('/restore', requireRole('admin'), async (c) => {
+  const currentUser = c.get('user');
   const body = await c.req.json<{ tables?: Record<string, Record<string, unknown>[]> }>();
   if (!body?.tables || typeof body.tables !== 'object') {
     return c.json({ error: 'Invalid backup file' }, 400);
   }
 
-  const deleteOrder = [
-    'sale_items',
-    'sales',
-    'stock_batches',
-    'stock_moves',
-    'purchase_items',
-    'purchases',
-    'account_transactions',
-    'party_payments',
-    'mobile_transactions',
-    'staff_payments',
-    'staff_members',
-    'recurring_bills',
-    'expenses',
-    'expense_categories',
-    'variants',
-    'products',
-    'discount_groups',
-    'brands',
-    'sub_categories',
-    'main_categories',
-    'suppliers',
-    'customers',
-    'accounts',
-    'settings',
-  ];
+  const insertOrder = BACKUP_TABLES_INSERT_ORDER;
+  const deleteOrder = [...insertOrder].reverse();
 
-  const totalInputRows = deleteOrder.reduce((sum, tbl) => {
+  const totalInputRows = insertOrder.reduce((sum, tbl) => {
     const rows = body.tables?.[tbl];
     return sum + (Array.isArray(rows) ? rows.length : 0);
   }, 0);
   if (totalInputRows === 0) {
     return c.json({ error: 'Backup file contains no restorable data' }, 400);
   }
+
+  // Fetch valid user IDs so foreign keys to users(id) never fail across machines
+  const { results: userRows } = await c.env.DB.prepare('SELECT id FROM users').all<{ id: number }>();
+  const validUserIds = new Set(userRows.map((u) => Number(u.id)));
+  const fallbackUserId = validUserIds.has(currentUser.id)
+    ? currentUser.id
+    : (userRows[0]?.id ?? null);
 
   for (const tbl of deleteOrder) {
     try {
@@ -189,61 +182,133 @@ settings.post('/restore', requireRole('admin'), async (c) => {
     }
   }
 
-  const insertOrder = [...deleteOrder].reverse();
   let restoredRows = 0;
   let skippedRows = 0;
+  const tableStats: Record<string, { restored: number; skipped: number }> = {};
+  const errors: string[] = [];
 
-  try {
-    await c.env.DB.prepare('PRAGMA foreign_keys = OFF').run();
-  } catch {
-    // Ignore
-  }
+  // Track restored IDs for nullable foreign key safety (e.g. account_id=0 or deleted supplier/customer)
+  const restoredIds: Record<string, Set<number>> = {
+    accounts: new Set(),
+    suppliers: new Set(),
+    customers: new Set(),
+    brands: new Set(),
+    discount_groups: new Set(),
+    purchases: new Set(),
+  };
+
+  const nullableFkTables: Record<string, string> = {
+    account_id: 'accounts',
+    source_account_id: 'accounts',
+    supplier_id: 'suppliers',
+    customer_id: 'customers',
+    brand_id: 'brands',
+    discount_group_id: 'discount_groups',
+    purchase_id: 'purchases',
+  };
 
   for (const tbl of insertOrder) {
     const rows = body.tables[tbl];
     if (!Array.isArray(rows) || rows.length === 0) continue;
+
+    // Inspect actual table columns so extra/legacy columns in backup JSON never break restore
+    let validCols: Set<string>;
+    try {
+      const { results: colInfo } = await c.env.DB.prepare(`PRAGMA table_info(${tbl})`).all<{ name: string }>();
+      validCols = new Set(colInfo.map((col) => col.name));
+    } catch (err) {
+      skippedRows += rows.length;
+      tableStats[tbl] = { restored: 0, skipped: rows.length };
+      if (errors.length < 15) {
+        errors.push(`${tbl}: table missing (${err instanceof Error ? err.message : String(err)})`);
+      }
+      continue;
+    }
+
+    if (validCols.size === 0) {
+      skippedRows += rows.length;
+      tableStats[tbl] = { restored: 0, skipped: rows.length };
+      if (errors.length < 15) errors.push(`${tbl}: table does not exist`);
+      continue;
+    }
+
+    let tblRestored = 0;
+    let tblSkipped = 0;
     const stmts: D1PreparedStatement[] = [];
+
     for (const row of rows) {
       if (!row || typeof row !== 'object') {
-        skippedRows++;
+        tblSkipped++;
         continue;
       }
-      const cols = Object.keys(row).filter((k) => /^[a-zA-Z0-9_]+$/.test(k));
+      const cols = Object.keys(row).filter((k) => /^[a-zA-Z0-9_]+$/.test(k) && validCols.has(k));
       if (cols.length === 0) {
-        skippedRows++;
+        tblSkipped++;
         continue;
       }
+
+      const vals = cols.map((k) => {
+        let val = row[k] ?? null;
+        // Remap user_id / created_by / locked_by if user doesn't exist on this machine
+        if ((k === 'user_id' || k === 'created_by' || k === 'locked_by') && val !== null) {
+          const num = Number(val);
+          if (!validUserIds.has(num)) {
+            val = fallbackUserId;
+          }
+        }
+        // Nullify dangling nullable FKs (e.g. 0 or referencing a deleted parent)
+        const refTbl = nullableFkTables[k];
+        if (refTbl && val !== null && tbl !== refTbl) {
+          const num = Number(val);
+          if (num === 0 || (restoredIds[refTbl].size > 0 && !restoredIds[refTbl].has(num))) {
+            val = null;
+          }
+        }
+        return val;
+      });
+
       const placeholders = cols.map(() => '?').join(', ');
-      const vals = cols.map((k) => row[k] ?? null);
       stmts.push(
         c.env.DB.prepare(`INSERT OR REPLACE INTO ${tbl} (${cols.join(', ')}) VALUES (${placeholders})`).bind(...vals)
       );
+
+      if (restoredIds[tbl] && row.id !== undefined && row.id !== null) {
+        restoredIds[tbl].add(Number(row.id));
+      }
     }
+
     for (let i = 0; i < stmts.length; i += 100) {
       const chunk = stmts.slice(i, i + 100);
       try {
         await c.env.DB.batch(chunk);
-        restoredRows += chunk.length;
+        tblRestored += chunk.length;
       } catch {
         for (const s of chunk) {
           try {
             await s.run();
-            restoredRows++;
-          } catch {
-            skippedRows++;
+            tblRestored++;
+          } catch (err) {
+            tblSkipped++;
+            if (errors.length < 15) {
+              errors.push(`${tbl}: ${err instanceof Error ? err.message : String(err)}`);
+            }
           }
         }
       }
     }
+
+    restoredRows += tblRestored;
+    skippedRows += tblSkipped;
+    tableStats[tbl] = { restored: tblRestored, skipped: tblSkipped };
   }
 
-  try {
-    await c.env.DB.prepare('PRAGMA foreign_keys = ON').run();
-  } catch {
-    // Ignore
-  }
-
-  return c.json({ ok: true, restored_rows: restoredRows, skipped_rows: skippedRows });
+  return c.json({
+    ok: true,
+    restored_rows: restoredRows,
+    skipped_rows: skippedRows,
+    table_stats: tableStats,
+    errors,
+  });
 });
 
 export default settings;
