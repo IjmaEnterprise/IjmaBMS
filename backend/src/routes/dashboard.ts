@@ -1,6 +1,7 @@
 import { Hono } from 'hono';
 import { authMiddleware, requireRole } from '../middleware/auth';
 import { getGojPerCoil, toDisplaySaleItem } from '../lib/units';
+import { getNetCashFlowAfterDate } from '../lib/cashflow';
 import type { AppVariables, Env } from '../types';
 
 const dashboard = new Hono<{ Bindings: Env; Variables: AppVariables }>();
@@ -88,11 +89,24 @@ dashboard.get('/daybook', requireRole('admin', 'accounts'), async (c) => {
   ).bind(from, to).all<{ id: number; date: string; category: string; accounting_type: string; amount: number; note: string }>();
 
   const { results: payRows } = await c.env.DB.prepare(
-    "SELECT id, substr(paid_at, 1, 10) as date, party_type, payment_type, memo_no, amount, note FROM party_payments WHERE substr(paid_at, 1, 10) >= ? AND substr(paid_at, 1, 10) <= ? AND payment_type != 'cash_paid'"
+    `SELECT id, substr(COALESCE(NULLIF(paid_at, ''), created_at), 1, 10) as date, party_type, payment_type, memo_no, amount, note
+     FROM party_payments
+     WHERE substr(COALESCE(NULLIF(paid_at, ''), created_at), 1, 10) >= ?
+       AND substr(COALESCE(NULLIF(paid_at, ''), created_at), 1, 10) <= ?
+       AND payment_type != 'cash_paid'
+       AND COALESCE(memo_type, '') != 'return'`
   ).bind(from, to).all<{ id: number; date: string; party_type: string; payment_type: string; memo_no: string | null; amount: number; note: string }>();
 
+  const { results: capRows } = await c.env.DB.prepare(
+    'SELECT id, date, source, amount, note FROM capital_entries WHERE date >= ? AND date <= ?'
+  ).bind(from, to).all<{ id: number; date: string; source: string; amount: number; note: string }>().catch(() => ({ results: [] as Array<{ id: number; date: string; source: string; amount: number; note: string }> }));
+
+  const { results: retRows } = await c.env.DB.prepare(
+    "SELECT id, date, return_type, party_name, product_name, total_amount FROM returns WHERE date >= ? AND date <= ? AND refund_method = 'cash_refund'"
+  ).bind(from, to).all<{ id: number; date: string; return_type: string; party_name: string; product_name: string; total_amount: number }>().catch(() => ({ results: [] as Array<{ id: number; date: string; return_type: string; party_name: string; product_name: string; total_amount: number }> }));
+
   const { results: mobRows } = await c.env.DB.prepare(
-    "SELECT id, date, tx_type, sub_type, account_name, amount, commission, profit_amount, cash_amount, note FROM mobile_transactions WHERE date >= ? AND date <= ? AND status = 'completed'"
+    "SELECT id, date, tx_type, sub_type, account_name, amount, commission, profit_amount, cash_amount, note FROM mobile_transactions WHERE date >= ? AND date <= ? AND status = 'completed' AND cash_amount > 0"
   ).bind(from, to).all<{ id: number; date: string; tx_type: string; sub_type: string; account_name: string; amount: number; commission: number; profit_amount: number; cash_amount: number; note: string }>();
 
   const { results: cardRows } = await c.env.DB.prepare(
@@ -168,6 +182,17 @@ dashboard.get('/daybook', requireRole('admin', 'accounts'), async (c) => {
     if (r.party_type === 'customer') d.customer_due_recv += Number(r.amount || 0);
     else d.supplier_due_paid += Number(r.amount || 0);
   }
+  for (const r of capRows) {
+    const d = getDay(r.date);
+    d.owner_capital += Number(r.amount || 0);
+  }
+  let returnCashIn = 0;
+  let returnCashOut = 0;
+  for (const r of retRows) {
+    getDay(r.date);
+    if (r.return_type === 'purchase_return') returnCashIn += Number(r.total_amount || 0);
+    else returnCashOut += Number(r.total_amount || 0);
+  }
   for (const r of mobRows) {
     const d = getDay(r.date);
     if (r.sub_type === 'cash_out') d.mfs_out += Number(r.cash_amount || 0);
@@ -222,24 +247,28 @@ dashboard.get('/daybook', requireRole('admin', 'accounts'), async (c) => {
     }
   );
 
-  const totalCashIn = totals.sales_cash + totals.customer_due_recv + totals.owner_capital + totals.mfs_in;
+  const totalCashIn = totals.sales_cash + totals.customer_due_recv + totals.owner_capital + totals.mfs_in + returnCashIn;
   const totalCashOut =
     totals.purchases_paid +
     totals.supplier_due_paid +
     totals.operating_cost +
     totals.fixed_assets +
     totals.owner_drawing +
-    totals.mfs_out;
+    totals.mfs_out +
+    returnCashOut;
   const netCashFlow = totalCashIn - totalCashOut;
   const currentTotalBalance = accounts.reduce((s, a) => s + Number(a.opening_balance || 0), 0);
-  const closingBalance = currentTotalBalance;
+  const postPeriodNetFlow = await getNetCashFlowAfterDate(c.env.DB, to);
+  const closingBalance = currentTotalBalance - postPeriodNetFlow;
   const openingBalance = closingBalance - netCashFlow;
 
   const entries = [
     ...salesRows.map((r) => ({ id: r.id, date: r.date, type: 'Sale', ref_no: r.memo_no, details: r.customer_name || 'Walk-in', total: r.final_payable, cash_flow: r.paid_amount, route: '/sales' })),
     ...purRows.map((r) => ({ id: r.id, date: r.date, type: 'Purchase', ref_no: r.memo_no, details: r.supplier_name || 'Supplier', total: r.final_payable, cash_flow: -r.paid_amount, route: '/purchases' })),
     ...expRows.map((r) => ({ id: r.id, date: r.date, type: r.accounting_type === 'fixed_asset' ? 'Fixed Asset' : r.accounting_type === 'owner_capital' ? 'Capital' : r.accounting_type === 'owner_drawing' ? 'Drawing' : 'Expense', ref_no: r.category, details: r.note || r.category, total: r.amount, cash_flow: r.accounting_type === 'owner_capital' ? r.amount : -r.amount, route: '/expenses' })),
+    ...capRows.map((r) => ({ id: 'cap-' + r.id, date: r.date, type: 'Capital', ref_no: r.source, details: r.note || r.source, total: r.amount, cash_flow: r.amount, route: '/balance-sheet' })),
     ...payRows.map((r) => ({ id: r.id, date: r.date, type: r.party_type === 'customer' ? 'Cust Due' : 'Sup Paid', ref_no: r.memo_no || r.payment_type, details: r.note || r.party_type, total: r.amount, cash_flow: r.party_type === 'customer' ? r.amount : -r.amount, route: '/customers' })),
+    ...retRows.map((r) => ({ id: 'ret-' + r.id, date: r.date, type: r.return_type === 'purchase_return' ? 'Purchase Return' : 'Sale Return', ref_no: `RET-${r.id}`, details: r.product_name, total: r.total_amount, cash_flow: r.return_type === 'purchase_return' ? r.total_amount : -r.total_amount, route: '/returns' })),
     ...mobRows.map((r) => ({ id: r.date + '-' + r.id, date: r.date, type: r.sub_type === 'cash_out' ? 'MFS Cash-Out' : r.tx_type === 'sale' ? 'MFS Sale' : 'MFS Load', ref_no: r.account_name, details: r.note || r.account_name, total: r.amount, cash_flow: (r.tx_type === 'sale' && r.sub_type !== 'cash_out') ? r.cash_amount : -r.cash_amount, route: '/mobile-services' })),
     ...cardRows.map((r) => ({ id: 'card-' + r.id, date: r.date, type: r.tx_type === 'sell' ? 'Card Sale' : 'Card Buy', ref_no: `${r.operator} ${r.card_name}`, details: `${r.qty} pcs${r.note ? ` - ${r.note}` : ''}`, total: r.total_amount, cash_flow: r.tx_type === 'sell' ? r.paid_amount : -r.paid_amount, route: '/mobile-services' })),
   ].sort((a, b) => String(b.date).localeCompare(String(a.date)));

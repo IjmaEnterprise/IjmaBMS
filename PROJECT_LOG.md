@@ -127,3 +127,17 @@
   - Live API check on real DB: `total_purchased = ৳468,342.26`, `total_paid = ৳381,468.84` (`81.5%`), `remaining_due = ৳86,873.42` across `13` active suppliers.
 - **Next Steps:**
   - Optionally fix the 3 cash-book discrepancies identified earlier (T-Account Ledger double-subtraction overdraft, Day-Book historical date closing balance, and Dashboard Live Wallet Cash+Bank overlap).
+
+---
+
+## 2026-12-21 — Fix T-Account Cash Book, Day-Book Historical Balances & Dashboard Live Wallet Cards
+- **Root Causes Fixed:**
+  - **T-Account Cash Book (`backend/src/routes/accounting.ts` `/t-ledger`):** Previously started from the already-live `accounts.opening_balance` and re-applied prior purchases/expenses a second time (causing a fake overdraft on Dashboard & Reports). Now works backwards from the live balance via `getNetCashFlowAfterDate` (`backend/src/lib/cashflow.ts`) and includes `capital_entries`, cash-refund `returns`, `mobile_transactions`, and `card_transactions` while excluding non-cash return `due_adjust` rows from `party_payments`.
+  - **Day-Book (`backend/src/routes/dashboard.ts` `/daybook`):** Previously always used today's live balance as `closing_balance` even on past date ranges and omitted `capital_entries` & cash-refund `returns`. Now computes exact historical `closing_balance` (`live - netCashFlow(date > to)`) and `opening_balance` (`closing - periodNetFlow`) matching T-Account Cash Book and Balance Sheet to the exact paisa.
+  - **Dashboard Live Wallet Balances (`frontend/src/pages/DashboardPage.tsx`):** Removed the `a.id === 1` override with `stats.current_cash` so `Cash in Hand` displays its own exact live balance without merging Bank Account balances.
+- **Verification:**
+  - `backend` (`npm run typecheck`): 0 errors.
+  - `frontend` (`npm run build`): Passed.
+  - Cross-screen reconciliation assertions on live DB: Dashboard, Balance Sheet (`Cash & MFS`), T-Account Cash Book (`Dec 20` & `Dec 21` & month), and Day-Book (`Dec 1–20` & `Dec 1–21`) all matched with `0.00` discrepancy and `is_balanced: true`.
+- **Next Steps:**
+  - Pull on Home PC (`git pull --rebase origin main`) and deploy `backend` & `frontend` to Cloudflare Workers when ready.

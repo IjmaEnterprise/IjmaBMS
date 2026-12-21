@@ -310,14 +310,14 @@ export default function DashboardPage() {
             {accounts
               .filter((a) => {
                 if (hiddenWallets.includes(a.id)) return false;
-                const bal = a.id === 1 && stats ? stats.current_cash : Number(a.opening_balance || 0);
+                const bal = Number(a.opening_balance || 0);
                 const opKey = a.name.split(' ')[0].toUpperCase();
                 const opCard = daybook?.cards_by_operator?.[opKey];
                 if (hideZeroWallets && bal === 0 && !(opCard && opCard.qty > 0)) return false;
                 return true;
               })
               .map((a) => {
-                const bal = a.id === 1 && stats ? stats.current_cash : Number(a.opening_balance || 0);
+                const bal = Number(a.opening_balance || 0);
                 const opKey = a.name.split(' ')[0].toUpperCase();
                 const opCard = daybook?.cards_by_operator?.[opKey];
                 const brand = getWalletBrand(a.name);
