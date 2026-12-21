@@ -104,6 +104,7 @@ sales.post('/', requireRole('admin', 'sales', 'accounts'), async (c) => {
     cost_snapshot: number;
     line_total: number;
     line_profit: number;
+    sell_unit: string;
   }> = [];
 
   for (const item of body.items) {
@@ -378,6 +379,7 @@ sales.put('/:id', requireRole('admin', 'sales', 'accounts'), async (c) => {
     cost_snapshot: number;
     line_total: number;
     line_profit: number;
+    sell_unit: string;
   }> = [];
 
   for (const item of body.items) {

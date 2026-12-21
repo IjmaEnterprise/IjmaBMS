@@ -457,6 +457,7 @@ mobile.post('/transfer', async (c) => {
     to_account_id: number;
     amount: number;
     fee_amount?: number;
+    sim_commission?: number;
     date?: string;
     note?: string;
   }>();
@@ -594,6 +595,7 @@ mobile.post('/cards', async (c) => {
 });
 
 mobile.put('/cards/:id', async (c) => {
+  const user = c.get('user');
   const id = Number(c.req.param('id'));
   const b = await c.req.json<{ operator: string; card_type: string; name: string; face_value: number; qty?: number; total_paid?: number; date?: string }>();
   const old = await c.env.DB.prepare('SELECT stock_qty, avg_cost FROM recharge_cards WHERE id = ?')

@@ -20,3 +20,16 @@
   - On **Home PC**: run `git pull --rebase origin main` to receive `GEMINI.md`, `.agents/skills/`, and `PROJECT_LOG.md`.
   - On **Home PC**: copy any existing project skill files into `.agents/skills/<skill-name>/SKILL.md` and `git push`.
   - Fix the 4 TypeScript errors in `backend/src/routes/mobile.ts` and `backend/src/routes/sales.ts` (or proceed with next requested feature).
+
+---
+
+## 2026-12-21 — Fix Backend TypeScript Errors
+- **Summary:**
+  - Fixed all 4 backend TypeScript errors:
+    - `backend/src/routes/mobile.ts`: Added `sim_commission?: number` to `/transfer` request body type, and added missing `const user = c.get('user');` in `PUT /cards/:id` (also prevented a runtime `ReferenceError` when updating card stock).
+    - `backend/src/routes/sales.ts`: Added `sell_unit: string` to `resolvedLines` types in both create and update sale routes.
+- **Verification:**
+  - `backend` (`npm run typecheck`): Passing (0 errors).
+- **Next Steps:**
+  - Pull on Home PC (`git pull --rebase origin main`) to stay in sync.
+  - Run local dev servers / D1 migrations or start next feature/update.
