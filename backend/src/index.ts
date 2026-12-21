@@ -17,6 +17,17 @@ import type { AppVariables, Env } from './types';
 const app = new Hono<{ Bindings: Env; Variables: AppVariables }>();
 
 app.use('/api/*', cors());
+app.use('/api/*', async (c, next) => {
+  await next();
+  c.header('X-Content-Type-Options', 'nosniff');
+  c.header('X-Frame-Options', 'DENY');
+  c.header('Referrer-Policy', 'strict-origin-when-cross-origin');
+});
+
+app.onError((err, c) => {
+  console.error('Unhandled API error:', err);
+  return c.json({ error: 'Internal server error' }, 500);
+});
 
 app.get('/api/health', (c) => {
   return c.json({ status: 'ok', service: 'ijma-bms-api' });

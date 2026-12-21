@@ -72,3 +72,24 @@
 - **Next Steps:**
   - Test **Settings → Period Locks & FIFO → Preview FIFO Audit (Dry Run)** on `http://localhost:5173`, then apply when satisfied.
   - Deploy updated `backend` & `frontend` to Cloudflare Workers once verified locally.
+
+---
+
+## 2026-12-21 — Full-System Audit, Bug Fixes, Security Hardening & E2E Verification
+- **Critical Bugs Found & Fixed:**
+  - **Cash double-deduction/double-addition on memo edit (`purchases.ts`, `sales.ts`):** `PUT /api/purchases/:id` and `PUT /api/sales/:id` now reverse `old.paid_amount` on `old.account_id` before applying new payments, re-record `party_payments` (`cash_paid`), and use `ROUND(..., 2)` to stop floating-point drift.
+  - **Party payment SQL crash & double-counting (`parties.ts`):** Fixed `POST /api/parties/customer/:id/payments` crashing with `no such column: due_amount` on `sales` (now updates `closing_balance`), stopped mutating `purchases.paid_amount` / `sales.paid_amount` on due collection (prevented 2x subtraction from `current_due`), added period-lock & RBAC checks, and removed 2 duplicate `PATCH /suppliers/:id` routes.
+  - **Expenses P&L crash & capital delete bug (`expenses.ts`):** Fixed `GET /api/expenses/pnl` crashing with `no such column: final_payable` (now sums `sales.net_total`), and fixed `DELETE /api/expenses/:id` to subtract (instead of add) when deleting `owner_capital`.
+  - **Security Deposit misclassified as Operating Expense (`accounting.ts`, `dashboard.ts`):** Excluded `security_deposit` from `operating_expenses` in `/api/accounting/statements`, `/api/accounting/performance`, and `/api/dashboard/daily-board` (fixed Reports Net Profit from fake `-৳98,368` loss to true `+৳9,631.91` profit).
+  - **Dashboard & Balance Sheet cash double-counting (`dashboard.ts`, `expenses.ts`):** `accounts.opening_balance` is already updated live on every transaction; stopped double-subtracting purchases/expenses in `GET /api/dashboard` (`current_cash`: `+৳361,366.16`) and `GET /api/expenses/balance-sheet` (`cash_and_mfs`: `+৳362,778.16`), and rounded dashboard totals to 2 decimals.
+  - **Mobile transfer edit guard (`mobile.ts`):** Blocked direct `PUT /tx/:id` edits on `transfer` and `reversal` transactions.
+  - **Cloudflare Workers subrequest optimization (`inventory.ts`, `settings.ts`):** Replaced per-variant N+1 queries (~1,710 D1 queries for 285 variants) with `recalculateAllInventory` (5 bulk SELECTs + batched writes — 19ms dry-run, 43.6ms live apply).
+  - **Security & RBAC hardening (`auth.ts`, `users.ts`, `accounting.ts`, `dashboard.ts`, `index.ts`, `App.tsx`, `settings.ts`, `CustomersPage.tsx`):** Live DB check in `authMiddleware` (deactivated users revoked immediately), admin self-deactivation/demotion block + min password length, `requireRole('admin', 'accounts')` on `/api/accounting/*`, `sales` role cost/profit masking on `/api/dashboard/daily-board`, frontend route role guards in `App.tsx`, security headers + safe JSON `onError` handler in `index.ts`, and malformed JSON handling on `/api/settings/restore`.
+- **Verification:**
+  - Unit tests (`test_inventory.ts`, `test_journal.ts`): All passed.
+  - E2E API test suite: **15/15 suites passed, 0 failed** (`117` live HTTP calls, avg `19.8ms`, backup/restore 33 tables with `0` skipped rows).
+  - Live Browser UI QA: All **12/12 pages** rendered cleanly with **0 console errors** and **0 failed HTTP requests**.
+  - Builds & dry-runs: `backend` typecheck + dry-run passed; `frontend` build + dry-run passed.
+- **Next Steps:**
+  - Deploy updated `backend` and `frontend` to Cloudflare Workers when ready.
+  - Set a strong production `JWT_SECRET` via `wrangler secret put JWT_SECRET` (replacing the dev default in `wrangler.jsonc`).

@@ -278,6 +278,9 @@ mobile.put('/tx/:id', async (c) => {
     .first<Record<string, unknown>>();
   if (!old) return c.json({ error: 'Transaction not found' }, 404);
   if (old.status === 'reversed') return c.json({ error: 'Cannot edit a reversed transaction' }, 400);
+  if (old.sub_type === 'transfer' || old.sub_type === 'reversal') {
+    return c.json({ error: 'Transfers and reversals cannot be edited directly; reverse and recreate instead' }, 400);
+  }
 
   const b = await c.req.json<{
     date?: string;

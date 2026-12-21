@@ -22,8 +22,8 @@ users.post('/', async (c) => {
     role: Role;
   }>();
 
-  if (!name || !username || !password || !['admin', 'sales', 'accounts'].includes(role)) {
-    return c.json({ error: 'Name, username, password, and valid role are required' }, 400);
+  if (!name || !username || !password || password.length < 4 || !['admin', 'sales', 'accounts'].includes(role)) {
+    return c.json({ error: 'Name, username, password (min 4 chars), and valid role are required' }, 400);
   }
 
   const hash = await bcrypt.hash(password, 10);
@@ -40,11 +40,15 @@ users.post('/', async (c) => {
 });
 
 users.patch('/:id', async (c) => {
+  const current = c.get('user');
   const id = Number(c.req.param('id'));
   const { role, is_active } = await c.req.json<{ role?: Role; is_active?: number }>();
 
   if (role && !['admin', 'sales', 'accounts'].includes(role)) {
     return c.json({ error: 'Invalid role' }, 400);
+  }
+  if (id === current.id && (is_active === 0 || (role && role !== 'admin'))) {
+    return c.json({ error: 'Cannot deactivate or demote your own admin account' }, 400);
   }
 
   await c.env.DB.prepare(

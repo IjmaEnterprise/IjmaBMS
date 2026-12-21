@@ -466,3 +466,230 @@ export async function recalculateVariants(
     details,
   };
 }
+
+/**
+ * Bulk chronological FIFO reconciliation across ALL variants in ~5 SELECT queries
+ * plus batched writes (avoids N+1 queries and stays well within Cloudflare Workers
+ * subrequest & CPU limits even for thousands of variants).
+ */
+export async function recalculateAllInventory(
+  db: D1Database,
+  options?: { dryRun?: boolean }
+): Promise<{
+  variants_recalculated: number;
+  affected_sales_count: number;
+  affected_sale_ids: number[];
+  profit_delta: number;
+  estimated_sales_count: number;
+  details: VariantRecalcResult[];
+}> {
+  const dryRun = Boolean(options?.dryRun);
+
+  const [variantsRes, movesRes, purchasesRes, salesRes] = await Promise.all([
+    db.prepare('SELECT id, stock_qty, cost_wac, last_purchase_cost FROM variants ORDER BY id ASC').all<{
+      id: number;
+      stock_qty: number;
+      cost_wac: number;
+      last_purchase_cost: number;
+    }>(),
+    db
+      .prepare(
+        `SELECT id, variant_id, date, type, qty_delta, unit_cost
+         FROM stock_moves
+         WHERE type IN ('opening', 'adjust')
+         ORDER BY id ASC`
+      )
+      .all<{ id: number; variant_id: number; date: string; type: string; qty_delta: number; unit_cost: number }>(),
+    db
+      .prepare(
+        `SELECT pi.id, pi.variant_id, pi.purchase_id, p.date, pi.qty, pi.exact_unit_cost
+         FROM purchase_items pi
+         JOIN purchases p ON p.id = pi.purchase_id
+         ORDER BY p.date ASC, pi.id ASC`
+      )
+      .all<{ id: number; variant_id: number; purchase_id: number; date: string; qty: number; exact_unit_cost: number }>(),
+    db
+      .prepare(
+        `SELECT si.id as sale_item_id, si.variant_id, si.sale_id, s.date, si.qty, si.line_total, si.cost_snapshot, si.line_profit
+         FROM sale_items si
+         JOIN sales s ON s.id = si.sale_id
+         ORDER BY s.date ASC, si.id ASC`
+      )
+      .all<{
+        sale_item_id: number;
+        variant_id: number;
+        sale_id: number;
+        date: string;
+        qty: number;
+        line_total: number;
+        cost_snapshot: number;
+        line_profit: number;
+      }>(),
+  ]);
+
+  let returnRows: Array<{ id: number; variant_id: number; date: string; return_type: string; qty: number; unit_price: number }> = [];
+  try {
+    const r = await db
+      .prepare('SELECT id, variant_id, date, return_type, qty, unit_price FROM returns ORDER BY date ASC, id ASC')
+      .all<{ id: number; variant_id: number; date: string; return_type: string; qty: number; unit_price: number }>();
+    returnRows = r.results;
+  } catch {
+    // returns table may not exist on legacy DB
+  }
+
+  const eventsByVariant = new Map<number, InventoryEvent[]>();
+  const pushEvent = (vid: number, ev: InventoryEvent) => {
+    let arr = eventsByVariant.get(vid);
+    if (!arr) {
+      arr = [];
+      eventsByVariant.set(vid, arr);
+    }
+    arr.push(ev);
+  };
+
+  for (const m of movesRes.results) {
+    const delta = Number(m.qty_delta || 0);
+    if (Math.abs(delta) < 1e-9) continue;
+    if (m.type === 'opening' && delta > 0) {
+      pushEvent(m.variant_id, { type: 'opening', date: m.date, id: m.id, qty: delta, unit_cost: Number(m.unit_cost || 0) });
+    } else if (delta > 0) {
+      pushEvent(m.variant_id, { type: 'adjust_in', date: m.date, id: m.id, qty: delta, unit_cost: Number(m.unit_cost || 0) });
+    } else {
+      pushEvent(m.variant_id, { type: 'adjust_out', date: m.date, id: m.id, qty: Math.abs(delta), unit_cost: Number(m.unit_cost || 0) });
+    }
+  }
+
+  for (const p of purchasesRes.results) {
+    pushEvent(p.variant_id, {
+      type: 'purchase',
+      date: p.date,
+      id: p.id,
+      qty: Number(p.qty || 0),
+      unit_cost: Number(p.exact_unit_cost || 0),
+      purchase_id: p.purchase_id,
+    });
+  }
+
+  for (const s of salesRes.results) {
+    pushEvent(s.variant_id, {
+      type: 'sale',
+      date: s.date,
+      id: s.sale_item_id,
+      qty: Number(s.qty || 0),
+      unit_cost: 0,
+      sale_id: s.sale_id,
+      sale_item_id: s.sale_item_id,
+      line_total: Number(s.line_total || 0),
+      old_cost_snapshot: Number(s.cost_snapshot || 0),
+      old_line_profit: Number(s.line_profit || 0),
+    });
+  }
+
+  for (const r of returnRows) {
+    pushEvent(r.variant_id, {
+      type: r.return_type === 'purchase_return' ? 'purchase_return' : 'sale_return',
+      date: r.date,
+      id: r.id,
+      qty: Number(r.qty || 0),
+      unit_cost: Number(r.unit_price || 0),
+    });
+  }
+
+  const details: VariantRecalcResult[] = [];
+  const allAffectedSales = new Set<number>();
+  let totalProfitDelta = 0;
+  let totalEstimated = 0;
+  const stmts: D1PreparedStatement[] = [];
+
+  if (!dryRun) {
+    stmts.push(db.prepare('DELETE FROM stock_batches'));
+  }
+
+  for (const v of variantsRes.results) {
+    const events = eventsByVariant.get(v.id) || [];
+    const fallbackCost = Number(v.cost_wac || v.last_purchase_cost || 0);
+    const replay = replayVariantFifo(events, fallbackCost);
+
+    const oldStock = Number(v.stock_qty || 0);
+    const oldWac = Number(v.cost_wac || 0);
+    const nextLastPurCost =
+      replay.last_purchase_cost !== null ? replay.last_purchase_cost : Number(v.last_purchase_cost || 0);
+
+    details.push({
+      variant_id: v.id,
+      old_stock_qty: oldStock,
+      new_stock_qty: replay.stock_qty,
+      old_cost_wac: oldWac,
+      new_cost_wac: replay.cost_wac,
+      affected_sales_count: replay.affected_sale_ids.length,
+      affected_sale_ids: replay.affected_sale_ids,
+      profit_delta: replay.profit_delta,
+      estimated_sales_count: replay.estimated_sales_count,
+    });
+
+    for (const sid of replay.affected_sale_ids) allAffectedSales.add(sid);
+    totalProfitDelta += replay.profit_delta;
+    totalEstimated += replay.estimated_sales_count;
+
+    if (!dryRun) {
+      for (const b of replay.batches) {
+        if (b.purchase_id !== null || b.qty_remaining > 1e-9) {
+          stmts.push(
+            db
+              .prepare(
+                'INSERT INTO stock_batches (variant_id, purchase_id, unit_cost, qty_initial, qty_remaining, batch_date) VALUES (?, ?, ?, ?, ?, ?)'
+              )
+              .bind(v.id, b.purchase_id, b.unit_cost, b.qty_initial, b.qty_remaining, b.batch_date)
+          );
+        }
+      }
+
+      for (const item of replay.changed_sale_items) {
+        stmts.push(
+          db
+            .prepare('UPDATE sale_items SET cost_snapshot = ?, line_profit = ? WHERE id = ?')
+            .bind(item.cost_snapshot, item.line_profit, item.sale_item_id)
+        );
+      }
+
+      if (
+        Math.abs(replay.stock_qty - oldStock) >= 1e-6 ||
+        Math.abs(replay.cost_wac - oldWac) >= 0.01 ||
+        Math.abs(nextLastPurCost - Number(v.last_purchase_cost || 0)) >= 0.01
+      ) {
+        stmts.push(
+          db
+            .prepare('UPDATE variants SET stock_qty = ?, cost_wac = ?, last_purchase_cost = ? WHERE id = ?')
+            .bind(replay.stock_qty, replay.cost_wac, nextLastPurCost, v.id)
+        );
+      }
+    }
+  }
+
+  if (!dryRun) {
+    for (const saleId of allAffectedSales) {
+      stmts.push(
+        db
+          .prepare(
+            `UPDATE sales
+             SET total_profit = ROUND(COALESCE((SELECT SUM(line_profit) FROM sale_items WHERE sale_id = sales.id), 0) - less_commission, 2)
+             WHERE id = ?`
+          )
+          .bind(saleId)
+      );
+    }
+
+    for (let i = 0; i < stmts.length; i += 100) {
+      await db.batch(stmts.slice(i, i + 100));
+    }
+  }
+
+  return {
+    variants_recalculated: variantsRes.results.length,
+    affected_sales_count: allAffectedSales.size,
+    affected_sale_ids: Array.from(allAffectedSales),
+    profit_delta: round2(totalProfitDelta),
+    estimated_sales_count: totalEstimated,
+    details,
+  };
+}

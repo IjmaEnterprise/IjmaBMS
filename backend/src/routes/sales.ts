@@ -242,7 +242,7 @@ sales.post('/', requireRole('admin', 'sales', 'accounts'), async (c) => {
   }
 
   if (paidAmount > 0 && body.account_id) {
-    await c.env.DB.prepare('UPDATE accounts SET opening_balance = opening_balance + ? WHERE id = ?')
+    await c.env.DB.prepare('UPDATE accounts SET opening_balance = ROUND(opening_balance + ?, 2) WHERE id = ?')
       .bind(paidAmount, body.account_id)
       .run();
     await c.env.DB.prepare(
@@ -313,6 +313,7 @@ sales.put('/:id', requireRole('admin', 'sales', 'accounts'), async (c) => {
     previous_balance: number;
     net_total: number;
     paid_amount: number;
+    account_id: number | null;
     memo_no: string;
     date: string;
   }>();
@@ -360,8 +361,15 @@ sales.put('/:id', requireRole('admin', 'sales', 'accounts'), async (c) => {
 
   if (old.customer_id) {
     const netDelta = old.net_total - old.paid_amount;
-    await c.env.DB.prepare('UPDATE customers SET current_due = current_due - ? WHERE id = ?')
+    await c.env.DB.prepare('UPDATE customers SET current_due = ROUND(current_due - ?, 2) WHERE id = ?')
       .bind(netDelta, old.customer_id)
+      .run();
+  }
+
+  // Reverse old receipt on old account so editing a paid sale never double-adds cash/bank
+  if (Number(old.paid_amount || 0) > 0 && old.account_id) {
+    await c.env.DB.prepare('UPDATE accounts SET opening_balance = ROUND(opening_balance - ?, 2) WHERE id = ?')
+      .bind(Number(old.paid_amount), old.account_id)
       .run();
   }
 
@@ -466,7 +474,7 @@ sales.put('/:id', requireRole('admin', 'sales', 'accounts'), async (c) => {
   }
 
   if (paidAmount > 0 && body.account_id) {
-    await c.env.DB.prepare('UPDATE accounts SET opening_balance = opening_balance + ? WHERE id = ?')
+    await c.env.DB.prepare('UPDATE accounts SET opening_balance = ROUND(opening_balance + ?, 2) WHERE id = ?')
       .bind(paidAmount, body.account_id)
       .run();
     await c.env.DB.prepare(
@@ -474,6 +482,21 @@ sales.put('/:id', requireRole('admin', 'sales', 'accounts'), async (c) => {
     )
       .bind(body.account_id, date, paidAmount, body.customer_id || null, id, `Sale ${memoNo} (Edited)`, user.id)
       .run();
+    if (body.customer_id) {
+      await c.env.DB.prepare(
+        "INSERT INTO party_payments (party_type, party_id, memo_type, memo_id, memo_no, payment_type, amount, account_id, paid_at, note) VALUES ('customer', ?, 'sale', ?, ?, 'cash_paid', ?, ?, ?, ?)"
+      )
+        .bind(
+          body.customer_id,
+          id,
+          memoNo,
+          paidAmount,
+          body.account_id,
+          new Date().toISOString().slice(0, 16).replace('T', ' '),
+          `Cash received on Sale ${memoNo}`
+        )
+        .run();
+    }
   }
 
   await logAudit(

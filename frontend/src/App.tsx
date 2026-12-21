@@ -41,21 +41,23 @@ function AppRoutes() {
     return <LoginPage />;
   }
 
+  const canAccounts = user.role === 'admin' || user.role === 'accounts';
+
   return (
     <Routes>
       <Route element={<Layout />}>
         <Route path="/" element={<DashboardPage />} />
         <Route path="/products" element={<ProductsPage />} />
         <Route path="/sales" element={<SalesPage />} />
-        <Route path="/purchases" element={<PurchasesPage />} />
+        <Route path="/purchases" element={canAccounts ? <PurchasesPage /> : <Navigate to="/" replace />} />
         <Route path="/customers" element={<CustomersPage />} />
-        <Route path="/expenses" element={<ExpensesPage />} />
+        <Route path="/expenses" element={canAccounts ? <ExpensesPage /> : <Navigate to="/" replace />} />
         <Route path="/mobile-services" element={<MobileServicesPage />} />
-        <Route path="/daybook" element={<DaybookPage />} />
+        <Route path="/daybook" element={canAccounts ? <DaybookPage /> : <Navigate to="/" replace />} />
         <Route path="/returns" element={<ReturnsPage />} />
-        <Route path="/balance-sheet" element={<BalanceSheetPage />} />
-        <Route path="/cash" element={<Placeholder titleKey="cashBook" />} />
-        <Route path="/reports" element={<ReportsPage />} />
+        <Route path="/balance-sheet" element={canAccounts ? <BalanceSheetPage /> : <Navigate to="/" replace />} />
+        <Route path="/cash" element={canAccounts ? <Placeholder titleKey="cashBook" /> : <Navigate to="/" replace />} />
+        <Route path="/reports" element={canAccounts ? <ReportsPage /> : <Navigate to="/" replace />} />
         <Route
           path="/settings"
           element={user.role === 'admin' ? <SettingsPage /> : <Navigate to="/" replace />}

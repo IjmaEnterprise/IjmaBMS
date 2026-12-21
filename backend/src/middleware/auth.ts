@@ -13,8 +13,24 @@ export const authMiddleware = createMiddleware<{
 
   const token = authHeader.slice(7);
   try {
-    const payload = await verify(token, c.env.JWT_SECRET, 'HS256');
-    c.set('user', payload as unknown as JwtUser);
+    const payload = (await verify(token, c.env.JWT_SECRET, 'HS256')) as unknown as JwtUser;
+    const dbUser = await c.env.DB.prepare(
+      'SELECT id, username, name, role, lang, is_active FROM users WHERE id = ?'
+    )
+      .bind(payload.id)
+      .first<JwtUser & { is_active: number }>();
+
+    if (!dbUser || !dbUser.is_active) {
+      return c.json({ error: 'Account inactive or not found' }, 401);
+    }
+
+    c.set('user', {
+      id: dbUser.id,
+      username: dbUser.username,
+      name: dbUser.name,
+      role: dbUser.role,
+      lang: dbUser.lang,
+    });
     await next();
   } catch {
     return c.json({ error: 'Invalid or expired token' }, 401);

@@ -1,6 +1,6 @@
 import { Hono } from 'hono';
 import { authMiddleware, requireRole } from '../middleware/auth';
-import { recalculateVariants } from '../lib/inventory';
+import { recalculateAllInventory } from '../lib/inventory';
 import { logAudit } from '../lib/audit';
 import type { AppVariables, Env } from '../types';
 
@@ -53,12 +53,12 @@ settings.get('/accounts', async (c) => {
 settings.post('/accounts', requireRole('admin'), async (c) => {
   const { name, type, opening_balance } = await c.req.json<{
     name: string;
-    type: 'cash' | 'bank' | 'mfs';
+    type: 'cash' | 'bank' | 'mfs' | 'sim' | 'flexiload';
     opening_balance?: number;
   }>();
 
-  if (!name || !['cash', 'bank', 'mfs'].includes(type)) {
-    return c.json({ error: 'Valid name and type (cash, bank, mfs) are required' }, 400);
+  if (!name || !['cash', 'bank', 'mfs', 'sim', 'flexiload'].includes(type)) {
+    return c.json({ error: 'Valid name and type (cash, bank, mfs, sim, flexiload) are required' }, 400);
   }
 
   const res = await c.env.DB.prepare(
@@ -171,7 +171,9 @@ settings.get('/backup', requireRole('admin'), async (c) => {
 
 settings.post('/restore', requireRole('admin'), async (c) => {
   const currentUser = c.get('user');
-  const body = await c.req.json<{ tables?: Record<string, Record<string, unknown>[]> }>();
+  const body = await c.req
+    .json<{ tables?: Record<string, Record<string, unknown>[]> }>()
+    .catch(() => null);
   if (!body?.tables || typeof body.tables !== 'object') {
     return c.json({ error: 'Invalid backup file' }, 400);
   }
@@ -341,20 +343,12 @@ settings.post('/restore', requireRole('admin'), async (c) => {
   });
 });
 
-// Admin Inventory & Historical COGS Reconciliation (Chronological FIFO Replay)
+// Admin Inventory & Historical COGS Reconciliation (Bulk Chronological FIFO Replay)
 settings.post('/recalculate-inventory', requireRole('admin'), async (c) => {
   const user = c.get('user');
   const dryRun = c.req.query('dry_run') === '1' || c.req.query('dry_run') === 'true';
 
-  const { results: variants } = await c.env.DB.prepare('SELECT id FROM variants ORDER BY id ASC').all<{
-    id: number;
-  }>();
-
-  const summary = await recalculateVariants(
-    c.env.DB,
-    variants.map((v) => v.id),
-    { dryRun }
-  );
+  const summary = await recalculateAllInventory(c.env.DB, { dryRun });
 
   const stockChanged = summary.details.filter(
     (d) => Math.abs(d.new_stock_qty - d.old_stock_qty) >= 0.0001

@@ -152,13 +152,16 @@ expenses.put('/:id', async (c) => {
 
 expenses.delete('/:id', async (c) => {
   const id = Number(c.req.param('id'));
-  const existing = await c.env.DB.prepare('SELECT amount, account_id FROM expenses WHERE id = ?')
+  const existing = await c.env.DB.prepare('SELECT amount, account_id, accounting_type FROM expenses WHERE id = ?')
     .bind(id)
-    .first<{ amount: number; account_id: number }>();
+    .first<{ amount: number; account_id: number; accounting_type: string }>();
   if (!existing) return c.json({ error: 'Expense not found' }, 404);
 
   if (existing.account_id) {
-    await c.env.DB.prepare('UPDATE accounts SET opening_balance = opening_balance + ? WHERE id = ?')
+    const wasInflow = existing.accounting_type === 'owner_capital';
+    await c.env.DB.prepare(
+      `UPDATE accounts SET opening_balance = ROUND(opening_balance ${wasInflow ? '-' : '+'} ?, 2) WHERE id = ?`
+    )
       .bind(existing.amount, existing.account_id)
       .run();
   }
@@ -283,7 +286,7 @@ expenses.get('/pnl', async (c) => {
   const to = c.req.query('to') || new Date().toISOString().slice(0, 10);
 
   const salesRow = await c.env.DB.prepare(
-    `SELECT COALESCE(SUM(final_payable), 0) as total_sales, COALESCE(SUM(total_profit), 0) as gross_profit
+    `SELECT COALESCE(SUM(net_total), 0) as total_sales, COALESCE(SUM(total_profit), 0) as gross_profit
      FROM sales WHERE date >= ? AND date <= ?`
   )
     .bind(from, to)
@@ -484,20 +487,8 @@ expenses.get('/balance-sheet', async (c) => {
   const expMap: Record<string, number> = {};
   for (const r of expRows) expMap[r.accounting_type] = Number(r.total || 0);
 
-  const salesPaidRow = await c.env.DB.prepare('SELECT COALESCE(SUM(paid_amount), 0) as total FROM sales').first<{ total: number }>();
-  const mfsSaleRow = await c.env.DB.prepare("SELECT COALESCE(SUM(cash_amount), 0) as total FROM mobile_transactions WHERE tx_type = 'sale'").first<{ total: number }>();
-  const mfsLoadRow = await c.env.DB.prepare("SELECT COALESCE(SUM(cash_amount), 0) as total FROM mobile_transactions WHERE tx_type = 'load'").first<{ total: number }>();
-
-  const cashAndMfs =
-    Number(accRow?.total || 0) +
-    Number(salesPaidRow?.total || 0) +
-    Number(mfsSaleRow?.total || 0) -
-    Number(purPaidRow?.total || 0) -
-    (expMap['operating_expense'] || 0) -
-    (expMap['fixed_asset'] || 0) -
-    (expMap['security_deposit'] || 0) -
-    (expMap['owner_drawing'] || 0) -
-    Number(mfsLoadRow?.total || 0);
+  // accounts.opening_balance is maintained as the live running balance across all Cash, Bank, MFS, and SIM accounts
+  const cashAndMfs = Number(accRow?.total || 0);
   const stockValue = Number(stockRow?.total || 0);
   const customerDue = Number(custDueRow?.total || 0);
   const fixedAssets = expMap['fixed_asset'] || 0;

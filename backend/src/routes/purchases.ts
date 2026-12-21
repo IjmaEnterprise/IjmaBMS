@@ -200,7 +200,7 @@ purchases.post('/', requireRole('admin', 'accounts'), async (c) => {
   }
 
   if (paidAmount > 0 && body.account_id) {
-    await c.env.DB.prepare('UPDATE accounts SET opening_balance = opening_balance - ? WHERE id = ?')
+    await c.env.DB.prepare('UPDATE accounts SET opening_balance = ROUND(opening_balance - ?, 2) WHERE id = ?')
       .bind(paidAmount, body.account_id)
       .run();
     await c.env.DB.prepare(
@@ -256,6 +256,8 @@ purchases.put('/:id', requireRole('admin', 'accounts'), async (c) => {
   const old = await c.env.DB.prepare('SELECT * FROM purchases WHERE id = ?').bind(id).first<{
     supplier_id: number | null;
     due_amount: number;
+    paid_amount: number;
+    account_id: number | null;
     memo_no: string;
     date: string;
   }>();
@@ -308,8 +310,15 @@ purchases.put('/:id', requireRole('admin', 'accounts'), async (c) => {
   await c.env.DB.prepare('DELETE FROM purchase_items WHERE purchase_id = ?').bind(id).run();
 
   if (old.supplier_id && old.due_amount !== 0) {
-    await c.env.DB.prepare('UPDATE suppliers SET current_due = current_due - ? WHERE id = ?')
+    await c.env.DB.prepare('UPDATE suppliers SET current_due = ROUND(current_due - ?, 2) WHERE id = ?')
       .bind(old.due_amount, old.supplier_id)
+      .run();
+  }
+
+  // Reverse old payment on old account so editing a paid purchase never double-deducts cash/bank
+  if (Number(old.paid_amount || 0) > 0 && old.account_id) {
+    await c.env.DB.prepare('UPDATE accounts SET opening_balance = ROUND(opening_balance + ?, 2) WHERE id = ?')
+      .bind(Number(old.paid_amount), old.account_id)
       .run();
   }
 
@@ -409,7 +418,7 @@ purchases.put('/:id', requireRole('admin', 'accounts'), async (c) => {
   }
 
   if (paidAmount > 0 && body.account_id) {
-    await c.env.DB.prepare('UPDATE accounts SET opening_balance = opening_balance - ? WHERE id = ?')
+    await c.env.DB.prepare('UPDATE accounts SET opening_balance = ROUND(opening_balance - ?, 2) WHERE id = ?')
       .bind(paidAmount, body.account_id)
       .run();
     await c.env.DB.prepare(
@@ -417,6 +426,21 @@ purchases.put('/:id', requireRole('admin', 'accounts'), async (c) => {
     )
       .bind(body.account_id, date, paidAmount, body.supplier_id || null, id, `Purchase ${memoNo} (Edited)`, user.id)
       .run();
+    if (body.supplier_id) {
+      await c.env.DB.prepare(
+        "INSERT INTO party_payments (party_type, party_id, memo_type, memo_id, memo_no, payment_type, amount, account_id, paid_at, note) VALUES ('supplier', ?, 'purchase', ?, ?, 'cash_paid', ?, ?, ?, ?)"
+      )
+        .bind(
+          body.supplier_id,
+          id,
+          memoNo,
+          paidAmount,
+          body.account_id,
+          new Date().toISOString().slice(0, 16).replace('T', ' '),
+          `Cash paid on Purchase ${memoNo}`
+        )
+        .run();
+    }
   }
 
   await logAudit(

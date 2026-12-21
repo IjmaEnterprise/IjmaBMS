@@ -4,7 +4,7 @@ import { postJournalEntry, reverseJournalEntry, toPaisa } from '../lib/journal';
 import type { AppVariables, Env } from '../types';
 
 const accounting = new Hono<{ Bindings: Env; Variables: AppVariables }>();
-accounting.use('*', authMiddleware);
+accounting.use('*', authMiddleware, requireRole('admin', 'accounts'));
 
 accounting.get('/coa', async (c) => {
   const { results } = await c.env.DB.prepare('SELECT * FROM chart_of_accounts ORDER BY code ASC').all();
@@ -338,7 +338,7 @@ accounting.get('/statements', async (c) => {
   ).bind(from, to).first<{ card_profit: number }>();
 
   const expAgg = await c.env.DB.prepare(
-    "SELECT COALESCE(SUM(amount), 0) as op_exp FROM expenses WHERE date >= ? AND date <= ? AND accounting_type NOT IN ('fixed_asset', 'owner_capital', 'owner_drawing')"
+    "SELECT COALESCE(SUM(amount), 0) as op_exp FROM expenses WHERE date >= ? AND date <= ? AND accounting_type NOT IN ('fixed_asset', 'security_deposit', 'owner_capital', 'owner_drawing')"
   ).bind(from, to).first<{ op_exp: number }>();
 
   const netSales = +(salesAgg?.net_sales ?? 0).toFixed(2);
@@ -379,7 +379,7 @@ accounting.get('/performance', async (c) => {
 
   const { results: expRows } = await c.env.DB.prepare(
     `SELECT ${groupExpr} as period, COALESCE(SUM(amount), 0) as expenses
-     FROM expenses ${whereYear ? whereYear + " AND" : "WHERE"} accounting_type NOT IN ('fixed_asset', 'owner_capital', 'owner_drawing')
+     FROM expenses ${whereYear ? whereYear + " AND" : "WHERE"} accounting_type NOT IN ('fixed_asset', 'security_deposit', 'owner_capital', 'owner_drawing')
      GROUP BY period ORDER BY period ASC`
   ).bind(...bindArgs).all<{ period: string; expenses: number }>();
 

@@ -29,19 +29,12 @@ dashboard.get('/', async (c) => {
      ), 0) as total FROM suppliers s`
   ).first<{ total: number }>();
 
+  // accounts.opening_balance is maintained as the live running balance on every sale, purchase, expense, payment, and mobile tx
   const cashBal = await c.env.DB.prepare(
-    "SELECT COALESCE(SUM(opening_balance), 0) as total FROM accounts WHERE type = 'cash' AND is_active = 1"
+    "SELECT COALESCE(SUM(opening_balance), 0) as total FROM accounts WHERE type IN ('cash', 'bank') AND is_active = 1"
   ).first<{ total: number }>();
 
-  const cashInRow = await c.env.DB.prepare(
-    "SELECT (SELECT COALESCE(SUM(paid_amount), 0) FROM sales) + (SELECT COALESCE(SUM(cash_amount), 0) FROM mobile_transactions WHERE tx_type = 'sale') as total"
-  ).first<{ total: number }>();
-
-  const cashOutRow = await c.env.DB.prepare(
-    "SELECT (SELECT COALESCE(SUM(paid_amount), 0) FROM purchases) + (SELECT COALESCE(SUM(amount), 0) FROM expenses WHERE accounting_type != 'owner_capital') + (SELECT COALESCE(SUM(cash_amount), 0) FROM mobile_transactions WHERE tx_type = 'load') as total"
-  ).first<{ total: number }>();
-
-  const currentCash = (cashBal?.total ?? 0) + (cashInRow?.total ?? 0) - (cashOutRow?.total ?? 0);
+  const currentCash = Number(cashBal?.total ?? 0);
 
   const { results: supplierDues } = await c.env.DB.prepare(
     `SELECT s.id, s.name,
@@ -63,10 +56,10 @@ dashboard.get('/', async (c) => {
 
   return c.json({
     total_items: stockStats?.total_items ?? 0,
-    total_stock_value: stockStats?.total_stock_value ?? 0,
+    total_stock_value: +Number(stockStats?.total_stock_value ?? 0).toFixed(2),
     low_stock_count: stockStats?.low_stock_count ?? 0,
-    customer_due: custDue?.total ?? 0,
-    supplier_due: supDue?.total ?? 0,
+    customer_due: +Number(custDue?.total ?? 0).toFixed(2),
+    supplier_due: +Number(supDue?.total ?? 0).toFixed(2),
     current_cash: +currentCash.toFixed(2),
     supplier_dues: supplierDues,
   });
@@ -164,7 +157,7 @@ dashboard.get('/daybook', requireRole('admin', 'accounts'), async (c) => {
   for (const r of expRows) {
     const d = getDay(r.date);
     const amt = Number(r.amount || 0);
-    if (r.accounting_type === 'fixed_asset') d.fixed_assets += amt;
+    if (r.accounting_type === 'fixed_asset' || r.accounting_type === 'security_deposit') d.fixed_assets += amt;
     else if (r.accounting_type === 'owner_drawing') d.owner_drawing += amt;
     else if (r.accounting_type === 'owner_capital') d.owner_capital += amt;
     else d.operating_cost += amt;
@@ -238,8 +231,8 @@ dashboard.get('/daybook', requireRole('admin', 'accounts'), async (c) => {
     totals.mfs_out;
   const netCashFlow = totalCashIn - totalCashOut;
   const currentTotalBalance = accounts.reduce((s, a) => s + Number(a.opening_balance || 0), 0);
-  const openingBalance = currentTotalBalance;
-  const closingBalance = openingBalance + netCashFlow;
+  const closingBalance = currentTotalBalance;
+  const openingBalance = closingBalance - netCashFlow;
 
   const entries = [
     ...salesRows.map((r) => ({ id: r.id, date: r.date, type: 'Sale', ref_no: r.memo_no, details: r.customer_name || 'Walk-in', total: r.final_payable, cash_flow: r.paid_amount, route: '/sales' })),
@@ -290,6 +283,8 @@ dashboard.get('/daybook', requireRole('admin', 'accounts'), async (c) => {
 // Daily Board: Sales vs Purchases (Server-Side Aggregation)
 dashboard.get('/daily-board', async (c) => {
   try {
+    const user = c.get('user');
+    const hideCost = user.role === 'sales';
     const today = new Date().toISOString().slice(0, 10);
     const d7 = new Date();
     d7.setDate(d7.getDate() - 6);
@@ -368,10 +363,15 @@ dashboard.get('/daily-board', async (c) => {
     };
 
     for (const r of soldRows.filter(matchFilter)) {
-      getDay(String(r.date)).sold_items.push({
+      const entry: Record<string, unknown> = {
         ...r,
         payment_mode: Number(r.paid_amount || 0) >= Number(r.net_total || 0) ? String(r.account_name || 'Cash') : 'Due',
-      });
+      };
+      if (hideCost) {
+        entry.cost_at_sale = undefined;
+        entry.profit = undefined;
+      }
+      getDay(String(r.date)).sold_items.push(entry);
     }
     for (const r of purRows.filter(matchFilter)) {
       getDay(String(r.date)).purchased_items.push({
@@ -382,7 +382,7 @@ dashboard.get('/daily-board', async (c) => {
     for (const r of expRows) {
       const d = getDay(String(r.date));
       const t = String(r.accounting_type || 'operating');
-      if (t === 'fixed_asset' || t === 'owner_drawing') d.other_outflows.push(r);
+      if (t === 'fixed_asset' || t === 'security_deposit' || t === 'owner_drawing') d.other_outflows.push(r);
       else if (t !== 'owner_capital') d.expenses.push(r);
     }
 

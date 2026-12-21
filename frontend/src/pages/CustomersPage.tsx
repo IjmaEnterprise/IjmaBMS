@@ -310,26 +310,30 @@ export default function CustomersPage() {
                 e.preventDefault();
                 if (!payForm.amount || Number(payForm.amount) <= 0) return;
                 const pType = tab === 'suppliers' ? 'supplier' : 'customer';
-                await api(`/api/parties/${pType}/${ledgerParty.id}/payments`, {
-                  method: 'POST',
-                  body: JSON.stringify({
-                    payment_type: payForm.payment_type,
-                    amount: Number(payForm.amount),
-                    account_id: Number(payForm.account_id),
-                    paid_at: payForm.paid_at.replace('T', ' '),
-                    note: payForm.note,
-                  }),
-                });
-                const [payRes, listRes] = await Promise.all([
-                  api<{ items: typeof payments; memos: typeof memos }>(`/api/parties/${pType}/${ledgerParty.id}/payments`),
-                  api<{ items: Party[] }>(`/api/parties/${tab}`),
-                ]);
-                setPayments(payRes.items);
-                setMemos(payRes.memos || []);
-                setItems(listRes.items);
-                const updated = listRes.items.find((x) => x.id === ledgerParty.id);
-                if (updated) setLedgerParty(updated);
-                setPayForm({ ...payForm, amount: '', note: '' });
+                try {
+                  await api(`/api/parties/${pType}/${ledgerParty.id}/payments`, {
+                    method: 'POST',
+                    body: JSON.stringify({
+                      payment_type: payForm.payment_type,
+                      amount: Number(payForm.amount),
+                      account_id: Number(payForm.account_id),
+                      paid_at: payForm.paid_at.replace('T', ' '),
+                      note: payForm.note,
+                    }),
+                  });
+                  const [payRes, listRes] = await Promise.all([
+                    api<{ items: typeof payments; memos: typeof memos }>(`/api/parties/${pType}/${ledgerParty.id}/payments`),
+                    api<{ items: Party[] }>(`/api/parties/${tab}`),
+                  ]);
+                  setPayments(payRes.items);
+                  setMemos(payRes.memos || []);
+                  setItems(listRes.items);
+                  const updated = listRes.items.find((x) => x.id === ledgerParty.id);
+                  if (updated) setLedgerParty(updated);
+                  setPayForm({ ...payForm, amount: '', note: '' });
+                } catch (err) {
+                  alert(err instanceof Error ? err.message : 'Payment failed');
+                }
               }}
               className="bg-slate-50 rounded-xl border border-slate-200 p-4 grid grid-cols-1 sm:grid-cols-5 gap-3 items-end"
             >

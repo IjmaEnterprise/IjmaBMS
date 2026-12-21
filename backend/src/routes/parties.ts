@@ -1,5 +1,6 @@
 import { Hono } from 'hono';
 import { authMiddleware, requireRole } from '../middleware/auth';
+import { assertPeriodOpen } from '../lib/journal';
 import type { AppVariables, Env } from '../types';
 
 const parties = new Hono<{ Bindings: Env; Variables: AppVariables }>();
@@ -51,44 +52,6 @@ parties.post('/customers', requireRole('admin', 'sales', 'accounts'), async (c) 
     .run();
 
   return c.json({ id: res.meta.last_row_id }, 201);
-});
-
-parties.patch('/suppliers/:id', requireRole('admin', 'accounts'), async (c) => {
-  const id = Number(c.req.param('id'));
-  const body = await c.req.json<{
-    name?: string;
-    shop?: string;
-    phone?: string;
-    address?: string;
-    opening_due?: number;
-  }>();
-
-  await c.env.DB.prepare(
-    `UPDATE suppliers
-     SET name = COALESCE(?, name),
-         shop = COALESCE(?, shop),
-         phone = COALESCE(?, phone),
-         address = COALESCE(?, address),
-         opening_due = COALESCE(?, opening_due)
-     WHERE id = ?`
-  )
-    .bind(
-      body.name?.trim() ?? null,
-      body.shop?.trim() ?? null,
-      body.phone?.trim() ?? null,
-      body.address?.trim() ?? null,
-      body.opening_due !== undefined ? Number(body.opening_due) : null,
-      id
-    )
-    .run();
-
-  if (body.name?.trim()) {
-    await c.env.DB.prepare('UPDATE purchases SET supplier_name = ? WHERE supplier_id = ?')
-      .bind(body.name.trim(), id)
-      .run();
-  }
-
-  return c.json({ ok: true });
 });
 
 parties.patch('/customers/:id', requireRole('admin', 'accounts'), async (c) => {
@@ -249,11 +212,15 @@ parties.get('/:type/:id/payments', async (c) => {
   return c.json({ items: payments, memos });
 });
 
-parties.post('/:type/:id/payments', async (c) => {
+parties.post('/:type/:id/payments', requireRole('admin', 'accounts', 'sales'), async (c) => {
+  const user = c.get('user');
   const type = c.req.param('type');
   const id = Number(c.req.param('id'));
   if (type !== 'supplier' && type !== 'customer') {
     return c.json({ error: 'Invalid party type' }, 400);
+  }
+  if (type === 'supplier' && user.role === 'sales') {
+    return c.json({ error: 'Forbidden' }, 403);
   }
   const body = await c.req.json<{
     amount: number;
@@ -266,11 +233,17 @@ parties.post('/:type/:id/payments', async (c) => {
     note?: string;
   }>();
   const amount = Number(body.amount || 0);
-  if (amount <= 0) return c.json({ error: 'Amount must be > 0' }, 400);
+  if (!Number.isFinite(amount) || amount <= 0) return c.json({ error: 'Amount must be > 0' }, 400);
 
   const accountId = Number(body.account_id || 1);
   const paidAt = body.paid_at || new Date().toISOString().slice(0, 16).replace('T', ' ');
   const paymentType = body.payment_type || 'due_payment';
+
+  try {
+    await assertPeriodOpen(c.env.DB, paidAt.slice(0, 10));
+  } catch (err) {
+    return c.json({ error: err instanceof Error ? err.message : 'Accounting period is locked' }, 400);
+  }
 
   const res = await c.env.DB.prepare(
     `INSERT INTO party_payments (party_type, party_id, memo_type, memo_id, memo_no, payment_type, amount, account_id, paid_at, note)
@@ -291,66 +264,26 @@ parties.post('/:type/:id/payments', async (c) => {
     .run();
 
   if (type === 'supplier') {
-    await c.env.DB.prepare('UPDATE suppliers SET current_due = current_due - ? WHERE id = ?').bind(amount, id).run();
+    await c.env.DB.prepare('UPDATE suppliers SET current_due = ROUND(current_due - ?, 2) WHERE id = ?').bind(amount, id).run();
+    // Do NOT mutate purchases.paid_amount (would double-count with party_payments in current_due & cash flow)
     if (body.memo_id && body.memo_type === 'purchase') {
-      await c.env.DB.prepare(
-        'UPDATE purchases SET paid_amount = paid_amount + ?, due_amount = MAX(0, due_amount - ?) WHERE id = ?'
-      )
-        .bind(amount, amount, body.memo_id)
+      await c.env.DB.prepare('UPDATE purchases SET due_amount = ROUND(MAX(0, due_amount - ?), 2) WHERE id = ?')
+        .bind(amount, body.memo_id)
         .run();
     }
-    await c.env.DB.prepare('UPDATE accounts SET opening_balance = opening_balance - ? WHERE id = ?').bind(amount, accountId).run();
+    await c.env.DB.prepare('UPDATE accounts SET opening_balance = ROUND(opening_balance - ?, 2) WHERE id = ?').bind(amount, accountId).run();
   } else {
-    await c.env.DB.prepare('UPDATE customers SET current_due = current_due - ? WHERE id = ?').bind(amount, id).run();
+    await c.env.DB.prepare('UPDATE customers SET current_due = ROUND(current_due - ?, 2) WHERE id = ?').bind(amount, id).run();
+    // Do NOT mutate sales.paid_amount (would double-count); update closing_balance safely (sales has no due_amount column)
     if (body.memo_id && body.memo_type === 'sale') {
-      await c.env.DB.prepare(
-        'UPDATE sales SET paid_amount = paid_amount + ?, due_amount = MAX(0, due_amount - ?) WHERE id = ?'
-      )
-        .bind(amount, amount, body.memo_id)
+      await c.env.DB.prepare('UPDATE sales SET closing_balance = ROUND(MAX(0, closing_balance - ?), 2) WHERE id = ?')
+        .bind(amount, body.memo_id)
         .run();
     }
-    await c.env.DB.prepare('UPDATE accounts SET opening_balance = opening_balance + ? WHERE id = ?').bind(amount, accountId).run();
+    await c.env.DB.prepare('UPDATE accounts SET opening_balance = ROUND(opening_balance + ?, 2) WHERE id = ?').bind(amount, accountId).run();
   }
 
   return c.json({ id: res.meta.last_row_id }, 201);
-});
-
-parties.patch('/suppliers/:id', requireRole('admin', 'accounts'), async (c) => {
-  const id = Number(c.req.param('id'));
-  const body = await c.req.json<{
-    name?: string;
-    shop?: string;
-    phone?: string;
-    address?: string;
-    opening_due?: number;
-  }>();
-
-  await c.env.DB.prepare(
-    `UPDATE suppliers
-     SET name = COALESCE(?, name),
-         shop = COALESCE(?, shop),
-         phone = COALESCE(?, phone),
-         address = COALESCE(?, address),
-         opening_due = COALESCE(?, opening_due)
-     WHERE id = ?`
-  )
-    .bind(
-      body.name?.trim() ?? null,
-      body.shop?.trim() ?? null,
-      body.phone?.trim() ?? null,
-      body.address?.trim() ?? null,
-      body.opening_due !== undefined ? Number(body.opening_due) : null,
-      id
-    )
-    .run();
-
-  if (body.name?.trim()) {
-    await c.env.DB.prepare('UPDATE purchases SET supplier_name = ? WHERE supplier_id = ?')
-      .bind(body.name.trim(), id)
-      .run();
-  }
-
-  return c.json({ ok: true });
 });
 
 export default parties;
