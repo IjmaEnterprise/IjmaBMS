@@ -70,6 +70,8 @@ export default function ProductsPage() {
   const [subCats, setSubCats] = useState<Option[]>([]);
   const [brands, setBrands] = useState<Option[]>([]);
   const [showManageModal, setShowManageModal] = useState(false);
+  const [newBrandName, setNewBrandName] = useState('');
+  const [newCatName, setNewCatName] = useState('');
   const renameFileRef = useRef<HTMLInputElement | null>(null);
   const [groups, setGroups] = useState<Option[]>([]);
 
@@ -962,6 +964,19 @@ export default function ProductsPage() {
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
               <div>
                 <div className="text-xs font-semibold text-slate-700 uppercase mb-2">Companies / Brands ({brands.length})</div>
+                <form
+                  onSubmit={async (e) => {
+                    e.preventDefault();
+                    if (!newBrandName.trim()) return;
+                    await api('/api/catalog/brands', { method: 'POST', body: JSON.stringify({ name_en: newBrandName.trim() }) });
+                    setNewBrandName('');
+                    load();
+                  }}
+                  className="flex gap-1.5 mb-2"
+                >
+                  <input type="text" placeholder="New company name..." value={newBrandName} onChange={(e) => setNewBrandName(e.target.value)} className="flex-1 px-2.5 py-1.5 rounded border border-slate-300 text-xs" />
+                  <button type="submit" className="px-3 py-1.5 rounded bg-slate-900 text-white text-xs font-semibold">+ Add</button>
+                </form>
                 <div className="divide-y divide-slate-100 border rounded-lg max-h-72 overflow-y-auto">
                   {brands.map((b) => (
                     <div key={b.id} className="flex items-center justify-between px-3 py-2 text-xs">
@@ -985,6 +1000,19 @@ export default function ProductsPage() {
               </div>
               <div>
                 <div className="text-xs font-semibold text-slate-700 uppercase mb-2">Categories ({subCats.length})</div>
+                <form
+                  onSubmit={async (e) => {
+                    e.preventDefault();
+                    if (!newCatName.trim()) return;
+                    await api('/api/catalog/sub-categories', { method: 'POST', body: JSON.stringify({ name_en: newCatName.trim(), main_category_id: mainCats[0]?.id || 1 }) });
+                    setNewCatName('');
+                    load();
+                  }}
+                  className="flex gap-1.5 mb-2"
+                >
+                  <input type="text" placeholder="New category name..." value={newCatName} onChange={(e) => setNewCatName(e.target.value)} className="flex-1 px-2.5 py-1.5 rounded border border-slate-300 text-xs" />
+                  <button type="submit" className="px-3 py-1.5 rounded bg-slate-900 text-white text-xs font-semibold">+ Add</button>
+                </form>
                 <div className="divide-y divide-slate-100 border rounded-lg max-h-72 overflow-y-auto">
                   {subCats.map((s) => (
                     <div key={s.id} className="flex items-center justify-between px-3 py-2 text-xs">

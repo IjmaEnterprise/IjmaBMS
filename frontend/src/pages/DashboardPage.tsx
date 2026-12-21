@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { Wallet, ShoppingCart, Users, FileText, AlertTriangle, Plus, Smartphone, BookOpen, BarChart3, Landmark } from 'lucide-react';
+import { Wallet, ShoppingCart, Users, FileText, AlertTriangle, Plus, Smartphone, BookOpen, BarChart3, Landmark, Eye, EyeOff, SlidersHorizontal } from 'lucide-react';
 import { api } from '../api';
 
 interface DashboardStats {
@@ -15,12 +15,27 @@ interface DashboardStats {
 interface DaybookSummary {
   accounts: { id: number; name: string; type: string; opening_balance: number }[];
   cards_by_operator?: Record<string, { qty: number; face_value: number; cost_value: number }>;
-  days: { date: string; sales_total: number; purchases_total: number }[];
+  days: { date: string; sales_total: number; purchases_total: number; sales_profit?: number; mfs_profit?: number }[];
 }
 
 export default function DashboardPage() {
   const [stats, setStats] = useState<DashboardStats | null>(null);
   const [daybook, setDaybook] = useState<DaybookSummary | null>(null);
+  const [showSeries, setShowSeries] = useState({ sales: true, purchases: true, profit: true });
+  const [hoverIdx, setHoverIdx] = useState<number | null>(null);
+  const [showWalletConfig, setShowWalletConfig] = useState(false);
+  const [hideZeroWallets, setHideZeroWallets] = useState(true);
+  const [hiddenWallets, setHiddenWallets] = useState<number[]>(() => {
+    try { return JSON.parse(localStorage.getItem('dash_hidden_wallets') || '[]'); } catch { return []; }
+  });
+
+  const toggleWallet = (id: number) => {
+    setHiddenWallets((prev) => {
+      const next = prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id];
+      localStorage.setItem('dash_hidden_wallets', JSON.stringify(next));
+      return next;
+    });
+  };
   const [ledgerDate, setLedgerDate] = useState(new Date().toISOString().slice(0, 10));
   const [tLedger, setTLedger] = useState<{
     dr: Array<{ date: string; voucher: string; particulars: string; amount: number }>;
@@ -34,14 +49,19 @@ export default function DashboardPage() {
     qty: number; unit: string; rate: number; amount: number; profit: number; payment_mode: string;
   }>>([]);
 
+  const todayStr = new Date().toISOString().slice(0, 10);
+  const d10 = new Date();
+  d10.setDate(d10.getDate() - 9);
+  const [chartFrom, setChartFrom] = useState(d10.toISOString().slice(0, 10));
+  const [chartTo, setChartTo] = useState(todayStr);
+
   useEffect(() => {
     api<DashboardStats>('/api/dashboard').then(setStats).catch(() => {});
-    const today = new Date().toISOString().slice(0, 10);
-    const d = new Date();
-    d.setDate(d.getDate() - 9);
-    const from = d.toISOString().slice(0, 10);
-    api<DaybookSummary>(`/api/dashboard/daybook?from=${from}&to=${today}`).then(setDaybook).catch(() => {});
   }, []);
+
+  useEffect(() => {
+    api<DaybookSummary>(`/api/dashboard/daybook?from=${chartFrom}&to=${chartTo}`).then(setDaybook).catch(() => {});
+  }, [chartFrom, chartTo]);
 
   useEffect(() => {
     api<typeof tLedger>(`/api/accounting/t-ledger?from=${ledgerDate}&to=${ledgerDate}`).then(setTLedger).catch(() => {});
@@ -50,7 +70,6 @@ export default function DashboardPage() {
       .catch(() => setSoldItems([]));
   }, [ledgerDate]);
 
-  const todayStr = new Date().toISOString().slice(0, 10);
   const todaySales = daybook?.days?.find((d) => d.date === todayStr)?.sales_total ?? 0;
 
   const cards = [
@@ -60,15 +79,32 @@ export default function DashboardPage() {
     { label: 'Supplier Due', value: `৳ ${(stats?.supplier_due ?? 0).toLocaleString()}`, sub: 'Total payable', icon: FileText, color: 'text-rose-600 bg-rose-50' },
   ];
 
-  const chartDays = (daybook?.days || []).slice(0, 10).reverse();
-  const maxVal = Math.max(1, ...chartDays.map((d) => Math.max(d.sales_total, d.purchases_total)));
+  const dayMap = new Map((daybook?.days || []).map((d) => [d.date, d]));
+  const chartDays: Array<{ date: string; sales_total: number; purchases_total: number; sales_profit?: number; mfs_profit?: number }> = [];
+  {
+    const start = new Date(chartFrom + 'T00:00:00');
+    const end = new Date(chartTo + 'T00:00:00');
+    for (let dt = new Date(start), count = 0; dt <= end && count < 31; dt.setDate(dt.getDate() + 1), count++) {
+      const key = dt.toISOString().slice(0, 10);
+      chartDays.push(dayMap.get(key) || { date: key, sales_total: 0, purchases_total: 0, sales_profit: 0, mfs_profit: 0 });
+    }
+  }
+  const maxVal = Math.max(
+    1,
+    ...chartDays.map((d) => Math.max(d.sales_total, d.purchases_total, (d.sales_profit || 0) + (d.mfs_profit || 0)))
+  );
   const accounts = daybook?.accounts || [];
 
-  const getBadgeStyle = (name: string) => {
+  const getWalletBrand = (name: string) => {
     const n = name.toLowerCase();
-    if (n.includes('bkash')) return { bg: 'bg-pink-600 text-white', label: 'bKash' };
-    if (n.includes('nagad')) return { bg: 'bg-orange-500 text-white', label: 'Nagad' };
-    if (n.includes('rocket')) return { bg: 'bg-purple-600 text-white', label: 'Rocket' };
+    if (n.includes('bkash')) return { iconBg: 'bg-pink-50 border-pink-200 text-pink-600', short: 'bK', badgeBg: 'bg-pink-600 text-white', label: 'bKash' };
+    if (n.includes('nagad')) return { iconBg: 'bg-orange-50 border-orange-200 text-orange-600', short: 'Ng', badgeBg: 'bg-orange-500 text-white', label: 'Nagad' };
+    if (n.includes('rocket')) return { iconBg: 'bg-purple-50 border-purple-200 text-purple-600', short: 'Rk', badgeBg: 'bg-purple-600 text-white', label: 'Rocket' };
+    if (n.includes('gp')) return { iconBg: 'bg-sky-50 border-sky-200 text-sky-600', short: 'GP', badgeBg: 'bg-sky-600 text-white', label: 'GP' };
+    if (n.includes('bl')) return { iconBg: 'bg-amber-50 border-amber-200 text-amber-600', short: 'BL', badgeBg: 'bg-amber-500 text-white', label: 'BL' };
+    if (n.includes('robi')) return { iconBg: 'bg-rose-50 border-rose-200 text-rose-600', short: 'Rb', badgeBg: 'bg-rose-600 text-white', label: 'Robi' };
+    if (n.includes('circle')) return { iconBg: 'bg-indigo-50 border-indigo-200 text-indigo-600', short: 'Cr', badgeBg: 'bg-indigo-600 text-white', label: 'Circle' };
+    if (n.includes('teletalk')) return { iconBg: 'bg-emerald-50 border-emerald-200 text-emerald-600', short: 'TT', badgeBg: 'bg-emerald-600 text-white', label: 'Teletalk' };
     return null;
   };
 
@@ -110,78 +146,210 @@ export default function DashboardPage() {
 
       {/* Middle Row: 2 Balanced Panels */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-        {/* Left: Sales vs Purchases (Last 10 Days) */}
-        <div className="bg-white rounded-xl border border-slate-200 p-5 space-y-4">
-          <div className="flex items-center justify-between">
+        {/* Left: Smooth Area Chart (Sales, Purchases, Profit) */}
+        <div className="bg-white rounded-xl border border-slate-200 p-5 flex flex-col justify-between space-y-4">
+          <div className="flex flex-wrap items-start justify-between gap-2">
             <div>
-              <h2 className="text-sm font-bold text-slate-900">Sales vs Purchases (Last 10 Days)</h2>
-              <p className="text-[11px] text-slate-400">Daily comparison overview</p>
+              <h2 className="text-sm font-bold text-slate-900">Sales, Purchases &amp; Profit</h2>
+              <div className="flex items-center gap-1.5 mt-1">
+                <input type="date" value={chartFrom} onChange={(e) => setChartFrom(e.target.value)} className="px-2 py-0.5 rounded border border-slate-200 text-[11px] text-slate-600" />
+                <span className="text-[11px] text-slate-400">to</span>
+                <input type="date" value={chartTo} onChange={(e) => setChartTo(e.target.value)} className="px-2 py-0.5 rounded border border-slate-200 text-[11px] text-slate-600" />
+              </div>
+              <div className="text-[11px] text-slate-500 mt-1.5 tabular-nums">
+                Sales: <span className="font-semibold text-indigo-600">৳ {chartDays.reduce((s, d) => s + d.sales_total, 0).toLocaleString()}</span>
+                {' · '}
+                Purchases: <span className="font-semibold text-purple-600">৳ {chartDays.reduce((s, d) => s + d.purchases_total, 0).toLocaleString()}</span>
+                {' · '}
+                Profit: <span className="font-semibold text-emerald-600">৳ {chartDays.reduce((s, d) => s + (d.sales_profit || 0) + (d.mfs_profit || 0), 0).toLocaleString()}</span>
+              </div>
             </div>
-            <div className="flex items-center gap-3 text-xs text-slate-500">
-              <span className="flex items-center gap-1"><span className="w-2.5 h-2.5 rounded-full bg-emerald-500 inline-block" /> Sales</span>
-              <span className="flex items-center gap-1"><span className="w-2.5 h-2.5 rounded-full bg-slate-800 inline-block" /> Purchases</span>
+            <div className="flex flex-wrap items-center gap-1.5">
+              {[
+                { key: 'sales' as const, label: 'Sales', dot: 'bg-indigo-500' },
+                { key: 'purchases' as const, label: 'Purchases', dot: 'bg-purple-400' },
+                { key: 'profit' as const, label: 'Profit', dot: 'bg-emerald-500' },
+              ].map((s) => {
+                const active = showSeries[s.key];
+                return (
+                  <button
+                    key={s.key}
+                    type="button"
+                    onClick={() => setShowSeries((p) => ({ ...p, [s.key]: !p[s.key] }))}
+                    className={`inline-flex items-center gap-1 px-2 py-1 rounded-full text-[11px] font-medium border transition ${active ? 'bg-white border-slate-200 text-slate-700' : 'bg-slate-50 border-slate-100 text-slate-400 opacity-60'}`}
+                  >
+                    <span className={`w-2 h-2 rounded-full ${s.dot}`} />
+                    {s.label}
+                    {active ? <Eye className="w-3 h-3 text-slate-400" /> : <EyeOff className="w-3 h-3 text-slate-400" />}
+                  </button>
+                );
+              })}
             </div>
           </div>
           {chartDays.length === 0 ? (
             <div className="h-56 flex items-center justify-center text-xs text-slate-400">No data yet.</div>
-          ) : (
-            <div className="h-56 flex items-end gap-2 pt-4">
-              {chartDays.map((d) => (
-                <div key={d.date} className="flex-1 flex flex-col items-center gap-1 h-full justify-end">
-                  <div className="w-full flex items-end justify-center gap-1 h-44">
-                    <div
-                      title={`Sales: ৳${d.sales_total.toLocaleString()}`}
-                      style={{ height: `${Math.max(4, Math.round((d.sales_total / maxVal) * 100))}%` }}
-                      className="w-3 bg-emerald-500 rounded-t"
-                    />
-                    <div
-                      title={`Purchases: ৳${d.purchases_total.toLocaleString()}`}
-                      style={{ height: `${Math.max(4, Math.round((d.purchases_total / maxVal) * 100))}%` }}
-                      className="w-3 bg-slate-800 rounded-t"
-                    />
+          ) : (() => {
+            const W = 500, H = 180, PAD_X = 12, PAD_Y = 16;
+            const pts = (vals: number[]) => {
+              const n = vals.length;
+              return vals.map((v, i) => ({
+                x: n === 1 ? W / 2 : PAD_X + (i / (n - 1)) * (W - PAD_X * 2),
+                y: H - PAD_Y - (Math.max(0, v) / maxVal) * (H - PAD_Y * 2),
+              }));
+            };
+            const smoothPath = (p: { x: number; y: number }[]) => {
+              if (p.length === 0) return '';
+              if (p.length === 1) return `M ${p[0].x} ${p[0].y}`;
+              let d = `M ${p[0].x} ${p[0].y}`;
+              for (let i = 0; i < p.length - 1; i++) {
+                const cx = (p[i].x + p[i + 1].x) / 2;
+                d += ` C ${cx} ${p[i].y}, ${cx} ${p[i + 1].y}, ${p[i + 1].x} ${p[i + 1].y}`;
+              }
+              return d;
+            };
+            const areaPath = (p: { x: number; y: number }[]) => {
+              if (p.length === 0) return '';
+              return `${smoothPath(p)} L ${p[p.length - 1].x} ${H - PAD_Y} L ${p[0].x} ${H - PAD_Y} Z`;
+            };
+            const salesPts = pts(chartDays.map((d) => d.sales_total));
+            const purPts = pts(chartDays.map((d) => d.purchases_total));
+            const profPts = pts(chartDays.map((d) => (d.sales_profit || 0) + (d.mfs_profit || 0)));
+
+            return (
+              <div className="relative space-y-1" onMouseLeave={() => setHoverIdx(null)}>
+                {hoverIdx !== null && chartDays[hoverIdx] && (
+                  <div className="absolute top-0 right-2 z-20 bg-slate-900/95 text-white rounded-lg px-3 py-2 text-[11px] shadow-lg pointer-events-none space-y-0.5 tabular-nums">
+                    <div className="font-bold text-slate-200 border-b border-slate-700 pb-0.5 mb-1">{chartDays[hoverIdx].date}</div>
+                    {showSeries.sales && <div className="flex justify-between gap-4"><span className="text-indigo-300">Sales:</span><span className="font-semibold">৳ {chartDays[hoverIdx].sales_total.toLocaleString()}</span></div>}
+                    {showSeries.purchases && <div className="flex justify-between gap-4"><span className="text-purple-300">Purchases:</span><span className="font-semibold">৳ {chartDays[hoverIdx].purchases_total.toLocaleString()}</span></div>}
+                    {showSeries.profit && <div className="flex justify-between gap-4"><span className="text-emerald-300">Profit:</span><span className="font-semibold">৳ {((chartDays[hoverIdx].sales_profit || 0) + (chartDays[hoverIdx].mfs_profit || 0)).toLocaleString()}</span></div>}
                   </div>
-                  <div className="text-[10px] text-slate-500">{d.date.slice(5)}</div>
+                )}
+                <svg viewBox={`0 0 ${W} ${H}`} className="w-full h-48 overflow-visible">
+                  <defs>
+                    <linearGradient id="gSales" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stopColor="#6366f1" stopOpacity="0.28" /><stop offset="100%" stopColor="#6366f1" stopOpacity="0" /></linearGradient>
+                    <linearGradient id="gPur" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stopColor="#c084fc" stopOpacity="0.25" /><stop offset="100%" stopColor="#c084fc" stopOpacity="0" /></linearGradient>
+                    <linearGradient id="gProf" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stopColor="#10b981" stopOpacity="0.25" /><stop offset="100%" stopColor="#10b981" stopOpacity="0" /></linearGradient>
+                  </defs>
+                  {[0.25, 0.5, 0.75].map((r) => (
+                    <line key={r} x1={PAD_X} y1={PAD_Y + r * (H - PAD_Y * 2)} x2={W - PAD_X} y2={PAD_Y + r * (H - PAD_Y * 2)} stroke="#e2e8f0" strokeDasharray="4 4" strokeWidth="1" />
+                  ))}
+                  {showSeries.purchases && (<><path d={areaPath(purPts)} fill="url(#gPur)" /><path d={smoothPath(purPts)} fill="none" stroke="#c084fc" strokeWidth="2.5" /></>)}
+                  {showSeries.sales && (<><path d={areaPath(salesPts)} fill="url(#gSales)" /><path d={smoothPath(salesPts)} fill="none" stroke="#6366f1" strokeWidth="2.5" /></>)}
+                  {showSeries.profit && (<><path d={areaPath(profPts)} fill="url(#gProf)" /><path d={smoothPath(profPts)} fill="none" stroke="#10b981" strokeWidth="2.5" /></>)}
+                  {hoverIdx !== null && (
+                    <>
+                      <line x1={salesPts[hoverIdx].x} y1={PAD_Y} x2={salesPts[hoverIdx].x} y2={H - PAD_Y} stroke="#94a3b8" strokeDasharray="3 3" strokeWidth="1" />
+                      {showSeries.sales && <circle cx={salesPts[hoverIdx].x} cy={salesPts[hoverIdx].y} r="4" fill="#6366f1" stroke="#fff" strokeWidth="1.5" />}
+                      {showSeries.purchases && <circle cx={purPts[hoverIdx].x} cy={purPts[hoverIdx].y} r="4" fill="#c084fc" stroke="#fff" strokeWidth="1.5" />}
+                      {showSeries.profit && <circle cx={profPts[hoverIdx].x} cy={profPts[hoverIdx].y} r="4" fill="#10b981" stroke="#fff" strokeWidth="1.5" />}
+                    </>
+                  )}
+                  {chartDays.map((_, i) => {
+                    const colW = (W - PAD_X * 2) / chartDays.length;
+                    return (
+                      <rect
+                        key={i}
+                        x={PAD_X + i * colW}
+                        y={0}
+                        width={colW}
+                        height={H}
+                        fill="transparent"
+                        className="cursor-pointer"
+                        onMouseEnter={() => setHoverIdx(i)}
+                      />
+                    );
+                  })}
+                </svg>
+                <div className="flex justify-between px-2 text-[10px] text-slate-400 tabular-nums">
+                  {chartDays.map((d) => <span key={d.date}>{d.date.slice(5)}</span>)}
                 </div>
-              ))}
-            </div>
-          )}
+              </div>
+            );
+          })()}
         </div>
 
         {/* Right: Live Wallet Balances (2-Column Card Grid) */}
         <div className="bg-white rounded-xl border border-slate-200 p-5 space-y-4">
-          <div className="flex items-center justify-between">
+          <div className="flex items-center justify-between gap-2">
             <h2 className="text-sm font-bold text-slate-900">Live Wallet Balances</h2>
-            <span className="text-[11px] px-2 py-0.5 rounded bg-slate-100 text-slate-600 font-medium">Active Accounts</span>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => setHideZeroWallets((v) => !v)}
+                className="text-[11px] px-2 py-0.5 rounded bg-slate-100 hover:bg-slate-200 text-slate-600 font-medium"
+              >
+                {hideZeroWallets ? 'Show 0' : 'Hide 0'}
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowWalletConfig((v) => !v)}
+                className="inline-flex items-center gap-1 text-[11px] px-2 py-0.5 rounded border border-slate-200 hover:bg-slate-50 text-slate-700 font-medium"
+              >
+                <SlidersHorizontal className="w-3 h-3" /> Select
+              </button>
+            </div>
           </div>
+
+          {showWalletConfig && (
+            <div className="p-2.5 rounded-lg bg-slate-50 border border-slate-200 flex flex-wrap gap-2">
+              {accounts.map((a) => (
+                <label key={a.id} className="inline-flex items-center gap-1.5 text-[11px] bg-white px-2 py-1 rounded border border-slate-200 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={!hiddenWallets.includes(a.id)}
+                    onChange={() => toggleWallet(a.id)}
+                  />
+                  <span>{a.name}</span>
+                </label>
+              ))}
+            </div>
+          )}
+
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 max-h-60 overflow-y-auto pr-1">
-            {accounts.map((a) => {
-              const bal = a.id === 1 && stats ? stats.current_cash : Number(a.opening_balance || 0);
-              const opKey = a.name.split(' ')[0].toUpperCase();
-              const opCard = daybook?.cards_by_operator?.[opKey];
-              const badge = getBadgeStyle(a.name);
-              const Icon = a.type === 'bank' ? Landmark : a.type === 'mfs' ? Smartphone : Wallet;
-              return (
-                <div key={a.id} className="rounded-xl border border-slate-200 p-3 flex items-center justify-between gap-2 bg-slate-50/40">
-                  <div className="flex items-center gap-2.5 min-w-0">
-                    <div className="w-8 h-8 rounded-lg bg-white border border-slate-200 flex items-center justify-center shrink-0 text-slate-600">
-                      <Icon className="w-4 h-4" />
+            {accounts
+              .filter((a) => {
+                if (hiddenWallets.includes(a.id)) return false;
+                const bal = a.id === 1 && stats ? stats.current_cash : Number(a.opening_balance || 0);
+                const opKey = a.name.split(' ')[0].toUpperCase();
+                const opCard = daybook?.cards_by_operator?.[opKey];
+                if (hideZeroWallets && bal === 0 && !(opCard && opCard.qty > 0)) return false;
+                return true;
+              })
+              .map((a) => {
+                const bal = a.id === 1 && stats ? stats.current_cash : Number(a.opening_balance || 0);
+                const opKey = a.name.split(' ')[0].toUpperCase();
+                const opCard = daybook?.cards_by_operator?.[opKey];
+                const brand = getWalletBrand(a.name);
+                const Icon = a.type === 'bank' ? Landmark : a.type === 'mfs' ? Smartphone : Wallet;
+                return (
+                  <div key={a.id} className="rounded-xl border border-slate-200 p-3 flex items-center justify-between gap-2 bg-slate-50/40">
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      {brand ? (
+                        <div className={`w-8 h-8 rounded-lg border flex items-center justify-center shrink-0 text-[11px] font-extrabold ${brand.iconBg}`}>
+                          {brand.short}
+                        </div>
+                      ) : (
+                        <div className="w-8 h-8 rounded-lg bg-white border border-slate-200 flex items-center justify-center shrink-0 text-slate-600">
+                          <Icon className="w-4 h-4" />
+                        </div>
+                      )}
+                      <div className="min-w-0">
+                        <div className="text-[11px] text-slate-500 truncate">{a.name}</div>
+                        <div className="text-sm font-bold text-slate-900">৳ {bal.toLocaleString()}</div>
+                      </div>
                     </div>
-                    <div className="min-w-0">
-                      <div className="text-[11px] text-slate-500 truncate">{a.name}</div>
-                      <div className="text-sm font-bold text-slate-900">৳ {bal.toLocaleString()}</div>
-                    </div>
+                    {brand && (
+                      <span className={`text-[10px] px-2 py-0.5 rounded font-semibold shrink-0 ${brand.badgeBg}`}>{brand.label}</span>
+                    )}
+                    {opCard && opCard.qty > 0 && (
+                      <span className="text-[10px] px-2 py-0.5 rounded bg-slate-100 text-slate-700 font-medium shrink-0">
+                        Card: ৳{opCard.face_value.toFixed(0)}
+                      </span>
+                    )}
                   </div>
-                  {badge && (
-                    <span className={`text-[10px] px-2 py-0.5 rounded font-semibold shrink-0 ${badge.bg}`}>{badge.label}</span>
-                  )}
-                  {!badge && opCard && opCard.qty > 0 && (
-                    <span className="text-[10px] px-2 py-0.5 rounded bg-slate-100 text-slate-700 font-medium shrink-0">
-                      Card: ৳{opCard.face_value.toFixed(0)}
-                    </span>
-                  )}
-                </div>
-              );
-            })}
+                );
+              })}
           </div>
         </div>
       </div>

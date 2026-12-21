@@ -173,9 +173,10 @@ purchases.post('/', requireRole('admin', 'accounts'), async (c) => {
     if (variant) {
       const oldQty = Math.max(0, variant.stock_qty);
       const newQty = variant.stock_qty + line.qty;
+      const denom = oldQty + line.qty;
       const newWac =
-        newQty > 0
-          ? Number((((oldQty * variant.cost_wac) + lineFinalCost) / newQty).toFixed(2))
+        denom > 0
+          ? Number((((oldQty * variant.cost_wac) + lineFinalCost) / denom).toFixed(2))
           : exactUnitCost;
 
       await c.env.DB.prepare(
@@ -373,10 +374,18 @@ purchases.put('/:id', requireRole('admin', 'accounts'), async (c) => {
       )
       .run();
 
+    const variant = await c.env.DB.prepare('SELECT stock_qty, cost_wac FROM variants WHERE id = ?')
+      .bind(line.variant_id)
+      .first<{ stock_qty: number; cost_wac: number }>();
+    const oldQty = Math.max(0, variant?.stock_qty ?? 0);
+    const oldWac = Number(variant?.cost_wac ?? 0);
+    const denom = oldQty + line.qty;
+    const newWac = denom > 0 ? Number((((oldQty * oldWac) + lineFinalCost) / denom).toFixed(2)) : exactUnitCost;
+
     await c.env.DB.prepare(
       'UPDATE variants SET stock_qty = stock_qty + ?, cost_wac = ?, last_purchase_cost = ?, sale_price = CASE WHEN ? > 0 THEN ? ELSE sale_price END WHERE id = ?'
     )
-      .bind(line.qty, exactUnitCost, exactUnitCost, line.selling_price, line.selling_price, line.variant_id)
+      .bind(line.qty, newWac, exactUnitCost, line.selling_price, line.selling_price, line.variant_id)
       .run();
 
     // Recalculate profit on already-saved Sales Memos for this variant

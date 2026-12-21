@@ -453,4 +453,27 @@ accounting.get('/analytics', async (c) => {
   return c.json({ from, to, top_categories: topCategories, top_brands: topBrands, top_products: topProducts });
 });
 
+// Product Ledger: all Purchases, Sales & Returns for a variant
+accounting.get('/product-ledger/:variantId', async (c) => {
+  const variantId = Number(c.req.param('variantId'));
+  const { results: pur } = await c.env.DB.prepare(
+    `SELECT p.date, 'Purchase' as type, p.memo_no as ref, COALESCE(p.supplier_name, 'Supplier') as party,
+            pi.qty as qty_in, 0 as qty_out, pi.exact_unit_cost as unit_cost, pi.net_value as total
+     FROM purchase_items pi
+     JOIN purchases p ON p.id = pi.purchase_id
+     WHERE pi.variant_id = ?`
+  ).bind(variantId).all<Record<string, unknown>>();
+
+  const { results: sal } = await c.env.DB.prepare(
+    `SELECT s.date, 'Sale' as type, s.memo_no as ref, COALESCE(s.customer_name, 'Walk-in') as party,
+            0 as qty_in, si.qty as qty_out, si.unit_price as unit_cost, si.line_total as total
+     FROM sale_items si
+     JOIN sales s ON s.id = si.sale_id
+     WHERE si.variant_id = ?`
+  ).bind(variantId).all<Record<string, unknown>>();
+
+  const items = [...pur, ...sal].sort((a, b) => String(b.date).localeCompare(String(a.date)));
+  return c.json({ items });
+});
+
 export default accounting;

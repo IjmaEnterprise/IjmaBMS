@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { Lock, CheckCircle2, AlertTriangle, RefreshCw, Printer } from 'lucide-react';
 import { api } from '../api';
+import ProductSearchSelect from '../components/ProductSearchSelect';
 
 interface OpeningAuditData {
   stock_items: Array<{ id: number; product_name: string; variant_name: string; qty: number; unit_cost: number; value: number }>;
@@ -25,7 +26,10 @@ interface OpeningAuditData {
 }
 
 export default function ReportsPage() {
-  const [tab, setTab] = useState<'opening' | 'ledger' | 'statements' | 'performance' | 'analytics'>('opening');
+  const [tab, setTab] = useState<'opening' | 'ledger' | 'statements' | 'performance' | 'analytics' | 'product_ledger'>('opening');
+  const [variants, setVariants] = useState<Array<{ id: number; product_en: string; variant_en: string; unit: string; stock_qty: number }>>([]);
+  const [selVariantId, setSelVariantId] = useState('');
+  const [moves, setMoves] = useState<Array<{ date: string; type: string; ref: string; party: string; qty_in: number; qty_out: number; unit_cost: number; total: number }>>([]);
   const [opening, setOpening] = useState<OpeningAuditData | null>(null);
   const [tLedger, setTLedger] = useState<{
     from: string; to: string;
@@ -118,7 +122,16 @@ export default function ReportsPage() {
     if (tab === 'statements') loadStatements();
     if (tab === 'performance') loadPerformance();
     if (tab === 'analytics') loadAnalytics();
+    if (tab === 'product_ledger' && variants.length === 0) {
+      api<{ items: typeof variants }>('/api/catalog/variants').then((r) => setVariants(r.items)).catch(() => {});
+    }
   }, [tab]);
+
+  useEffect(() => {
+    if (tab === 'product_ledger' && selVariantId) {
+      api<{ items: typeof moves }>(`/api/accounting/product-ledger/${selVariantId}`).then((r) => setMoves(r.items)).catch(() => setMoves([]));
+    }
+  }, [tab, selVariantId]);
 
   const handleLockOpening = async () => {
     if (!opening) return;
@@ -164,6 +177,7 @@ export default function ReportsPage() {
           { id: 'statements', label: 'Financial Statements' },
           { id: 'performance', label: 'Monthly & Yearly' },
           { id: 'analytics', label: 'Sales Analytics' },
+          { id: 'product_ledger', label: 'Product Ledger' },
         ].map((t) => (
           <button
             key={t.id}
@@ -480,6 +494,56 @@ export default function ReportsPage() {
               </div>
             </div>
           )}
+        </div>
+      )}
+      {tab === 'product_ledger' && (
+        <div className="space-y-4">
+          <div className="bg-white rounded-xl border border-slate-200 p-4 flex flex-wrap items-end gap-3">
+            <div className="flex-1 min-w-[260px]">
+              <label className="block text-xs font-medium text-slate-600 mb-1">Select Product</label>
+              <ProductSearchSelect
+                variants={variants}
+                value={selVariantId}
+                onChange={setSelVariantId}
+                placeholder="Search product by name, company, or SKU..."
+              />
+            </div>
+            {selVariantId && (
+              <div className="text-xs bg-slate-100 px-3 py-2 rounded-lg font-semibold text-slate-800">
+                Current Stock: {variants.find((v) => String(v.id) === selVariantId)?.stock_qty ?? 0} {variants.find((v) => String(v.id) === selVariantId)?.unit}
+              </div>
+            )}
+          </div>
+
+          <div className="bg-white rounded-xl border border-slate-200 overflow-x-auto">
+            <table className="w-full text-xs text-left">
+              <thead className="bg-slate-50 border-b text-slate-600 uppercase">
+                <tr>
+                  <th className="px-3 py-2.5">Date</th>
+                  <th className="px-3 py-2.5">Type</th>
+                  <th className="px-3 py-2.5">Reference / Note</th>
+                  <th className="px-3 py-2.5 text-right">In (+)</th>
+                  <th className="px-3 py-2.5 text-right">Out (-)</th>
+                  <th className="px-3 py-2.5 text-right">Unit Cost (৳)</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {moves.map((m, idx) => (
+                  <tr key={idx} className="hover:bg-slate-50">
+                    <td className="px-3 py-2 text-slate-600">{m.date}</td>
+                    <td className="px-3 py-2 font-semibold uppercase">{m.type}</td>
+                    <td className="px-3 py-2 text-slate-700">{m.ref} ({m.party})</td>
+                    <td className="px-3 py-2 text-right font-semibold text-emerald-600">{m.qty_in > 0 ? `+${m.qty_in}` : '—'}</td>
+                    <td className="px-3 py-2 text-right font-semibold text-rose-600">{m.qty_out > 0 ? m.qty_out : '—'}</td>
+                    <td className="px-3 py-2 text-right">৳ {Number(m.unit_cost || 0).toFixed(2)}</td>
+                  </tr>
+                ))}
+                {(!selVariantId || moves.length === 0) && (
+                  <tr><td colSpan={6} className="px-4 py-6 text-center text-slate-400">{selVariantId ? 'No movements recorded for this product.' : 'Select a product above to view its full purchase, sales & return history.'}</td></tr>
+                )}
+              </tbody>
+            </table>
+          </div>
         </div>
       )}
     </div>
