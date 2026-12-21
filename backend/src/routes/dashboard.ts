@@ -1,5 +1,6 @@
 import { Hono } from 'hono';
 import { authMiddleware, requireRole } from '../middleware/auth';
+import { getGojPerCoil, toDisplaySaleItem } from '../lib/units';
 import type { AppVariables, Env } from '../types';
 
 const dashboard = new Hono<{ Bindings: Env; Variables: AppVariables }>();
@@ -294,13 +295,15 @@ dashboard.get('/daily-board', async (c) => {
     const categoryId = c.req.query('category_id') ? Number(c.req.query('category_id')) : null;
     const brandId = c.req.query('brand_id') ? Number(c.req.query('brand_id')) : null;
 
+    const gojPerCoil = await getGojPerCoil(c.env.DB);
     const { results: soldRows } = await c.env.DB.prepare(
       `SELECT s.id as sale_id, s.date, s.memo_no, COALESCE(s.customer_name, 'Walk-in') as customer_name,
               s.paid_amount, s.net_total, COALESCE(a.name, 'Cash') as account_name,
-              p.name_en as product_name, v.name_en as variant_name, COALESCE(v.unit, 'Pcs') as unit,
+              p.name_en as product_name, v.name_en as variant_name, COALESCE(v.unit, 'Pcs') as base_unit,
+              COALESCE(si.sell_unit, v.unit, 'Pcs') as sell_unit,
               COALESCE(sc.name_en, 'Uncategorized') as category, p.sub_category_id,
               COALESCE(b.name_en, 'No Company') as company, p.brand_id,
-              si.qty, si.unit_price as rate, si.discount_pct as discount, si.line_total as amount,
+              si.qty as base_qty, si.unit_price as base_rate, si.discount_pct as discount, si.line_total as amount,
               si.cost_snapshot as cost_at_sale, si.line_profit as profit
        FROM sale_items si
        JOIN sales s ON s.id = si.sale_id
@@ -363,8 +366,18 @@ dashboard.get('/daily-board', async (c) => {
     };
 
     for (const r of soldRows.filter(matchFilter)) {
+      const disp = toDisplaySaleItem(
+        Number(r.base_qty || 0),
+        Number(r.base_rate || 0),
+        String(r.sell_unit || ''),
+        String(r.base_unit || 'Pcs'),
+        gojPerCoil
+      );
       const entry: Record<string, unknown> = {
         ...r,
+        qty: disp.display_qty,
+        unit: disp.display_unit,
+        rate: disp.display_price,
         payment_mode: Number(r.paid_amount || 0) >= Number(r.net_total || 0) ? String(r.account_name || 'Cash') : 'Due',
       };
       if (hideCost) {

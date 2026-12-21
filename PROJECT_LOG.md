@@ -93,3 +93,24 @@
 - **Next Steps:**
   - Deploy updated `backend` and `frontend` to Cloudflare Workers when ready.
   - Set a strong production `JWT_SECRET` via `wrangler secret put JWT_SECRET` (replacing the dev default in `wrangler.jsonc`).
+
+---
+
+## 2026-12-21 — Complete Wire / Cable Unit Handling (`Coil` / `Goj` / `Meter`) Across Save, Edit, Update, Returns & Summaries
+- **Root Causes Found:**
+  - **Dashboard & Daily Board Summaries (`backend/src/routes/dashboard.ts`):** `GET /api/dashboard/daily-board` selected `v.unit` (`Coil`) and raw `si.qty` / `si.unit_price` without reading `si.sell_unit` or `cable_goj_per_coil`, causing every Goj sale (e.g. `8 Goj @ ৳16`) to appear as a raw fractional Coil (`0.07476636 Coil @ ৳1712`) on both Dashboard "Products Sold" and the Daily Board.
+  - **Precision Drift on Save & Update (`backend/src/routes/sales.ts`, `frontend/src/pages/SalesPage.tsx`):** The frontend pre-divided `qty / factor` and pre-multiplied `unit_price * factor` before sending to the backend, introducing floating-point drift on fractional Goj values and relying on the UI's fallback `108` instead of the DB's `cable_goj_per_coil` (`107`) when editing/viewing memos.
+  - **Missing Goj/Meter Formatting in Secondary Views (`accounting.ts`, `catalog.ts`, `returns.ts`, `ProductsPage.tsx`, `ReportsPage.tsx`, `ReturnsPage.tsx`, `ProductSearchSelect.tsx`):** Product Ledger, Stock Movement History, Sales Analytics, Opening Audit, Product dropdowns, FIFO batch badges, and Returns (both form & history) showed raw Coil decimals (and broken negative Coil strings like `-1C + -12G`).
+- **Changes Made:**
+  - Added shared unit conversion & display helpers: `backend/src/lib/units.ts` (`isCoilUnit`, `normalizeSellUnit`, `getGojPerCoil`, `getUnitFactor`, `resolveLinePricing`, `toDisplaySaleItem`, `parseReturnUnitTag`) and `frontend/src/lib/units.ts` (`isCoilUnit`, `getUnitFactor`, `formatCoilStock`, `formatStockQty`).
+  - Updated `backend/src/routes/sales.ts` (`POST /`, `PUT /:id`, `GET /:id`) to compute exact line totals directly from `sell_qty * sell_price` with zero rounding drift, store high-precision base Coil qty/price, and return `display_qty`, `display_unit`, `display_price`, `unit_factor`, and `goj_per_coil`.
+  - Updated `backend/src/routes/dashboard.ts` (`/daily-board`), `backend/src/routes/accounting.ts` (`/opening-audit`, `/analytics`, `/product-ledger/:variantId`), `backend/src/routes/catalog.ts` (`/variants/:id/history`), and `backend/src/routes/returns.ts` (`GET /`, `POST /`) so every summary, ledger, history, and return displays exact sold/returned `Goj` / `Meter` / `Coil` units and rates.
+  - Updated `frontend/src/pages/SalesPage.tsx`, `ProductsPage.tsx`, `ReportsPage.tsx`, `ReturnsPage.tsx`, and `frontend/src/components/ProductSearchSelect.tsx` to send exact `sell_qty`/`sell_price`/`sell_unit`, load backend `display_*` fields on view & edit, and render Coil stocks cleanly (e.g. `2C + 87G`, `93G`, `-11.5G`).
+- **Verification:**
+  - Unit tests: `backend/test_units.ts`, `backend/test_inventory.ts`, `backend/test_journal.ts`, and `frontend/src/lib/units.ts` formatter checks — **All passed**.
+  - Live wire E2E suite (`11/11` passed): Verified real Memo `#108` (`8 Goj @ ৳16`), Save (`15 Goj`), Edit & Update (`20 Goj` with 5% discount), Fractional Goj (`3.5 Goj @ ৳17.50 = ৳61.25`), Unit Switch (`Goj` → `Meter`), Wire Return (`5 Goj`) across Sales, Dashboard/Daily Board, Returns, Product Ledger, Stock History, Analytics, and Opening Audit.
+  - Full-system E2E regression suite: **15/15 suites passed, 0 failed** (`117` live HTTP calls).
+  - Builds & Wrangler dry-runs: `backend` `tsc --noEmit` + `wrangler deploy --dry-run` and `frontend` `tsc -b && vite build` + `wrangler deploy --dry-run` — **All passed**.
+- **Next Steps:**
+  - Sign in to `http://localhost:5173/` to spot-check Dashboard (`2026-12-03` Memo `#108`), Sales Edit/View, Products, Reports, and Returns visually.
+  - Pull on Home PC (`git pull --rebase origin main`) and deploy `backend` & `frontend` to Cloudflare Workers when ready.

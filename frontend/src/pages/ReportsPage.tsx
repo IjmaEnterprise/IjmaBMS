@@ -2,9 +2,10 @@ import { useEffect, useState } from 'react';
 import { Lock, CheckCircle2, AlertTriangle, RefreshCw, Printer } from 'lucide-react';
 import { api } from '../api';
 import ProductSearchSelect from '../components/ProductSearchSelect';
+import { formatStockQty, isCoilUnit } from '../lib/units';
 
 interface OpeningAuditData {
-  stock_items: Array<{ id: number; product_name: string; variant_name: string; qty: number; unit_cost: number; value: number }>;
+  stock_items: Array<{ id: number; product_name: string; variant_name: string; unit?: string; qty: number; unit_cost: number; value: number }>;
   accounts: Array<{ id: number; name: string; type: string; opening_balance: number }>;
   customers: Array<{ id: number; name: string; opening_due: number }>;
   suppliers: Array<{ id: number; name: string; opening_due: number }>;
@@ -28,8 +29,9 @@ interface OpeningAuditData {
 export default function ReportsPage() {
   const [tab, setTab] = useState<'opening' | 'ledger' | 'statements' | 'performance' | 'analytics' | 'product_ledger'>('opening');
   const [variants, setVariants] = useState<Array<{ id: number; product_en: string; variant_en: string; unit: string; stock_qty: number }>>([]);
+  const [gojPerCoil, setGojPerCoil] = useState(108);
   const [selVariantId, setSelVariantId] = useState('');
-  const [moves, setMoves] = useState<Array<{ date: string; type: string; ref: string; party: string; qty_in: number; qty_out: number; unit_cost: number; total: number }>>([]);
+  const [moves, setMoves] = useState<Array<{ date: string; type: string; ref: string; party: string; qty_in: number; qty_out: number; unit?: string; unit_cost: number; total: number }>>([]);
   const [opening, setOpening] = useState<OpeningAuditData | null>(null);
   const [tLedger, setTLedger] = useState<{
     from: string; to: string;
@@ -48,9 +50,10 @@ export default function ReportsPage() {
   const [perfYear, setPerfYear] = useState(today.slice(0, 4));
   const [perf, setPerf] = useState<{ rows: Array<{ period: string; net_sales: number; cogs: number; gross_profit: number; gross_margin: number; expenses: number; net_profit: number; net_margin: number; growth_pct: number | null }> } | null>(null);
   const [analytics, setAnalytics] = useState<{
+    goj_per_coil?: number;
     top_categories: Array<{ name: string; qty_sold: number; revenue: number; profit: number }>;
     top_brands: Array<{ name: string; qty_sold: number; revenue: number; profit: number }>;
-    top_products: Array<{ product_name: string; variant_name: string; stock_qty: number; qty_sold: number; revenue: number; profit: number }>;
+    top_products: Array<{ product_name: string; variant_name: string; unit?: string; stock_qty: number; qty_sold: number; revenue: number; profit: number }>;
   } | null>(null);
   const [loading, setLoading] = useState(false);
   const [msg, setMsg] = useState('');
@@ -109,12 +112,21 @@ export default function ReportsPage() {
     try {
       const res = await api<typeof analytics>(`/api/accounting/analytics?from=${from}&to=${to}`);
       setAnalytics(res);
+      if (res?.goj_per_coil) setGojPerCoil(res.goj_per_coil);
     } catch (e) {
       setErr(e instanceof Error ? e.message : 'Failed to load analytics');
     } finally {
       setLoading(false);
     }
   };
+
+  useEffect(() => {
+    api<{ settings: Record<string, string> }>('/api/settings')
+      .then((r) => {
+        if (r.settings?.cable_goj_per_coil) setGojPerCoil(Number(r.settings.cable_goj_per_coil));
+      })
+      .catch(() => {});
+  }, []);
 
   useEffect(() => {
     if (tab === 'opening') loadOpening();
@@ -129,7 +141,12 @@ export default function ReportsPage() {
 
   useEffect(() => {
     if (tab === 'product_ledger' && selVariantId) {
-      api<{ items: typeof moves }>(`/api/accounting/product-ledger/${selVariantId}`).then((r) => setMoves(r.items)).catch(() => setMoves([]));
+      api<{ items: typeof moves; goj_per_coil?: number }>(`/api/accounting/product-ledger/${selVariantId}`)
+        .then((r) => {
+          setMoves(r.items);
+          if (r.goj_per_coil) setGojPerCoil(r.goj_per_coil);
+        })
+        .catch(() => setMoves([]));
     }
   }, [tab, selVariantId]);
 
@@ -254,7 +271,7 @@ export default function ReportsPage() {
                     <tr key={it.id} className="hover:bg-slate-50">
                       <td className="px-3 py-2 font-medium">{it.product_name}</td>
                       <td className="px-3 py-2 text-slate-600">{it.variant_name}</td>
-                      <td className="px-3 py-2 text-right">{it.qty}</td>
+                      <td className="px-3 py-2 text-right">{formatStockQty(it.qty, it.unit, gojPerCoil)}</td>
                       <td className="px-3 py-2 text-right">৳ {Number(it.unit_cost).toFixed(2)}</td>
                       <td className="px-3 py-2 text-right font-semibold">৳ {Number(it.value).toFixed(2)}</td>
                     </tr>
@@ -457,7 +474,7 @@ export default function ReportsPage() {
                       {sec.rows.map((r) => (
                         <div key={r.name} className="space-y-1">
                           <div className="flex justify-between text-xs">
-                            <span className="font-medium text-slate-800">{r.name} ({r.qty_sold} sold)</span>
+                            <span className="font-medium text-slate-800">{r.name} ({+(Number(r.qty_sold || 0)).toFixed(2)} sold)</span>
                             <span className="font-semibold">৳ {r.revenue.toLocaleString()} <span className="text-emerald-600">(+৳{r.profit.toLocaleString()})</span></span>
                           </div>
                           <div className="w-full h-2 bg-slate-100 rounded-full overflow-hidden">
@@ -482,10 +499,10 @@ export default function ReportsPage() {
                         <tr key={i} className="hover:bg-slate-50">
                           <td className="px-3 py-2 font-medium">{p.product_name}</td>
                           <td className="px-3 py-2 text-slate-600">{p.variant_name}</td>
-                          <td className="px-3 py-2 text-right">{p.qty_sold}</td>
+                          <td className="px-3 py-2 text-right">{formatStockQty(p.qty_sold, p.unit, analytics.goj_per_coil || gojPerCoil)}</td>
                           <td className="px-3 py-2 text-right font-semibold">৳ {p.revenue.toLocaleString()}</td>
                           <td className="px-3 py-2 text-right text-emerald-600 font-semibold">৳ {p.profit.toLocaleString()}</td>
-                          <td className="px-3 py-2 text-right">{p.stock_qty}</td>
+                          <td className="px-3 py-2 text-right">{formatStockQty(p.stock_qty, p.unit, analytics.goj_per_coil || gojPerCoil)}</td>
                         </tr>
                       ))}
                     </tbody>
@@ -506,13 +523,19 @@ export default function ReportsPage() {
                 value={selVariantId}
                 onChange={setSelVariantId}
                 placeholder="Search product by name, company, or SKU..."
+                showStock
+                gojPerCoil={gojPerCoil}
               />
             </div>
-            {selVariantId && (
-              <div className="text-xs bg-slate-100 px-3 py-2 rounded-lg font-semibold text-slate-800">
-                Current Stock: {variants.find((v) => String(v.id) === selVariantId)?.stock_qty ?? 0} {variants.find((v) => String(v.id) === selVariantId)?.unit}
-              </div>
-            )}
+            {selVariantId && (() => {
+              const selV = variants.find((v) => String(v.id) === selVariantId);
+              return (
+                <div className="text-xs bg-slate-100 px-3 py-2 rounded-lg font-semibold text-slate-800">
+                  Current Stock: {formatStockQty(selV?.stock_qty ?? 0, selV?.unit, gojPerCoil)}
+                  {selV && !isCoilUnit(selV.unit) ? ` ${selV.unit}` : ''}
+                </div>
+              );
+            })()}
           </div>
 
           <div className="bg-white rounded-xl border border-slate-200 overflow-x-auto">
@@ -533,8 +556,8 @@ export default function ReportsPage() {
                     <td className="px-3 py-2 text-slate-600">{m.date}</td>
                     <td className="px-3 py-2 font-semibold uppercase">{m.type}</td>
                     <td className="px-3 py-2 text-slate-700">{m.ref} ({m.party})</td>
-                    <td className="px-3 py-2 text-right font-semibold text-emerald-600">{m.qty_in > 0 ? `+${m.qty_in}` : '—'}</td>
-                    <td className="px-3 py-2 text-right font-semibold text-rose-600">{m.qty_out > 0 ? m.qty_out : '—'}</td>
+                    <td className="px-3 py-2 text-right font-semibold text-emerald-600">{m.qty_in > 0 ? `+${m.qty_in} ${m.unit || ''}` : '—'}</td>
+                    <td className="px-3 py-2 text-right font-semibold text-rose-600">{m.qty_out > 0 ? `${m.qty_out} ${m.unit || ''}` : '—'}</td>
                     <td className="px-3 py-2 text-right">৳ {Number(m.unit_cost || 0).toFixed(2)}</td>
                   </tr>
                 ))}

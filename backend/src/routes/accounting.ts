@@ -1,6 +1,7 @@
 import { Hono } from 'hono';
 import { authMiddleware, requireRole } from '../middleware/auth';
 import { postJournalEntry, reverseJournalEntry, toPaisa } from '../lib/journal';
+import { getGojPerCoil, parseReturnUnitTag, toDisplaySaleItem } from '../lib/units';
 import type { AppVariables, Env } from '../types';
 
 const accounting = new Hono<{ Bindings: Env; Variables: AppVariables }>();
@@ -135,14 +136,14 @@ accounting.get('/audit-logs', requireRole('admin', 'accounts'), async (c) => {
 
 accounting.get('/opening-audit', async (c) => {
   const { results: stockItems } = await c.env.DB.prepare(
-    `SELECT v.id, p.name_en as product_name, v.name_en as variant_name, v.stock_qty as qty,
+    `SELECT v.id, p.name_en as product_name, v.name_en as variant_name, COALESCE(v.unit, 'Pcs') as unit, v.stock_qty as qty,
             COALESCE(NULLIF(v.cost_wac, 0), v.last_purchase_cost, 0) as unit_cost,
             ROUND(MAX(0, v.stock_qty) * COALESCE(NULLIF(v.cost_wac, 0), v.last_purchase_cost, 0), 2) as value
      FROM variants v
      JOIN products p ON p.id = v.product_id
      WHERE v.is_active = 1 AND v.stock_qty > 0
      ORDER BY value DESC`
-  ).all<{ id: number; product_name: string; variant_name: string; qty: number; unit_cost: number; value: number }>();
+  ).all<{ id: number; product_name: string; variant_name: string; unit: string; qty: number; unit_cost: number; value: number }>();
 
   const { results: accounts } = await c.env.DB.prepare(
     'SELECT id, name, type, opening_balance FROM accounts WHERE is_active = 1 ORDER BY id ASC'
@@ -437,7 +438,7 @@ accounting.get('/analytics', async (c) => {
   ).bind(from, to).all();
 
   const { results: topProducts } = await c.env.DB.prepare(
-    `SELECT p.name_en as product_name, v.name_en as variant_name, v.stock_qty,
+    `SELECT p.name_en as product_name, v.name_en as variant_name, COALESCE(v.unit, 'Pcs') as unit, v.stock_qty,
             COALESCE(SUM(si.qty), 0) as qty_sold,
             ROUND(COALESCE(SUM(si.line_total), 0), 2) as revenue,
             ROUND(COALESCE(SUM(si.line_profit), 0), 2) as profit
@@ -450,30 +451,84 @@ accounting.get('/analytics', async (c) => {
      ORDER BY revenue DESC LIMIT 20`
   ).bind(from, to).all();
 
-  return c.json({ from, to, top_categories: topCategories, top_brands: topBrands, top_products: topProducts });
+  const gojPerCoil = await getGojPerCoil(c.env.DB);
+  return c.json({ from, to, goj_per_coil: gojPerCoil, top_categories: topCategories, top_brands: topBrands, top_products: topProducts });
 });
 
-// Product Ledger: all Purchases, Sales & Returns for a variant
+// Product Ledger: all Purchases, Sales & Returns for a variant (with proper Goj/Meter/Coil display)
 accounting.get('/product-ledger/:variantId', async (c) => {
   const variantId = Number(c.req.param('variantId'));
+  const gojPerCoil = await getGojPerCoil(c.env.DB);
+  const variantRow = await c.env.DB.prepare("SELECT COALESCE(unit, 'Pcs') as unit FROM variants WHERE id = ?")
+    .bind(variantId)
+    .first<{ unit: string }>();
+  const baseUnit = variantRow?.unit || 'Pcs';
+
   const { results: pur } = await c.env.DB.prepare(
     `SELECT p.date, 'Purchase' as type, p.memo_no as ref, COALESCE(p.supplier_name, 'Supplier') as party,
-            pi.qty as qty_in, 0 as qty_out, pi.exact_unit_cost as unit_cost, pi.net_value as total
+            pi.qty as qty_in, 0 as qty_out, pi.exact_unit_cost as unit_cost, pi.net_value as total, ? as unit
      FROM purchase_items pi
      JOIN purchases p ON p.id = pi.purchase_id
      WHERE pi.variant_id = ?`
-  ).bind(variantId).all<Record<string, unknown>>();
+  ).bind(baseUnit, variantId).all<Record<string, unknown>>();
 
-  const { results: sal } = await c.env.DB.prepare(
+  const { results: rawSal } = await c.env.DB.prepare(
     `SELECT s.date, 'Sale' as type, s.memo_no as ref, COALESCE(s.customer_name, 'Walk-in') as party,
-            0 as qty_in, si.qty as qty_out, si.unit_price as unit_cost, si.line_total as total
+            si.qty as base_qty, si.unit_price as base_price, COALESCE(si.sell_unit, ?) as sell_unit, si.line_total as total
      FROM sale_items si
      JOIN sales s ON s.id = si.sale_id
      WHERE si.variant_id = ?`
-  ).bind(variantId).all<Record<string, unknown>>();
+  ).bind(baseUnit, variantId).all<Record<string, unknown>>();
 
-  const items = [...pur, ...sal].sort((a, b) => String(b.date).localeCompare(String(a.date)));
-  return c.json({ items });
+  const sal = rawSal.map((r) => {
+    const disp = toDisplaySaleItem(
+      Number(r.base_qty || 0),
+      Number(r.base_price || 0),
+      String(r.sell_unit || ''),
+      baseUnit,
+      gojPerCoil
+    );
+    return {
+      date: r.date,
+      type: 'Sale',
+      ref: r.ref,
+      party: r.party,
+      qty_in: 0,
+      qty_out: disp.display_qty,
+      unit: disp.display_unit,
+      unit_cost: disp.display_price,
+      total: r.total,
+    };
+  });
+
+  let rets: Record<string, unknown>[] = [];
+  try {
+    const { results: retRows } = await c.env.DB.prepare(
+      `SELECT date, return_type, id, COALESCE(party_name, '') as party, product_name, qty, unit_price, total_amount
+       FROM returns
+       WHERE variant_id = ?`
+    ).bind(variantId).all<{ date: string; return_type: string; id: number; party: string; product_name: string; qty: number; unit_price: number; total_amount: number }>();
+    rets = retRows.map((r) => {
+      const taggedUnit = parseReturnUnitTag(r.product_name);
+      const disp = toDisplaySaleItem(r.qty, r.unit_price, taggedUnit || baseUnit, baseUnit, gojPerCoil);
+      return {
+        date: r.date,
+        type: r.return_type === 'sale_return' ? 'Sale Return' : 'Purchase Return',
+        ref: `RET-${r.id}`,
+        party: r.party || 'Return',
+        qty_in: r.return_type === 'sale_return' ? disp.display_qty : 0,
+        qty_out: r.return_type === 'purchase_return' ? disp.display_qty : 0,
+        unit: disp.display_unit,
+        unit_cost: disp.display_price,
+        total: r.total_amount,
+      };
+    });
+  } catch {
+    // Ignore if returns table missing
+  }
+
+  const items = [...pur, ...sal, ...rets].sort((a, b) => String(b.date).localeCompare(String(a.date)));
+  return c.json({ items, base_unit: baseUnit, goj_per_coil: gojPerCoil });
 });
 
 export default accounting;

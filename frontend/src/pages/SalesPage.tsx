@@ -3,6 +3,7 @@ import { RefreshCw, Plus, Trash2, Printer, Save, XCircle, UserPlus, Edit2, Eye }
 import { api } from '../api';
 import { useAuth } from '../AuthContext';
 import ProductSearchSelect from '../components/ProductSearchSelect';
+import { formatCoilStock, isCoilUnit } from '../lib/units';
 import NumInput from '../components/NumInput';
 
 interface VariantOption {
@@ -83,7 +84,19 @@ export default function SalesPage() {
   const [editingId, setEditingId] = useState<number | null>(null);
   const [viewSale, setViewSale] = useState<{
     sale: SaleRow & { subtotal?: number; less_commission?: number; delivery_cost?: number; notes?: string };
-    items: { product_en: string; variant_en: string; qty: number; sell_unit?: string; unit_price: number; line_total: number }[];
+    items: {
+      product_en: string;
+      variant_en: string;
+      qty: number;
+      sell_unit?: string;
+      unit?: string;
+      unit_price: number;
+      line_total: number;
+      display_qty?: number;
+      display_unit?: string;
+      display_price?: number;
+    }[];
+    goj_per_coil?: number;
   } | null>(null);
   const [showNewCust, setShowNewCust] = useState(false);
   const [newCust, setNewCust] = useState({
@@ -147,7 +160,7 @@ export default function SalesPage() {
           const v = variants.find((x) => x.id === Number(patch.variant_id));
           if (v) {
             const cost = v.cost_wac ?? 0;
-            next.sell_unit = v.unit === 'Coil' ? 'Coil' : undefined;
+            next.sell_unit = isCoilUnit(v.unit) ? 'Coil' : undefined;
             next.unit_price = Number((v.sale_price && v.sale_price > 0 ? v.sale_price : cost * (1 + marginPct / 100)).toFixed(2));
             next.discount_pct = 0;
             if (next.qty === 0) next.qty = 1;
@@ -155,7 +168,7 @@ export default function SalesPage() {
         }
         if (patch.sell_unit && next.variant_id) {
           const v = variants.find((x) => x.id === Number(next.variant_id));
-          if (v && v.unit === 'Coil') {
+          if (v && isCoilUnit(v.unit)) {
             const cost = v.cost_wac ?? 0;
             const coilPrice = v.sale_price && v.sale_price > 0 ? v.sale_price : cost * (1 + marginPct / 100);
             const factor = getUnitFactor(patch.sell_unit);
@@ -177,7 +190,7 @@ export default function SalesPage() {
   const totalProfit = lines.reduce((s, l) => {
     if (!l.variant_id || l.qty <= 0) return s;
     const v = variants.find((x) => x.id === Number(l.variant_id));
-    const factor = v?.unit === 'Coil' ? getUnitFactor(l.sell_unit) : 1;
+    const factor = isCoilUnit(v?.unit) ? getUnitFactor(l.sell_unit) : 1;
     const cost = (v?.cost_wac ?? 0) / factor;
     const lineTotal = l.qty * l.unit_price * (1 - l.discount_pct / 100);
     return s + (lineTotal - l.qty * cost);
@@ -244,8 +257,21 @@ export default function SalesPage() {
         account_id: number | null;
         notes: string;
       };
-      items: Array<{ variant_id: number; qty: number; unit_price: number; discount_pct: number; sell_unit?: string }>;
+      items: Array<{
+        variant_id: number;
+        qty: number;
+        unit_price: number;
+        discount_pct: number;
+        unit?: string;
+        sell_unit?: string;
+        display_qty?: number;
+        display_unit?: string;
+        display_price?: number;
+      }>;
+      goj_per_coil?: number;
     }>(`/api/sales/${id}`);
+    if (res.goj_per_coil) setGojPerCoil(res.goj_per_coil);
+    const activeGoj = res.goj_per_coil || gojPerCoil;
     const s = res.sale;
     setEditingId(s.id);
     setMemoNo(s.memo_no);
@@ -264,13 +290,21 @@ export default function SalesPage() {
     setLines(
       res.items.length > 0
         ? res.items.map((it) => {
-            const factor = getUnitFactor(it.sell_unit);
+            const unitName = it.display_unit || it.sell_unit;
+            const factor =
+              isCoilUnit(it.unit) && unitName === 'Goj'
+                ? activeGoj
+                : isCoilUnit(it.unit) && unitName === 'Meter'
+                ? 100
+                : 1;
+            const dispQty = it.display_qty !== undefined ? it.display_qty : +(it.qty * factor).toFixed(2);
+            const dispPrice = it.display_price !== undefined ? it.display_price : +(it.unit_price / factor).toFixed(2);
             return {
               variant_id: String(it.variant_id),
-              qty: +(it.qty * factor).toFixed(2),
-              unit_price: +(it.unit_price / factor).toFixed(2),
+              qty: dispQty,
+              unit_price: dispPrice,
               discount_pct: it.discount_pct,
-              sell_unit: (it.sell_unit as 'Coil' | 'Goj' | 'Meter') || undefined,
+              sell_unit: isCoilUnit(it.unit) ? ((unitName as 'Coil' | 'Goj' | 'Meter') || 'Coil') : undefined,
             };
           })
         : Array.from({ length: 5 }, emptyLine)
@@ -306,13 +340,17 @@ export default function SalesPage() {
           notes,
           items: valid.map((l) => {
             const v = variants.find((x) => x.id === Number(l.variant_id));
-            const factor = v?.unit === 'Coil' ? getUnitFactor(l.sell_unit) : 1;
+            const coil = isCoilUnit(v?.unit);
+            const effectiveUnit = coil ? (l.sell_unit || 'Coil') : (v?.unit || 'Pcs');
+            const factor = coil ? getUnitFactor(effectiveUnit) : 1;
             return {
               variant_id: Number(l.variant_id),
               qty: Number((l.qty / factor).toFixed(8)),
-              unit_price: Number((l.unit_price * factor).toFixed(2)),
+              unit_price: Number((l.unit_price * factor).toFixed(6)),
+              sell_qty: Number(l.qty),
+              sell_price: Number(l.unit_price),
               discount_pct: Number(l.discount_pct),
-              sell_unit: l.sell_unit || 'Pcs',
+              sell_unit: effectiveUnit,
             };
           }),
         }),
@@ -540,7 +578,7 @@ export default function SalesPage() {
                 {lines.map((l, idx) => {
                   const v = variants.find((x) => x.id === Number(l.variant_id));
                   const lineTotal = l.qty * l.unit_price * (1 - l.discount_pct / 100);
-                  const factor = v?.unit === 'Coil' ? getUnitFactor(l.sell_unit) : 1;
+                  const factor = isCoilUnit(v?.unit) ? getUnitFactor(l.sell_unit) : 1;
                   const cost = (v?.cost_wac ?? 0) / factor;
                   const netUnit = l.unit_price * (1 - l.discount_pct / 100);
                   const marginPct = netUnit > 0 ? ((netUnit - cost) / netUnit) * 100 : 0;
@@ -556,6 +594,7 @@ export default function SalesPage() {
                           onChange={(variantId) => updateLine(idx, { variant_id: variantId })}
                           placeholder="Search product..."
                           showStock
+                          gojPerCoil={gojPerCoil}
                         />
                         {showProfit && v && netUnit > 0 && (
                           <div className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[11px] font-medium mt-1 ${
@@ -573,7 +612,16 @@ export default function SalesPage() {
                         )}
                         {showProfit && v?.batches && v.batches.length > 1 && (
                           <div className="text-[11px] text-blue-600 mt-0.5">
-                            FIFO: {v.batches.map((b) => `${b.qty_remaining}@৳${b.unit_cost}`).join(' | ')}    </div>
+                            FIFO:{' '}
+                            {v.batches
+                              .map((b) =>
+                                isCoilUnit(v.unit)
+                                  ? factor > 1
+                                    ? `${+(b.qty_remaining * factor).toFixed(1)}${l.sell_unit === 'Meter' ? 'M' : 'G'}@৳${(b.unit_cost / factor).toFixed(2)}`
+                                    : `${formatCoilStock(b.qty_remaining, gojPerCoil)}@৳${b.unit_cost}`
+                                  : `${b.qty_remaining}@৳${b.unit_cost}`
+                              )
+                              .join(' | ')}    </div>
                         )}
                       </td>
                       <td className="py-2 pr-2">
@@ -584,7 +632,7 @@ export default function SalesPage() {
                             onChange={(val) => updateLine(idx, { qty: val })}
                             className="w-20 px-2 py-1.5 rounded-lg border border-slate-300 text-sm"
                           />
-                          {v?.unit === 'Coil' && (
+                          {isCoilUnit(v?.unit) && (
                             <select
                               value={l.sell_unit || 'Coil'}
                               onChange={(e) => updateLine(idx, { sell_unit: e.target.value as 'Coil' | 'Goj' | 'Meter' })}
@@ -607,13 +655,11 @@ export default function SalesPage() {
                       <td className="py-2 text-right font-semibold">{lineTotal.toFixed(2)}</td>
                       <td className="py-2 text-center text-xs text-slate-500">
                         {v ? (
-                          v.unit === 'Coil' ? (
+                          isCoilUnit(v.unit) ? (
                             factor > 1 ? (
-                              +(v.stock_qty * factor).toFixed(2)
-                            ) : v.stock_qty % 1 !== 0 ? (
-                              `${Math.floor(v.stock_qty)}C + ${Math.round((v.stock_qty % 1) * gojPerCoil)}G`
+                              `${+(v.stock_qty * factor).toFixed(1)} ${l.sell_unit === 'Meter' ? 'M' : 'G'}`
                             ) : (
-                              `${v.stock_qty}C`
+                              formatCoilStock(v.stock_qty, gojPerCoil)
                             )
                           ) : (
                             v.stock_qty
@@ -962,13 +1008,20 @@ export default function SalesPage() {
               </thead>
               <tbody className="divide-y divide-slate-100">
                 {viewSale.items.map((it, i) => {
-                  const factor = getUnitFactor(it.sell_unit);
-                  const dispQty = +(it.qty * factor).toFixed(2);
-                  const dispPrice = +(it.unit_price / factor).toFixed(2);
+                  const activeGoj = viewSale.goj_per_coil || gojPerCoil;
+                  const unitLabel = it.display_unit || it.sell_unit || it.unit || '';
+                  const factor =
+                    isCoilUnit(it.unit) && unitLabel === 'Goj'
+                      ? activeGoj
+                      : isCoilUnit(it.unit) && unitLabel === 'Meter'
+                      ? 100
+                      : 1;
+                  const dispQty = it.display_qty !== undefined ? it.display_qty : +(it.qty * factor).toFixed(2);
+                  const dispPrice = it.display_price !== undefined ? it.display_price : +(it.unit_price / factor).toFixed(2);
                   return (
                     <tr key={i}>
                       <td className="px-3 py-2 font-medium">{it.product_en}{it.variant_en !== 'Standard' ? ` — ${it.variant_en}` : ''}</td>
-                      <td className="px-3 py-2 text-right">{dispQty} {it.sell_unit || ''}</td>
+                      <td className="px-3 py-2 text-right">{dispQty} {unitLabel}</td>
                       <td className="px-3 py-2 text-right">৳ {dispPrice.toFixed(2)}</td>
                       <td className="px-3 py-2 text-right font-semibold">৳ {Number(it.line_total).toFixed(2)}</td>
                     </tr>

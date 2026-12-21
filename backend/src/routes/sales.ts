@@ -3,6 +3,7 @@ import { authMiddleware, requireRole } from '../middleware/auth';
 import { recalculateVariants } from '../lib/inventory';
 import { assertPeriodOpen } from '../lib/journal';
 import { logAudit } from '../lib/audit';
+import { getGojPerCoil, resolveLinePricing, toDisplaySaleItem } from '../lib/units';
 import type { AppVariables, Env } from '../types';
 
 const sales = new Hono<{ Bindings: Env; Variables: AppVariables }>();
@@ -87,7 +88,10 @@ sales.post('/', requireRole('admin', 'sales', 'accounts'), async (c) => {
       variant_id: number;
       qty: number;
       unit_price: number;
+      sell_qty?: number;
+      sell_price?: number;
       discount_pct?: number;
+      sell_unit?: string;
     }>;
   }>();
 
@@ -100,6 +104,19 @@ sales.post('/', requireRole('admin', 'sales', 'accounts'), async (c) => {
     await assertPeriodOpen(c.env.DB, date);
   } catch (err) {
     return c.json({ error: err instanceof Error ? err.message : 'Accounting period is locked' }, 400);
+  }
+
+  const gojPerCoil = await getGojPerCoil(c.env.DB);
+  const variantIds = Array.from(new Set(body.items.map((it) => Number(it.variant_id)).filter((n) => n > 0)));
+  const unitByVariant = new Map<number, string>();
+  if (variantIds.length > 0) {
+    const placeholders = variantIds.map(() => '?').join(', ');
+    const { results: vRows } = await c.env.DB.prepare(
+      `SELECT id, unit FROM variants WHERE id IN (${placeholders})`
+    )
+      .bind(...variantIds)
+      .all<{ id: number; unit: string }>();
+    for (const v of vRows) unitByVariant.set(v.id, v.unit || 'Pcs');
   }
 
   let subtotal = 0;
@@ -115,23 +132,20 @@ sales.post('/', requireRole('admin', 'sales', 'accounts'), async (c) => {
   }> = [];
 
   for (const item of body.items) {
-    const qty = Number(item.qty);
-    const unitPrice = Number(item.unit_price);
+    const baseUnit = unitByVariant.get(Number(item.variant_id)) || 'Pcs';
+    const priced = resolveLinePricing(item, baseUnit, gojPerCoil);
     const discPct = Number(item.discount_pct ?? 0);
-    const gross = qty * unitPrice;
-    const discAmt = Number(((gross * discPct) / 100).toFixed(2));
-    const lineTotal = Number((gross - discAmt).toFixed(2));
 
-    subtotal += gross;
-    itemDiscount += discAmt;
+    subtotal += priced.gross;
+    itemDiscount += priced.discount_amount;
 
     resolvedLines.push({
-      variant_id: item.variant_id,
-      qty,
-      unit_price: unitPrice,
+      variant_id: Number(item.variant_id),
+      qty: priced.base_qty,
+      unit_price: priced.base_unit_price,
       discount_pct: discPct,
-      line_total: lineTotal,
-      sell_unit: (item as { sell_unit?: string }).sell_unit || 'Pcs',
+      line_total: priced.line_total,
+      sell_unit: priced.sell_unit,
     });
   }
 
@@ -293,7 +307,8 @@ sales.get('/:id', async (c) => {
   const id = Number(c.req.param('id'));
   const sale = await c.env.DB.prepare('SELECT * FROM sales WHERE id = ?').bind(id).first();
   if (!sale) return c.json({ error: 'Not found' }, 404);
-  const { results: items } = await c.env.DB.prepare(
+  const gojPerCoil = await getGojPerCoil(c.env.DB);
+  const { results: rawItems } = await c.env.DB.prepare(
     `SELECT si.*, v.name_en as variant_en, p.name_en as product_en, v.unit
      FROM sale_items si
      JOIN variants v ON v.id = si.variant_id
@@ -301,8 +316,26 @@ sales.get('/:id', async (c) => {
      WHERE si.sale_id = ?`
   )
     .bind(id)
-    .all();
-  return c.json({ sale, items });
+    .all<Record<string, unknown>>();
+
+  const items = rawItems.map((it) => {
+    const disp = toDisplaySaleItem(
+      Number(it.qty || 0),
+      Number(it.unit_price || 0),
+      String(it.sell_unit || ''),
+      String(it.unit || 'Pcs'),
+      gojPerCoil
+    );
+    return {
+      ...it,
+      sell_unit: disp.display_unit,
+      display_qty: disp.display_qty,
+      display_unit: disp.display_unit,
+      display_price: disp.display_price,
+      unit_factor: disp.unit_factor,
+    };
+  });
+  return c.json({ sale, items, goj_per_coil: gojPerCoil });
 });
 
 sales.put('/:id', requireRole('admin', 'sales', 'accounts'), async (c) => {
@@ -332,7 +365,15 @@ sales.put('/:id', requireRole('admin', 'sales', 'accounts'), async (c) => {
     paid_amount?: number;
     account_id?: number | null;
     notes?: string;
-    items: Array<{ variant_id: number; qty: number; unit_price: number; discount_pct?: number; sell_unit?: string }>;
+    items: Array<{
+      variant_id: number;
+      qty: number;
+      unit_price: number;
+      sell_qty?: number;
+      sell_price?: number;
+      discount_pct?: number;
+      sell_unit?: string;
+    }>;
   }>();
 
   if (!body.items?.length) return c.json({ error: 'At least one item is required' }, 400);
@@ -373,7 +414,20 @@ sales.put('/:id', requireRole('admin', 'sales', 'accounts'), async (c) => {
       .run();
   }
 
-  // 2. Apply updated sale (historical FIFO costs replayed chronologically)
+  // 2. Apply updated sale (historical FIFO costs replayed chronologically; exact Goj/Meter/Coil pricing)
+  const gojPerCoil = await getGojPerCoil(c.env.DB);
+  const editVariantIds = Array.from(new Set(body.items.map((it) => Number(it.variant_id)).filter((n) => n > 0)));
+  const unitByVariant = new Map<number, string>();
+  if (editVariantIds.length > 0) {
+    const placeholders = editVariantIds.map(() => '?').join(', ');
+    const { results: vRows } = await c.env.DB.prepare(
+      `SELECT id, unit FROM variants WHERE id IN (${placeholders})`
+    )
+      .bind(...editVariantIds)
+      .all<{ id: number; unit: string }>();
+    for (const v of vRows) unitByVariant.set(v.id, v.unit || 'Pcs');
+  }
+
   let subtotal = 0;
   let itemDiscount = 0;
   const resolvedLines: Array<{
@@ -386,21 +440,18 @@ sales.put('/:id', requireRole('admin', 'sales', 'accounts'), async (c) => {
   }> = [];
 
   for (const item of body.items) {
-    const qty = Number(item.qty);
-    const unitPrice = Number(item.unit_price);
+    const baseUnit = unitByVariant.get(Number(item.variant_id)) || 'Pcs';
+    const priced = resolveLinePricing(item, baseUnit, gojPerCoil);
     const discPct = Number(item.discount_pct ?? 0);
-    const gross = qty * unitPrice;
-    const discAmt = Number(((gross * discPct) / 100).toFixed(2));
-    const lineTotal = Number((gross - discAmt).toFixed(2));
-    subtotal += gross;
-    itemDiscount += discAmt;
+    subtotal += priced.gross;
+    itemDiscount += priced.discount_amount;
     resolvedLines.push({
-      variant_id: item.variant_id,
-      qty,
-      unit_price: unitPrice,
+      variant_id: Number(item.variant_id),
+      qty: priced.base_qty,
+      unit_price: priced.base_unit_price,
       discount_pct: discPct,
-      line_total: lineTotal,
-      sell_unit: item.sell_unit || 'Pcs',
+      line_total: priced.line_total,
+      sell_unit: priced.sell_unit,
     });
   }
 

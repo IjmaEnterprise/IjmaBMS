@@ -14,6 +14,7 @@ import {
 } from 'lucide-react';
 import { api } from '../api';
 import { useAuth } from '../AuthContext';
+import { formatStockQty, isCoilUnit } from '../lib/units';
 
 interface VariantRow {
   id: number;
@@ -50,6 +51,9 @@ interface StockMove {
   qty_delta: number;
   unit_cost: number;
   note: string;
+  display_qty_delta?: number;
+  display_unit?: string;
+  display_unit_cost?: number;
 }
 
 export default function ProductsPage() {
@@ -80,6 +84,7 @@ export default function ProductsPage() {
   const [historyFor, setHistoryFor] = useState<VariantRow | null>(null);
   const [moves, setMoves] = useState<StockMove[]>([]);
   const [importMsg, setImportMsg] = useState('');
+  const [gojPerCoil, setGojPerCoil] = useState(108);
 
   const [form, setForm] = useState({
     sub_category_id: '',
@@ -101,6 +106,11 @@ export default function ProductsPage() {
     api<{ items: Option[] }>('/api/catalog/sub-categories').then((r) => setSubCats(r.items));
     api<{ items: Option[] }>('/api/catalog/brands').then((r) => setBrands(r.items));
     api<{ items: Option[] }>('/api/catalog/discount-groups').then((r) => setGroups(r.items));
+    api<{ settings: Record<string, string> }>('/api/settings')
+      .then((r) => {
+        if (r.settings?.cable_goj_per_coil) setGojPerCoil(Number(r.settings.cable_goj_per_coil));
+      })
+      .catch(() => {});
   };
 
   useEffect(() => {
@@ -825,7 +835,9 @@ export default function ProductsPage() {
                   <td className="px-4 py-3 text-slate-600">{v.unit}</td>
                   {isAdmin && <td className="px-4 py-3 text-right">৳ {(v.cost_wac ?? 0).toFixed(2)}</td>}
                   <td className="px-4 py-3 text-right font-medium">৳ {v.sale_price.toFixed(2)}</td>
-                  <td className="px-4 py-3 text-right font-bold">{v.stock_qty}</td>
+                  <td className="px-4 py-3 text-right font-bold" title={isCoilUnit(v.unit) ? `${v.stock_qty} Coil` : undefined}>
+                    {formatStockQty(v.stock_qty, v.unit, gojPerCoil)}
+                  </td>
                   <td className="px-4 py-3">
                     <span className={`px-2 py-0.5 rounded-full text-xs font-medium ${status.cls}`}>
                       {status.label}
@@ -914,7 +926,9 @@ export default function ProductsPage() {
                 <h3 className="text-lg font-bold text-slate-900">
                   Stock Movement History — {historyFor.product_en} ({historyFor.variant_en})
                 </h3>
-                <p className="text-xs text-slate-500">Current Stock: {historyFor.stock_qty} {historyFor.unit}</p>
+                <p className="text-xs text-slate-500">
+                  Current Stock: {formatStockQty(historyFor.stock_qty, historyFor.unit, gojPerCoil)}{isCoilUnit(historyFor.unit) ? ` (${Number(historyFor.stock_qty).toFixed(4)} Coil)` : ` ${historyFor.unit}`}
+                </p>
               </div>
               <button onClick={() => setHistoryFor(null)} className="text-slate-400 hover:text-slate-600 font-bold">
                 ✕
@@ -932,17 +946,22 @@ export default function ProductsPage() {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
-                  {moves.map((m) => (
-                    <tr key={m.id}>
-                      <td className="px-3 py-2 text-slate-600">{m.date}</td>
-                      <td className="px-3 py-2 uppercase text-xs font-semibold">{m.type}</td>
-                      <td className={`px-3 py-2 text-right font-semibold ${m.qty_delta >= 0 ? 'text-emerald-600' : 'text-rose-600'}`}>
-                        {m.qty_delta >= 0 ? `+${m.qty_delta}` : m.qty_delta}
-                      </td>
-                      <td className="px-3 py-2 text-right">৳ {m.unit_cost.toFixed(2)}</td>
-                      <td className="px-3 py-2 text-slate-500">{m.note}</td>
-                    </tr>
-                  ))}
+                  {moves.map((m) => {
+                    const qtyVal = m.display_qty_delta !== undefined ? m.display_qty_delta : m.qty_delta;
+                    const unitLbl = m.display_unit ? ` ${m.display_unit}` : '';
+                    const costVal = m.display_unit_cost !== undefined ? m.display_unit_cost : m.unit_cost;
+                    return (
+                      <tr key={m.id}>
+                        <td className="px-3 py-2 text-slate-600">{m.date}</td>
+                        <td className="px-3 py-2 uppercase text-xs font-semibold">{m.type}</td>
+                        <td className={`px-3 py-2 text-right font-semibold ${qtyVal >= 0 ? 'text-emerald-600' : 'text-rose-600'}`}>
+                          {qtyVal >= 0 ? `+${qtyVal}` : qtyVal}{unitLbl}
+                        </td>
+                        <td className="px-3 py-2 text-right">৳ {Number(costVal || 0).toFixed(2)}</td>
+                        <td className="px-3 py-2 text-slate-500">{m.note}</td>
+                      </tr>
+                    );
+                  })}
                   {moves.length === 0 && (
                     <tr>
                       <td colSpan={5} className="px-3 py-6 text-center text-slate-400">No stock movements yet.</td>

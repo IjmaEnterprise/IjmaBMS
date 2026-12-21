@@ -3,15 +3,37 @@ import type { AppVariables, Env } from '../types';
 import { authMiddleware } from '../middleware/auth';
 import { recalculateVariants } from '../lib/inventory';
 import { assertPeriodOpen } from '../lib/journal';
+import { getGojPerCoil, parseReturnUnitTag, resolveLinePricing, toDisplaySaleItem } from '../lib/units';
 
 const returns = new Hono<{ Bindings: Env; Variables: AppVariables }>();
 returns.use('*', authMiddleware);
 
 returns.get('/', async (c) => {
+  const gojPerCoil = await getGojPerCoil(c.env.DB);
   const { results } = await c.env.DB.prepare(
-    'SELECT * FROM returns ORDER BY date DESC, id DESC LIMIT 100'
-  ).all();
-  return c.json({ items: results });
+    `SELECT r.*, COALESCE(v.unit, 'Pcs') as base_unit
+     FROM returns r
+     LEFT JOIN variants v ON v.id = r.variant_id
+     ORDER BY r.date DESC, r.id DESC LIMIT 100`
+  ).all<Record<string, unknown>>();
+  const items = results.map((r) => {
+    const baseUnit = String(r.base_unit || 'Pcs');
+    const taggedUnit = parseReturnUnitTag(String(r.product_name || ''));
+    const disp = toDisplaySaleItem(
+      Number(r.qty || 0),
+      Number(r.unit_price || 0),
+      taggedUnit || baseUnit,
+      baseUnit,
+      gojPerCoil
+    );
+    return {
+      ...r,
+      display_qty: disp.display_qty,
+      display_unit: disp.display_unit,
+      display_price: disp.display_price,
+    };
+  });
+  return c.json({ items, goj_per_coil: gojPerCoil });
 });
 
 returns.post('/', async (c) => {
@@ -24,6 +46,9 @@ returns.post('/', async (c) => {
     variant_id: number;
     qty: number;
     unit_price: number;
+    sell_qty?: number;
+    sell_price?: number;
+    sell_unit?: string;
     refund_method?: 'due_adjust' | 'cash_refund';
     account_id?: number;
     note?: string;
@@ -31,19 +56,34 @@ returns.post('/', async (c) => {
 
   const returnType = body.return_type === 'purchase_return' ? 'purchase_return' : 'sale_return';
   const variantId = Number(body.variant_id);
-  const qty = Number(body.qty || 0);
-  const unitPrice = Number(body.unit_price || 0);
-  if (!variantId || qty <= 0) return c.json({ error: 'Product and qty > 0 required' }, 400);
+  const rawQty = Number(body.sell_qty ?? body.qty ?? 0);
+  if (!variantId || rawQty <= 0) return c.json({ error: 'Product and qty > 0 required' }, 400);
 
   const variant = await c.env.DB.prepare(
-    'SELECT v.id, v.cost_wac, p.name_en as product_en, v.name_en as variant_en FROM variants v JOIN products p ON p.id = v.product_id WHERE v.id = ?'
+    "SELECT v.id, v.cost_wac, COALESCE(v.unit, 'Pcs') as unit, p.name_en as product_en, v.name_en as variant_en FROM variants v JOIN products p ON p.id = v.product_id WHERE v.id = ?"
   )
     .bind(variantId)
-    .first<{ id: number; cost_wac: number; product_en: string; variant_en: string }>();
+    .first<{ id: number; cost_wac: number; unit: string; product_en: string; variant_en: string }>();
   if (!variant) return c.json({ error: 'Product not found' }, 404);
 
-  const productName = `${variant.product_en}${variant.variant_en !== 'Standard' ? ` — ${variant.variant_en}` : ''}`;
-  const totalAmount = +(qty * unitPrice).toFixed(2);
+  const gojPerCoil = await getGojPerCoil(c.env.DB);
+  const priced = resolveLinePricing(
+    {
+      qty: Number(body.qty || 0),
+      unit_price: Number(body.unit_price || 0),
+      sell_qty: body.sell_qty,
+      sell_price: body.sell_price,
+      sell_unit: body.sell_unit,
+    },
+    variant.unit,
+    gojPerCoil
+  );
+  const qty = priced.base_qty;
+  const unitPrice = priced.base_unit_price;
+  const totalAmount = priced.line_total;
+  const unitNoteSuffix =
+    priced.sell_unit !== variant.unit ? ` [${priced.display_qty} ${priced.sell_unit} @ ৳${priced.display_price}]` : '';
+  const productName = `${variant.product_en}${variant.variant_en !== 'Standard' ? ` — ${variant.variant_en}` : ''}${unitNoteSuffix}`;
   const date = body.date || new Date().toISOString().slice(0, 10);
   try {
     await assertPeriodOpen(c.env.DB, date);

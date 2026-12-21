@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { RotateCcw } from 'lucide-react';
 import { api } from '../api';
 import ProductSearchSelect, { type SearchableVariant } from '../components/ProductSearchSelect';
+import { formatStockQty, getUnitFactor, isCoilUnit } from '../lib/units';
 
 interface ReturnRow {
   id: number;
@@ -14,6 +15,10 @@ interface ReturnRow {
   total_amount: number;
   refund_method: string;
   note: string;
+  base_unit?: string;
+  display_qty?: number;
+  display_unit?: string;
+  display_price?: number;
 }
 
 export default function ReturnsPage() {
@@ -25,13 +30,27 @@ export default function ReturnsPage() {
   const [items, setItems] = useState<ReturnRow[]>([]);
   const [partyMemos, setPartyMemos] = useState<{ id: number; memo_no: string; date: string; total_amount: number }[]>([]);
   const [selectedMemoId, setSelectedMemoId] = useState('');
-  const [memoItems, setMemoItems] = useState<{ variant_id: number; product_en: string; variant_en: string; qty: number; unit_price: number; return_qty: number }[]>([]);
+  const [gojPerCoil, setGojPerCoil] = useState(108);
+  const [memoItems, setMemoItems] = useState<
+    {
+      variant_id: number;
+      product_en: string;
+      variant_en: string;
+      qty: number;
+      unit_price: number;
+      display_qty: number;
+      display_unit: string;
+      display_price: number;
+      return_qty: number;
+    }[]
+  >([]);
 
   const [form, setForm] = useState({
     date: new Date().toISOString().slice(0, 10),
     party_id: '',
     variant_id: '',
     qty: '1',
+    sell_unit: 'Coil' as 'Coil' | 'Goj' | 'Meter',
     unit_price: '',
     refund_method: 'due_adjust' as 'due_adjust' | 'cash_refund',
     account_id: '1',
@@ -39,18 +58,20 @@ export default function ReturnsPage() {
   });
 
   const loadAll = async () => {
-    const [retRes, varRes, custRes, supRes, accRes] = await Promise.all([
+    const [retRes, varRes, custRes, supRes, accRes, setRes] = await Promise.all([
       api<{ items: ReturnRow[] }>('/api/returns'),
       api<{ items: SearchableVariant[] }>('/api/catalog/variants'),
       api<{ items: { id: number; name: string }[] }>('/api/parties/customers'),
       api<{ items: { id: number; name: string }[] }>('/api/parties/suppliers'),
       api<{ accounts: { id: number; name: string }[] }>('/api/settings/accounts'),
+      api<{ settings: Record<string, string> }>('/api/settings'),
     ]);
     setItems(retRes.items || []);
     setVariants(varRes.items || []);
     setCustomers(custRes.items || []);
     setSuppliers(supRes.items || []);
     setAccounts(accRes.accounts || []);
+    if (setRes.settings?.cable_goj_per_coil) setGojPerCoil(Number(setRes.settings.cable_goj_per_coil));
   };
 
   useEffect(() => {
@@ -63,11 +84,16 @@ export default function ReturnsPage() {
     const v = variants.find((x) => String(x.id) === variantId);
     const memoIt = memoItems.find((m) => String(m.variant_id) === variantId);
     const price = memoIt
-      ? memoIt.unit_price
+      ? memoIt.display_price
       : returnType === 'sale_return'
       ? (v?.sale_price ?? v?.cost_wac ?? 0)
       : (v?.last_purchase_cost ?? v?.cost_wac ?? 0);
-    setForm({ ...form, variant_id: variantId, unit_price: variantId ? String(price) : '' });
+    setForm({
+      ...form,
+      variant_id: variantId,
+      sell_unit: 'Coil',
+      unit_price: variantId ? String(price) : '',
+    });
   };
 
   const handlePartyChange = async (partyId: string) => {
@@ -88,62 +114,104 @@ export default function ReturnsPage() {
     setMemoItems([]);
     if (!memoId) return;
     if (returnType === 'sale_return') {
-      const res = await api<{ items: { variant_id: number; product_en: string; variant_en: string; qty: number; unit_price: number }[] }>(`/api/sales/${memoId}`);
-      setMemoItems((res.items || []).map((it) => ({ ...it, return_qty: 0 })));
+      const res = await api<{
+        items: {
+          variant_id: number;
+          product_en: string;
+          variant_en: string;
+          qty: number;
+          unit_price: number;
+          unit?: string;
+          display_qty?: number;
+          display_unit?: string;
+          display_price?: number;
+        }[];
+      }>(`/api/sales/${memoId}`);
+      setMemoItems(
+        (res.items || []).map((it) => ({
+          ...it,
+          display_qty: it.display_qty ?? it.qty,
+          display_unit: it.display_unit || it.unit || 'Pcs',
+          display_price: it.display_price ?? it.unit_price,
+          return_qty: 0,
+        }))
+      );
     } else {
-      const res = await api<{ items: { variant_id: number; product_en: string; variant_en: string; qty: number; unit_price: number }[] }>(`/api/purchases/${memoId}`);
-      setMemoItems((res.items || []).map((it) => ({ ...it, return_qty: 0 })));
+      const res = await api<{
+        items: { variant_id: number; product_en: string; variant_en: string; qty: number; unit_price: number; unit?: string }[];
+      }>(`/api/purchases/${memoId}`);
+      setMemoItems(
+        (res.items || []).map((it) => ({
+          ...it,
+          display_qty: it.qty,
+          display_unit: it.unit || 'Pcs',
+          display_price: it.unit_price,
+          return_qty: 0,
+        }))
+      );
     }
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     const p = parties.find((x) => String(x.id) === form.party_id);
-    if (selectedMemoId && memoItems.length > 0) {
-      const toReturn = memoItems.filter((m) => m.return_qty > 0);
-      if (toReturn.length === 0) return;
-      for (const m of toReturn) {
-        await api('/api/returns', {
-          method: 'POST',
-          body: JSON.stringify({
-            date: form.date,
-            return_type: returnType,
-            party_id: form.party_id ? Number(form.party_id) : null,
-            party_name: p?.name || '',
-            variant_id: Number(m.variant_id),
-            qty: Number(m.return_qty),
-            unit_price: Number(m.unit_price || 0),
-            refund_method: form.refund_method,
-            account_id: Number(form.account_id),
-            note: form.note,
-          }),
-        });
+    try {
+      if (selectedMemoId && memoItems.length > 0) {
+        const toReturn = memoItems.filter((m) => m.return_qty > 0);
+        if (toReturn.length === 0) return;
+        for (const m of toReturn) {
+          await api('/api/returns', {
+            method: 'POST',
+            body: JSON.stringify({
+              date: form.date,
+              return_type: returnType,
+              party_id: form.party_id ? Number(form.party_id) : null,
+              party_name: p?.name || '',
+              variant_id: Number(m.variant_id),
+              qty: Number(m.return_qty),
+              unit_price: Number(m.display_price || 0),
+              sell_qty: Number(m.return_qty),
+              sell_price: Number(m.display_price || 0),
+              sell_unit: m.display_unit,
+              refund_method: form.refund_method,
+              account_id: Number(form.account_id),
+              note: form.note,
+            }),
+          });
+        }
+        setSelectedMemoId('');
+        setMemoItems([]);
+        setForm({ ...form, variant_id: '', qty: '1', unit_price: '', note: '' });
+        loadAll();
+        return;
       }
-      setSelectedMemoId('');
-      setMemoItems([]);
+
+      if (!form.variant_id || Number(form.qty) <= 0) return;
+      const selV = variants.find((x) => String(x.id) === form.variant_id);
+      const effUnit = isCoilUnit(selV?.unit) ? form.sell_unit : (selV?.unit || 'Pcs');
+      await api('/api/returns', {
+        method: 'POST',
+        body: JSON.stringify({
+          date: form.date,
+          return_type: returnType,
+          party_id: form.party_id ? Number(form.party_id) : null,
+          party_name: p?.name || '',
+          variant_id: Number(form.variant_id),
+          qty: Number(form.qty),
+          unit_price: Number(form.unit_price || 0),
+          sell_qty: Number(form.qty),
+          sell_price: Number(form.unit_price || 0),
+          sell_unit: effUnit,
+          refund_method: form.refund_method,
+          account_id: Number(form.account_id),
+          note: form.note,
+        }),
+      });
       setForm({ ...form, variant_id: '', qty: '1', unit_price: '', note: '' });
       loadAll();
-      return;
+    } catch (err) {
+      alert(err instanceof Error ? err.message : 'Return failed');
     }
-
-    if (!form.variant_id || Number(form.qty) <= 0) return;
-    await api('/api/returns', {
-      method: 'POST',
-      body: JSON.stringify({
-        date: form.date,
-        return_type: returnType,
-        party_id: form.party_id ? Number(form.party_id) : null,
-        party_name: p?.name || '',
-        variant_id: Number(form.variant_id),
-        qty: Number(form.qty),
-        unit_price: Number(form.unit_price || 0),
-        refund_method: form.refund_method,
-        account_id: Number(form.account_id),
-        note: form.note,
-      }),
-    });
-    setForm({ ...form, variant_id: '', qty: '1', unit_price: '', note: '' });
-    loadAll();
   };
 
   return (
@@ -210,25 +278,25 @@ export default function ReturnsPage() {
                     <td className="px-3 py-2 font-medium text-slate-800">
                       {m.product_en}{m.variant_en !== 'Standard' ? ` — ${m.variant_en}` : ''}
                     </td>
-                    <td className="px-3 py-2 text-right text-slate-600">{m.qty}</td>
-                    <td className="px-3 py-2 text-right font-medium">৳ {Number(m.unit_price).toFixed(2)}</td>
+                    <td className="px-3 py-2 text-right text-slate-600">{m.display_qty} {m.display_unit}</td>
+                    <td className="px-3 py-2 text-right font-medium">৳ {Number(m.display_price).toFixed(2)}</td>
                     <td className="px-3 py-2 text-right">
                       <input
                         type="number"
                         step="0.01"
                         min="0"
-                        max={m.qty}
+                        max={m.display_qty}
                         value={m.return_qty}
                         onChange={(e) => {
                           const raw = Number(e.target.value);
-                          const val = Math.min(m.qty, Math.max(0, isNaN(raw) ? 0 : raw));
+                          const val = Math.min(m.display_qty, Math.max(0, isNaN(raw) ? 0 : raw));
                           setMemoItems((prev) => prev.map((row, i) => (i === idx ? { ...row, return_qty: val } : row)));
                         }}
                         className="w-24 px-2 py-1 rounded border border-slate-300 text-sm text-right"
                       />
                     </td>
                     <td className="px-3 py-2 text-right font-semibold text-slate-900">
-                      ৳ {(m.return_qty * m.unit_price).toFixed(2)}
+                      ৳ {(m.return_qty * m.display_price).toFixed(2)}
                     </td>
                   </tr>
                 ))}
@@ -237,7 +305,7 @@ export default function ReturnsPage() {
                 <tr>
                   <td colSpan={4} className="px-3 py-2 text-right text-xs font-semibold text-slate-600 uppercase">Total Return Amount</td>
                   <td className="px-3 py-2 text-right font-bold text-emerald-700">
-                    ৳ {memoItems.reduce((s, m) => s + m.return_qty * m.unit_price, 0).toFixed(2)}
+                    ৳ {memoItems.reduce((s, m) => s + m.return_qty * m.display_price, 0).toFixed(2)}
                   </td>
                 </tr>
               </tfoot>
@@ -247,11 +315,30 @@ export default function ReturnsPage() {
           <>
             <div className="sm:col-span-2">
               <label className="block text-xs font-medium text-slate-600 mb-1">Product *</label>
-              <ProductSearchSelect variants={variants} value={form.variant_id} onChange={handleProductChange} showStock />
+              <ProductSearchSelect variants={variants} value={form.variant_id} onChange={handleProductChange} showStock gojPerCoil={gojPerCoil} />
             </div>
             <div>
               <label className="block text-xs font-medium text-slate-600 mb-1">Qty *</label>
-              <input type="number" step="0.01" required value={form.qty} onChange={(e) => setForm({ ...form, qty: e.target.value })} className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm" />
+              <div className="flex gap-1">
+                <input type="number" step="0.01" required value={form.qty} onChange={(e) => setForm({ ...form, qty: e.target.value })} className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm" />
+                {isCoilUnit(variants.find((x) => String(x.id) === form.variant_id)?.unit) && (
+                  <select
+                    value={form.sell_unit}
+                    onChange={(e) => {
+                      const nextUnit = e.target.value as 'Coil' | 'Goj' | 'Meter';
+                      const v = variants.find((x) => String(x.id) === form.variant_id);
+                      const basePrice = returnType === 'sale_return' ? (v?.sale_price ?? v?.cost_wac ?? 0) : (v?.last_purchase_cost ?? v?.cost_wac ?? 0);
+                      const factor = getUnitFactor(nextUnit, v?.unit, gojPerCoil);
+                      setForm({ ...form, sell_unit: nextUnit, unit_price: String(+(basePrice / factor).toFixed(2)) });
+                    }}
+                    className="px-1.5 py-2 rounded-lg border border-slate-300 bg-slate-50 text-xs font-medium"
+                  >
+                    <option value="Coil">Coil</option>
+                    <option value="Goj">Goj</option>
+                    <option value="Meter">Meter</option>
+                  </select>
+                )}
+              </div>
             </div>
             <div>
               <label className="block text-xs font-medium text-slate-600 mb-1">Unit Price (৳) *</label>
@@ -310,7 +397,11 @@ export default function ReturnsPage() {
                 </td>
                 <td className="px-4 py-2.5 text-slate-700">{r.party_name || '—'}</td>
                 <td className="px-4 py-2.5 font-medium text-slate-900">{r.product_name}</td>
-                <td className="px-4 py-2.5 text-right">{r.qty}</td>
+                <td className="px-4 py-2.5 text-right">
+                  {r.display_qty !== undefined
+                    ? `${r.display_qty} ${r.display_unit || ''}`
+                    : formatStockQty(r.qty, r.base_unit, gojPerCoil)}
+                </td>
                 <td className="px-4 py-2.5 text-right font-semibold">৳ {Number(r.total_amount).toFixed(2)}</td>
                 <td className="px-4 py-2.5 text-xs text-slate-600">{r.refund_method === 'cash_refund' ? 'Cash Refund' : 'Due Adjust'}</td>
                 <td className="px-4 py-2.5 text-xs text-slate-500">{r.note || '—'}</td>

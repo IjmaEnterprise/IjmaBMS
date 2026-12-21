@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Search, X } from 'lucide-react';
+import { formatStockQty } from '../lib/units';
 
 export interface SearchableVariant {
   id: number;
@@ -21,6 +22,7 @@ interface Props {
   onChange: (variantId: string) => void;
   placeholder?: string;
   showStock?: boolean;
+  gojPerCoil?: number;
 }
 
 export default function ProductSearchSelect({
@@ -29,6 +31,7 @@ export default function ProductSearchSelect({
   onChange,
   placeholder = 'Search product...',
   showStock = false,
+  gojPerCoil = 108,
 }: Props) {
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState('');
@@ -135,7 +138,9 @@ export default function ProductSearchSelect({
                     {v.brand_en && <span className="bg-slate-100 px-1.5 py-0.5 rounded">{v.brand_en}</span>}
                     {v.sub_category_en && <span>{v.sub_category_en}</span>}
                     {showStock && v.stock_qty !== undefined && (
-                      <span className="ml-auto font-medium text-slate-600">Stock: {v.stock_qty}</span>
+                      <span className="ml-auto font-medium text-slate-600">
+                        Stock: {formatStockQty(v.stock_qty, v.unit, gojPerCoil)}
+                      </span>
                     )}
                   </div>
                 </button>

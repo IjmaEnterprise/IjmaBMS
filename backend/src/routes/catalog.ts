@@ -1,6 +1,7 @@
 import { Hono } from 'hono';
 import { authMiddleware, requireRole } from '../middleware/auth';
 import { recalculateVariants } from '../lib/inventory';
+import { getGojPerCoil, parseReturnUnitTag, toDisplaySaleItem } from '../lib/units';
 import type { AppVariables, Env } from '../types';
 
 const catalog = new Hono<{ Bindings: Env; Variables: AppVariables }>();
@@ -499,15 +500,40 @@ catalog.post('/import', requireRole('admin'), async (c) => {
   return c.json({ imported });
 });
 
-// Stock movement history for a variant
+// Stock movement history for a variant (enriched with Goj/Meter/Coil display units)
 catalog.get('/variants/:id/history', async (c) => {
   const id = Number(c.req.param('id'));
+  const gojPerCoil = await getGojPerCoil(c.env.DB);
+  const vRow = await c.env.DB.prepare("SELECT COALESCE(unit, 'Pcs') as unit FROM variants WHERE id = ?")
+    .bind(id)
+    .first<{ unit: string }>();
+  const baseUnit = vRow?.unit || 'Pcs';
+
   const { results } = await c.env.DB.prepare(
-    'SELECT * FROM stock_moves WHERE variant_id = ? ORDER BY id DESC LIMIT 100'
+    `SELECT sm.*,
+            (SELECT si.sell_unit FROM sale_items si WHERE sm.ref_type = 'sale' AND si.sale_id = sm.ref_id AND si.variant_id = sm.variant_id LIMIT 1) as sell_unit,
+            (SELECT r.product_name FROM returns r WHERE sm.ref_type = 'return' AND r.id = sm.ref_id LIMIT 1) as return_product_name
+     FROM stock_moves sm
+     WHERE sm.variant_id = ?
+     ORDER BY sm.id DESC LIMIT 100`
   )
     .bind(id)
-    .all();
-  return c.json({ items: results });
+    .all<Record<string, unknown>>();
+
+  const items = results.map((m) => {
+    const qtyDelta = Number(m.qty_delta || 0);
+    const returnUnit = m.return_product_name ? parseReturnUnitTag(String(m.return_product_name)) : null;
+    const sellUnit = m.sell_unit ? String(m.sell_unit) : (returnUnit || baseUnit);
+    const disp = toDisplaySaleItem(Math.abs(qtyDelta), Number(m.unit_cost || 0), sellUnit, baseUnit, gojPerCoil);
+    return {
+      ...m,
+      display_qty_delta: qtyDelta < 0 ? -disp.display_qty : disp.display_qty,
+      display_unit: disp.display_unit,
+      display_unit_cost: disp.display_price,
+    };
+  });
+
+  return c.json({ items, base_unit: baseUnit, goj_per_coil: gojPerCoil });
 });
 
 // Bulk Rename Export (with IDs + Bangla/Alias)
