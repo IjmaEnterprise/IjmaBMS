@@ -1,5 +1,8 @@
 import { Hono } from 'hono';
 import { authMiddleware, requireRole } from '../middleware/auth';
+import { recalculateVariants } from '../lib/inventory';
+import { assertPeriodOpen } from '../lib/journal';
+import { logAudit } from '../lib/audit';
 import type { AppVariables, Env } from '../types';
 
 const sales = new Hono<{ Bindings: Env; Variables: AppVariables }>();
@@ -92,18 +95,22 @@ sales.post('/', requireRole('admin', 'sales', 'accounts'), async (c) => {
     return c.json({ error: 'At least one item is required' }, 400);
   }
 
+  const date = body.date || new Date().toISOString().slice(0, 10);
+  try {
+    await assertPeriodOpen(c.env.DB, date);
+  } catch (err) {
+    return c.json({ error: err instanceof Error ? err.message : 'Accounting period is locked' }, 400);
+  }
+
   let subtotal = 0;
   let itemDiscount = 0;
-  let totalLineProfit = 0;
 
   const resolvedLines: Array<{
     variant_id: number;
     qty: number;
     unit_price: number;
     discount_pct: number;
-    cost_snapshot: number;
     line_total: number;
-    line_profit: number;
     sell_unit: string;
   }> = [];
 
@@ -115,48 +122,15 @@ sales.post('/', requireRole('admin', 'sales', 'accounts'), async (c) => {
     const discAmt = Number(((gross * discPct) / 100).toFixed(2));
     const lineTotal = Number((gross - discAmt).toFixed(2));
 
-    // FIFO batch cost calculation
-    const { results: batches } = await c.env.DB.prepare(
-      'SELECT id, unit_cost, qty_remaining FROM stock_batches WHERE variant_id = ? AND qty_remaining > 0 ORDER BY id ASC'
-    )
-      .bind(item.variant_id)
-      .all<{ id: number; unit_cost: number; qty_remaining: number }>();
-
-    let remainingToDeduct = qty;
-    let totalBatchCost = 0;
-
-    for (const b of batches) {
-      if (remainingToDeduct <= 0) break;
-      const take = Math.min(remainingToDeduct, b.qty_remaining);
-      totalBatchCost += take * b.unit_cost;
-      remainingToDeduct -= take;
-      await c.env.DB.prepare('UPDATE stock_batches SET qty_remaining = qty_remaining - ? WHERE id = ?')
-        .bind(take, b.id)
-        .run();
-    }
-
-    if (remainingToDeduct > 0) {
-      const v = await c.env.DB.prepare('SELECT cost_wac FROM variants WHERE id = ?')
-        .bind(item.variant_id)
-        .first<{ cost_wac: number }>();
-      totalBatchCost += remainingToDeduct * (v?.cost_wac ?? 0);
-    }
-
-    const costSnapshot = qty > 0 ? Number((totalBatchCost / qty).toFixed(2)) : 0;
-    const lineProfit = Number((lineTotal - totalBatchCost).toFixed(2));
-
     subtotal += gross;
     itemDiscount += discAmt;
-    totalLineProfit += lineProfit;
 
     resolvedLines.push({
       variant_id: item.variant_id,
       qty,
       unit_price: unitPrice,
       discount_pct: discPct,
-      cost_snapshot: costSnapshot,
       line_total: lineTotal,
-      line_profit: lineProfit,
       sell_unit: (item as { sell_unit?: string }).sell_unit || 'Pcs',
     });
   }
@@ -164,7 +138,6 @@ sales.post('/', requireRole('admin', 'sales', 'accounts'), async (c) => {
   const lessCommission = Number(body.less_commission ?? 0);
   const deliveryCost = Number(body.delivery_cost ?? 0);
   const netTotal = Number((subtotal - itemDiscount - lessCommission + deliveryCost).toFixed(2));
-  const totalProfit = Number((totalLineProfit - lessCommission).toFixed(2));
 
   let previousBalance = 0;
   if (body.customer_id) {
@@ -180,7 +153,6 @@ sales.post('/', requireRole('admin', 'sales', 'accounts'), async (c) => {
 
   const { memoNo: autoMemoNo, nextSeq } = await getNextMemoNo(c.env.DB);
   const memoNo = (body.memo_no || autoMemoNo).trim();
-  const date = body.date || new Date().toISOString().slice(0, 10);
 
   const saleRes = await c.env.DB.prepare(
     `INSERT INTO sales (
@@ -207,7 +179,7 @@ sales.post('/', requireRole('admin', 'sales', 'accounts'), async (c) => {
       totalReceivable,
       paidAmount,
       closingBalance,
-      totalProfit,
+      0,
       body.account_id || null,
       (body.notes ?? '').trim(),
       user.id
@@ -236,23 +208,32 @@ sales.post('/', requireRole('admin', 'sales', 'accounts'), async (c) => {
         line.qty,
         line.unit_price,
         line.discount_pct,
-        line.cost_snapshot,
+        0,
         line.line_total,
-        line.line_profit,
-        (line as { sell_unit?: string }).sell_unit || 'Pcs'
+        0,
+        line.sell_unit || 'Pcs'
       )
-      .run();
-
-    await c.env.DB.prepare('UPDATE variants SET stock_qty = stock_qty - ? WHERE id = ?')
-      .bind(line.qty, line.variant_id)
       .run();
 
     await c.env.DB.prepare(
       "INSERT INTO stock_moves (variant_id, date, type, qty_delta, unit_cost, ref_type, ref_id, note) VALUES (?, ?, 'sale', ?, ?, 'sale', ?, ?)"
     )
-      .bind(line.variant_id, date, -line.qty, line.cost_snapshot, saleId, `Sale ${memoNo}`)
+      .bind(line.variant_id, date, -line.qty, 0, saleId, `Sale ${memoNo}`)
       .run();
   }
+
+  // Compute exact chronological FIFO cost_snapshot, line_profit, total_profit, stock_batches, and WAC
+  const recalc = await recalculateVariants(
+    c.env.DB,
+    resolvedLines.map((l) => l.variant_id)
+  );
+  await c.env.DB.prepare(
+    `UPDATE sales
+     SET total_profit = ROUND(COALESCE((SELECT SUM(line_profit) FROM sale_items WHERE sale_id = sales.id), 0) - less_commission, 2)
+     WHERE id = ?`
+  )
+    .bind(saleId)
+    .run();
 
   if (body.customer_id) {
     await c.env.DB.prepare('UPDATE customers SET current_due = ? WHERE id = ?')
@@ -294,7 +275,18 @@ sales.post('/', requireRole('admin', 'sales', 'accounts'), async (c) => {
     }
   }
 
-  return c.json({ id: saleId, memo_no: memoNo, net_total: netTotal, closing_balance: closingBalance }, 201);
+  return c.json(
+    {
+      id: saleId,
+      memo_no: memoNo,
+      net_total: netTotal,
+      closing_balance: closingBalance,
+      recalc: {
+        estimated_sales_count: recalc.estimated_sales_count,
+      },
+    },
+    201
+  );
 });
 
 sales.get('/:id', async (c) => {
@@ -322,34 +314,10 @@ sales.put('/:id', requireRole('admin', 'sales', 'accounts'), async (c) => {
     net_total: number;
     paid_amount: number;
     memo_no: string;
+    date: string;
   }>();
   if (!old) return c.json({ error: 'Sale not found' }, 404);
 
-  // 1. Reverse old stock & due
-  const { results: oldItems } = await c.env.DB.prepare(
-    'SELECT variant_id, qty FROM sale_items WHERE sale_id = ?'
-  )
-    .bind(id)
-    .all<{ variant_id: number; qty: number }>();
-
-  for (const oi of oldItems) {
-    await c.env.DB.prepare('UPDATE variants SET stock_qty = stock_qty + ? WHERE id = ?')
-      .bind(oi.qty, oi.variant_id)
-      .run();
-  }
-  await c.env.DB.prepare("DELETE FROM stock_moves WHERE ref_type = 'sale' AND ref_id = ?").bind(id).run();
-  await c.env.DB.prepare("DELETE FROM account_transactions WHERE ref_type = 'sale' AND ref_id = ?").bind(id).run();
-  await c.env.DB.prepare("DELETE FROM party_payments WHERE memo_type = 'sale' AND memo_id = ? AND payment_type = 'cash_paid'").bind(id).run();
-  await c.env.DB.prepare('DELETE FROM sale_items WHERE sale_id = ?').bind(id).run();
-
-  if (old.customer_id) {
-    const netDelta = old.net_total - old.paid_amount;
-    await c.env.DB.prepare('UPDATE customers SET current_due = current_due - ? WHERE id = ?')
-      .bind(netDelta, old.customer_id)
-      .run();
-  }
-
-  // 2. Apply updated sale
   const body = await c.req.json<{
     memo_no?: string;
     customer_id?: number | null;
@@ -363,22 +331,49 @@ sales.put('/:id', requireRole('admin', 'sales', 'accounts'), async (c) => {
     paid_amount?: number;
     account_id?: number | null;
     notes?: string;
-    items: Array<{ variant_id: number; qty: number; unit_price: number; discount_pct?: number }>;
+    items: Array<{ variant_id: number; qty: number; unit_price: number; discount_pct?: number; sell_unit?: string }>;
   }>();
 
   if (!body.items?.length) return c.json({ error: 'At least one item is required' }, 400);
 
+  const date = body.date || new Date().toISOString().slice(0, 10);
+  try {
+    await assertPeriodOpen(c.env.DB, old.date);
+    if (date.slice(0, 7) !== String(old.date || '').slice(0, 7)) {
+      await assertPeriodOpen(c.env.DB, date);
+    }
+  } catch (err) {
+    return c.json({ error: err instanceof Error ? err.message : 'Accounting period is locked' }, 400);
+  }
+
+  // 1. Capture old variants and clear old lines/moves
+  const { results: oldItems } = await c.env.DB.prepare(
+    'SELECT variant_id, qty FROM sale_items WHERE sale_id = ?'
+  )
+    .bind(id)
+    .all<{ variant_id: number; qty: number }>();
+
+  await c.env.DB.prepare("DELETE FROM stock_moves WHERE ref_type = 'sale' AND ref_id = ?").bind(id).run();
+  await c.env.DB.prepare("DELETE FROM account_transactions WHERE ref_type = 'sale' AND ref_id = ?").bind(id).run();
+  await c.env.DB.prepare("DELETE FROM party_payments WHERE memo_type = 'sale' AND memo_id = ? AND payment_type = 'cash_paid'").bind(id).run();
+  await c.env.DB.prepare('DELETE FROM sale_items WHERE sale_id = ?').bind(id).run();
+
+  if (old.customer_id) {
+    const netDelta = old.net_total - old.paid_amount;
+    await c.env.DB.prepare('UPDATE customers SET current_due = current_due - ? WHERE id = ?')
+      .bind(netDelta, old.customer_id)
+      .run();
+  }
+
+  // 2. Apply updated sale (historical FIFO costs replayed chronologically)
   let subtotal = 0;
   let itemDiscount = 0;
-  let totalLineProfit = 0;
   const resolvedLines: Array<{
     variant_id: number;
     qty: number;
     unit_price: number;
     discount_pct: number;
-    cost_snapshot: number;
     line_total: number;
-    line_profit: number;
     sell_unit: string;
   }> = [];
 
@@ -389,30 +384,21 @@ sales.put('/:id', requireRole('admin', 'sales', 'accounts'), async (c) => {
     const gross = qty * unitPrice;
     const discAmt = Number(((gross * discPct) / 100).toFixed(2));
     const lineTotal = Number((gross - discAmt).toFixed(2));
-    const v = await c.env.DB.prepare('SELECT cost_wac FROM variants WHERE id = ?')
-      .bind(item.variant_id)
-      .first<{ cost_wac: number }>();
-    const costSnapshot = v?.cost_wac ?? 0;
-    const lineProfit = Number((lineTotal - qty * costSnapshot).toFixed(2));
     subtotal += gross;
     itemDiscount += discAmt;
-    totalLineProfit += lineProfit;
     resolvedLines.push({
       variant_id: item.variant_id,
       qty,
       unit_price: unitPrice,
       discount_pct: discPct,
-      cost_snapshot: costSnapshot,
       line_total: lineTotal,
-      line_profit: lineProfit,
-      sell_unit: (item as { sell_unit?: string }).sell_unit || 'Pcs',
+      sell_unit: item.sell_unit || 'Pcs',
     });
   }
 
   const lessCommission = Number(body.less_commission ?? 0);
   const deliveryCost = Number(body.delivery_cost ?? 0);
   const netTotal = Number((subtotal - itemDiscount - lessCommission + deliveryCost).toFixed(2));
-  const totalProfit = Number((totalLineProfit - lessCommission).toFixed(2));
 
   let previousBalance = 0;
   if (body.customer_id) {
@@ -426,7 +412,6 @@ sales.put('/:id', requireRole('admin', 'sales', 'accounts'), async (c) => {
   const paidAmount = Number(body.paid_amount ?? 0);
   const closingBalance = Number((totalReceivable - paidAmount).toFixed(2));
   const memoNo = (body.memo_no || old.memo_no).trim();
-  const date = body.date || new Date().toISOString().slice(0, 10);
 
   await c.env.DB.prepare(
     `UPDATE sales SET
@@ -442,7 +427,7 @@ sales.put('/:id', requireRole('admin', 'sales', 'accounts'), async (c) => {
       (body.customer_phone ?? '').trim(), (body.customer_address ?? '').trim(),
       (body.reference ?? '').trim(), date, subtotal, itemDiscount, lessCommission,
       deliveryCost, netTotal, previousBalance, totalReceivable, paidAmount,
-      closingBalance, totalProfit, body.account_id || null, (body.notes ?? '').trim(), id
+      closingBalance, 0, body.account_id || null, (body.notes ?? '').trim(), id
     )
     .run();
 
@@ -451,17 +436,28 @@ sales.put('/:id', requireRole('admin', 'sales', 'accounts'), async (c) => {
       `INSERT INTO sale_items (sale_id, variant_id, qty, unit_price, discount_pct, cost_snapshot, line_total, line_profit, sell_unit)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
     )
-      .bind(id, line.variant_id, line.qty, line.unit_price, line.discount_pct, line.cost_snapshot, line.line_total, line.line_profit, (line as { sell_unit?: string }).sell_unit || 'Pcs')
-      .run();
-    await c.env.DB.prepare('UPDATE variants SET stock_qty = stock_qty - ? WHERE id = ?')
-      .bind(line.qty, line.variant_id)
+      .bind(id, line.variant_id, line.qty, line.unit_price, line.discount_pct, 0, line.line_total, 0, line.sell_unit || 'Pcs')
       .run();
     await c.env.DB.prepare(
       "INSERT INTO stock_moves (variant_id, date, type, qty_delta, unit_cost, ref_type, ref_id, note) VALUES (?, ?, 'sale', ?, ?, 'sale', ?, ?)"
     )
-      .bind(line.variant_id, date, -line.qty, line.cost_snapshot, id, `Sale ${memoNo} (Edited)`)
+      .bind(line.variant_id, date, -line.qty, 0, id, `Sale ${memoNo} (Edited)`)
       .run();
   }
+
+  // 3. Replay chronological FIFO batches & COGS using historical prices as of sale date
+  const affectedVariantIds = [
+    ...oldItems.map((oi) => oi.variant_id),
+    ...resolvedLines.map((l) => l.variant_id),
+  ];
+  const recalc = await recalculateVariants(c.env.DB, affectedVariantIds);
+  await c.env.DB.prepare(
+    `UPDATE sales
+     SET total_profit = ROUND(COALESCE((SELECT SUM(line_profit) FROM sale_items WHERE sale_id = sales.id), 0) - less_commission, 2)
+     WHERE id = ?`
+  )
+    .bind(id)
+    .run();
 
   if (body.customer_id) {
     await c.env.DB.prepare('UPDATE customers SET current_due = ? WHERE id = ?')
@@ -480,7 +476,30 @@ sales.put('/:id', requireRole('admin', 'sales', 'accounts'), async (c) => {
       .run();
   }
 
-  return c.json({ id, memo_no: memoNo, net_total: netTotal, closing_balance: closingBalance });
+  await logAudit(
+    c.env.DB,
+    user.id,
+    'edit',
+    'sales',
+    id,
+    JSON.stringify({
+      memo_no: memoNo,
+      date,
+      affected_sales_count: recalc.affected_sales_count,
+      profit_delta: recalc.profit_delta,
+    })
+  );
+
+  return c.json({
+    id,
+    memo_no: memoNo,
+    net_total: netTotal,
+    closing_balance: closingBalance,
+    recalc: {
+      affected_sales_count: recalc.affected_sales_count,
+      profit_delta: recalc.profit_delta,
+    },
+  });
 });
 
 export default sales;

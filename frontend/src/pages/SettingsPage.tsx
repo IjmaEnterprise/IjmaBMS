@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Store, Percent, Wallet, Users, Tag } from 'lucide-react';
+import { Store, Percent, Wallet, Users, Tag, ShieldCheck, Lock, Unlock, RefreshCw } from 'lucide-react';
 import { api } from '../api';
 
 interface Account {
@@ -32,7 +32,23 @@ interface Brand {
   name_en: string;
 }
 
-type Tab = 'shop' | 'pricing' | 'accounts' | 'catalog' | 'users';
+interface PeriodRow {
+  year_month: string;
+  status: 'open' | 'locked';
+  locked_at?: string | null;
+}
+
+interface RecalcReport {
+  dry_run: boolean;
+  variants_recalculated: number;
+  stock_changed_count: number;
+  wac_changed_count: number;
+  affected_sales_count: number;
+  profit_delta: number;
+  estimated_sales_count: number;
+}
+
+type Tab = 'shop' | 'pricing' | 'accounts' | 'catalog' | 'users' | 'controls';
 
 export default function SettingsPage() {
   const { t } = useTranslation();
@@ -52,6 +68,10 @@ export default function SettingsPage() {
   const [editingAcc, setEditingAcc] = useState<Account | null>(null);
   const [restoring, setRestoring] = useState(false);
   const [restoreMsg, setRestoreMsg] = useState('');
+  const [periods, setPeriods] = useState<PeriodRow[]>([]);
+  const [periodMonth, setPeriodMonth] = useState(new Date().toISOString().slice(0, 7));
+  const [recalcBusy, setRecalcBusy] = useState(false);
+  const [recalcReport, setRecalcReport] = useState<RecalcReport | null>(null);
   const [newUser, setNewUser] = useState({
     name: '',
     username: '',
@@ -65,6 +85,7 @@ export default function SettingsPage() {
     api<{ users: UserRow[] }>('/api/users').then((r) => setUsers(r.users));
     api<{ items: DiscountGroup[] }>('/api/catalog/discount-groups').then((r) => setGroups(r.items));
     api<{ items: Brand[] }>('/api/catalog/brands').then((r) => setBrands(r.items));
+    api<{ periods: PeriodRow[] }>('/api/accounting/periods').then((r) => setPeriods(r.periods)).catch(() => {});
   };
 
   useEffect(() => {
@@ -163,6 +184,7 @@ export default function SettingsPage() {
     { id: 'accounts', label: 'Payment Accounts', icon: Wallet },
     { id: 'catalog', label: 'Discount Groups & Brands', icon: Tag },
     { id: 'users', label: 'Users & Roles', icon: Users },
+    { id: 'controls', label: 'Period Locks & FIFO', icon: ShieldCheck },
   ];
 
   return (
@@ -887,6 +909,169 @@ export default function SettingsPage() {
               {t('addUser')}
             </button>
           </form>
+        </div>
+      )}
+
+      {/* 6. Accounting Period Locks & FIFO Inventory Reconciliation */}
+      {tab === 'controls' && (
+        <div className="space-y-6">
+          <div className="bg-white rounded-xl border border-slate-200 p-6 space-y-4">
+            <div>
+              <h2 className="text-lg font-semibold text-slate-800">Accounting Period Locks</h2>
+              <p className="text-xs text-slate-500">
+                Lock finalized months so nobody can accidentally edit or backdate old Purchase, Sale, or Return memos in closed periods.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-end gap-3">
+              <div>
+                <label className="block text-xs font-medium text-slate-600 mb-1">Month (YYYY-MM)</label>
+                <input
+                  type="month"
+                  value={periodMonth}
+                  onChange={(e) => setPeriodMonth(e.target.value)}
+                  className="px-3 py-2 rounded-lg border border-slate-300 text-sm"
+                />
+              </div>
+              <button
+                type="button"
+                onClick={async () => {
+                  if (!periodMonth) return;
+                  await api('/api/accounting/periods/lock', {
+                    method: 'POST',
+                    body: JSON.stringify({ year_month: periodMonth, status: 'locked' }),
+                  });
+                  loadAll();
+                }}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-sm font-medium"
+              >
+                <Lock className="w-4 h-4" /> Lock Month
+              </button>
+              <button
+                type="button"
+                onClick={async () => {
+                  if (!periodMonth) return;
+                  await api('/api/accounting/periods/lock', {
+                    method: 'POST',
+                    body: JSON.stringify({ year_month: periodMonth, status: 'open' }),
+                  });
+                  loadAll();
+                }}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-medium"
+              >
+                <Unlock className="w-4 h-4" /> Unlock Month
+              </button>
+            </div>
+            {periods.length > 0 && (
+              <div className="divide-y divide-slate-100 border-t border-slate-100 pt-2">
+                {periods.map((p) => (
+                  <div key={p.year_month} className="py-2 flex items-center justify-between text-sm">
+                    <div className="flex items-center gap-2">
+                      <span className="font-mono font-semibold text-slate-800">{p.year_month}</span>
+                      <span
+                        className={`px-2 py-0.5 rounded text-xs font-medium ${
+                          p.status === 'locked'
+                            ? 'bg-rose-100 text-rose-700'
+                            : 'bg-emerald-100 text-emerald-700'
+                        }`}
+                      >
+                        {p.status.toUpperCase()}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        await api('/api/accounting/periods/lock', {
+                          method: 'POST',
+                          body: JSON.stringify({
+                            year_month: p.year_month,
+                            status: p.status === 'locked' ? 'open' : 'locked',
+                          }),
+                        });
+                        loadAll();
+                      }}
+                      className="text-xs font-medium text-slate-600 hover:text-slate-900 underline"
+                    >
+                      {p.status === 'locked' ? 'Unlock' : 'Lock'}
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          <div className="bg-white rounded-xl border border-slate-200 p-6 space-y-4">
+            <div>
+              <h2 className="text-lg font-semibold text-slate-800">FIFO Inventory & Historical COGS Reconciliation</h2>
+              <p className="text-xs text-slate-500">
+                Replays all purchases, sales, returns, and adjustments in chronological FIFO order to sync stock batches, WAC, and historical sale profits accurately.
+              </p>
+            </div>
+            <div className="flex flex-wrap gap-3">
+              <button
+                type="button"
+                disabled={recalcBusy}
+                onClick={async () => {
+                  setRecalcBusy(true);
+                  try {
+                    const r = await api<RecalcReport>('/api/settings/recalculate-inventory?dry_run=1', {
+                      method: 'POST',
+                    });
+                    setRecalcReport(r);
+                  } catch (err) {
+                    alert(err instanceof Error ? err.message : 'Preview failed');
+                  } finally {
+                    setRecalcBusy(false);
+                  }
+                }}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 text-sm font-medium disabled:opacity-50"
+              >
+                <RefreshCw className={`w-4 h-4 ${recalcBusy ? 'animate-spin' : ''}`} /> Preview FIFO Audit (Dry Run)
+              </button>
+              <button
+                type="button"
+                disabled={recalcBusy}
+                onClick={async () => {
+                  if (!confirm('Rebuild all FIFO stock batches, WAC, and historical sale profits chronologically? Cash & party balances are not changed.')) return;
+                  setRecalcBusy(true);
+                  try {
+                    const r = await api<RecalcReport>('/api/settings/recalculate-inventory', {
+                      method: 'POST',
+                    });
+                    setRecalcReport(r);
+                    setRestoreMsg(`FIFO reconciliation complete (${r.variants_recalculated} variants synced)`);
+                  } catch (err) {
+                    alert(err instanceof Error ? err.message : 'Recalculation failed');
+                  } finally {
+                    setRecalcBusy(false);
+                  }
+                }}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-sm font-medium disabled:opacity-50"
+              >
+                <ShieldCheck className="w-4 h-4" /> Apply FIFO Reconciliation
+              </button>
+            </div>
+
+            {recalcReport && (
+              <div className="rounded-lg border border-slate-200 bg-slate-50 p-4 text-sm space-y-1">
+                <div className="font-semibold text-slate-800">
+                  {recalcReport.dry_run ? 'Dry-Run Preview (No Changes Saved Yet)' : 'Applied Reconciliation Result'}
+                </div>
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-2 text-xs">
+                  <div><span className="text-slate-500">Variants Checked:</span> <strong>{recalcReport.variants_recalculated}</strong></div>
+                  <div><span className="text-slate-500">Stock Qty Adjusted:</span> <strong>{recalcReport.stock_changed_count}</strong></div>
+                  <div><span className="text-slate-500">WAC Updated:</span> <strong>{recalcReport.wac_changed_count}</strong></div>
+                  <div><span className="text-slate-500">Sales Recalculated:</span> <strong>{recalcReport.affected_sales_count}</strong></div>
+                  <div>
+                    <span className="text-slate-500">Total Profit Δ:</span>{' '}
+                    <strong className={recalcReport.profit_delta >= 0 ? 'text-emerald-700' : 'text-rose-700'}>
+                      {recalcReport.profit_delta >= 0 ? '+' : ''}৳{recalcReport.profit_delta.toFixed(2)}
+                    </strong>
+                  </div>
+                  <div><span className="text-slate-500">Estimated (Sold Pre-Purchase):</span> <strong>{recalcReport.estimated_sales_count}</strong></div>
+                </div>
+              </div>
+            )}
+          </div>
         </div>
       )}
 

@@ -1,5 +1,8 @@
 import { Hono } from 'hono';
 import { authMiddleware, requireRole } from '../middleware/auth';
+import { recalculateVariants } from '../lib/inventory';
+import { assertPeriodOpen } from '../lib/journal';
+import { logAudit } from '../lib/audit';
 import type { AppVariables, Env } from '../types';
 
 const purchases = new Hono<{ Bindings: Env; Variables: AppVariables }>();
@@ -107,13 +110,19 @@ purchases.post('/', requireRole('admin', 'accounts'), async (c) => {
   const memoNo = (body.memo_no || `PUR-${Date.now().toString().slice(-6)}`).trim();
   const date = body.date || new Date().toISOString().slice(0, 10);
 
+  try {
+    await assertPeriodOpen(c.env.DB, date);
+  } catch (err) {
+    return c.json({ error: err instanceof Error ? err.message : 'Accounting period is locked' }, 400);
+  }
+
   const purRes = await c.env.DB.prepare(
     `INSERT INTO purchases (
        memo_no, supplier_id, supplier_name, date, subtotal, group_discount_total,
        net_amount, extra_deduction_1_label, extra_deduction_1_amount,
-       extra_deduction_2_label, extra_deduction_2_amount, final_payable,
+       extra_deduction_2_label, extra_deduction_2_amount, transport_cost, final_payable,
        allocation_factor, paid_amount, due_amount, account_id, notes, user_id
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   )
     .bind(
       memoNo,
@@ -127,6 +136,7 @@ purchases.post('/', requireRole('admin', 'accounts'), async (c) => {
       ded1,
       (body.extra_deduction_2_label ?? '').trim(),
       ded2,
+      transportCost,
       finalPayable,
       allocationFactor,
       paidAmount,
@@ -163,41 +173,23 @@ purchases.post('/', requireRole('admin', 'accounts'), async (c) => {
       )
       .run();
 
-    // Update variant stock, WAC, and last_purchase_cost
-    const variant = await c.env.DB.prepare(
-      'SELECT stock_qty, cost_wac FROM variants WHERE id = ?'
-    )
-      .bind(line.variant_id)
-      .first<{ stock_qty: number; cost_wac: number }>();
-
-    if (variant) {
-      const oldQty = Math.max(0, variant.stock_qty);
-      const newQty = variant.stock_qty + line.qty;
-      const denom = oldQty + line.qty;
-      const newWac =
-        denom > 0
-          ? Number((((oldQty * variant.cost_wac) + lineFinalCost) / denom).toFixed(2))
-          : exactUnitCost;
-
-      await c.env.DB.prepare(
-        'UPDATE variants SET stock_qty = ?, cost_wac = ?, last_purchase_cost = ?, sale_price = CASE WHEN ? > 0 THEN ? ELSE sale_price END WHERE id = ?'
-      )
-        .bind(newQty, newWac, exactUnitCost, line.selling_price, line.selling_price, line.variant_id)
-        .run();
-
-      await c.env.DB.prepare(
-        "INSERT INTO stock_moves (variant_id, date, type, qty_delta, unit_cost, ref_type, ref_id, note) VALUES (?, ?, 'purchase', ?, ?, 'purchase', ?, ?)"
-      )
-        .bind(line.variant_id, date, line.qty, exactUnitCost, purchaseId, `Purchase ${memoNo}`)
-        .run();
-
-      await c.env.DB.prepare(
-        'INSERT INTO stock_batches (variant_id, purchase_id, unit_cost, qty_initial, qty_remaining, batch_date) VALUES (?, ?, ?, ?, ?, ?)'
-      )
-        .bind(line.variant_id, purchaseId, exactUnitCost, line.qty, line.qty, date)
+    if (line.selling_price > 0) {
+      await c.env.DB.prepare('UPDATE variants SET sale_price = ? WHERE id = ?')
+        .bind(line.selling_price, line.variant_id)
         .run();
     }
+
+    await c.env.DB.prepare(
+      "INSERT INTO stock_moves (variant_id, date, type, qty_delta, unit_cost, ref_type, ref_id, note) VALUES (?, ?, 'purchase', ?, ?, 'purchase', ?, ?)"
+    )
+      .bind(line.variant_id, date, line.qty, exactUnitCost, purchaseId, `Purchase ${memoNo}`)
+      .run();
   }
+
+  const recalc = await recalculateVariants(
+    c.env.DB,
+    computedLines.map((l) => l.variant_id)
+  );
 
   if (body.supplier_id && dueAmount !== 0) {
     await c.env.DB.prepare(
@@ -241,10 +233,22 @@ purchases.post('/', requireRole('admin', 'accounts'), async (c) => {
     }
   }
 
-  return c.json({ id: purchaseId, memo_no: memoNo, final_payable: finalPayable, allocation_factor: allocationFactor }, 201);
+  return c.json(
+    {
+      id: purchaseId,
+      memo_no: memoNo,
+      final_payable: finalPayable,
+      allocation_factor: allocationFactor,
+      recalc: {
+        affected_sales_count: recalc.affected_sales_count,
+        profit_delta: recalc.profit_delta,
+      },
+    },
+    201
+  );
 });
 
-// Atomic Edit / Replace Purchase Memo
+// Atomic Edit / Replace Purchase Memo (Chronological FIFO Cost Replay + Period Lock)
 purchases.put('/:id', requireRole('admin', 'accounts'), async (c) => {
   try {
   const id = Number(c.req.param('id'));
@@ -253,34 +257,10 @@ purchases.put('/:id', requireRole('admin', 'accounts'), async (c) => {
     supplier_id: number | null;
     due_amount: number;
     memo_no: string;
+    date: string;
   }>();
   if (!old) return c.json({ error: 'Purchase not found' }, 404);
 
-  // 1. Reverse old stock & batches
-  const { results: oldItems } = await c.env.DB.prepare(
-    'SELECT variant_id, qty FROM purchase_items WHERE purchase_id = ?'
-  )
-    .bind(id)
-    .all<{ variant_id: number; qty: number }>();
-
-  for (const oi of oldItems) {
-    await c.env.DB.prepare('UPDATE variants SET stock_qty = stock_qty - ? WHERE id = ?')
-      .bind(oi.qty, oi.variant_id)
-      .run();
-  }
-  await c.env.DB.prepare('DELETE FROM stock_batches WHERE purchase_id = ?').bind(id).run();
-  await c.env.DB.prepare("DELETE FROM stock_moves WHERE ref_type = 'purchase' AND ref_id = ?").bind(id).run();
-  await c.env.DB.prepare("DELETE FROM account_transactions WHERE ref_type = 'purchase' AND ref_id = ?").bind(id).run();
-  await c.env.DB.prepare("DELETE FROM party_payments WHERE memo_type = 'purchase' AND memo_id = ? AND payment_type = 'cash_paid'").bind(id).run();
-  await c.env.DB.prepare('DELETE FROM purchase_items WHERE purchase_id = ?').bind(id).run();
-
-  if (old.supplier_id && old.due_amount !== 0) {
-    await c.env.DB.prepare('UPDATE suppliers SET current_due = current_due - ? WHERE id = ?')
-      .bind(old.due_amount, old.supplier_id)
-      .run();
-  }
-
-  // 2. Apply updated purchase
   const body = await c.req.json<{
     memo_no?: string;
     supplier_id?: number | null;
@@ -305,6 +285,35 @@ purchases.put('/:id', requireRole('admin', 'accounts'), async (c) => {
 
   if (!body.items?.length) return c.json({ error: 'At least one item is required' }, 400);
 
+  const date = body.date || new Date().toISOString().slice(0, 10);
+  try {
+    await assertPeriodOpen(c.env.DB, old.date);
+    if (date.slice(0, 7) !== String(old.date || '').slice(0, 7)) {
+      await assertPeriodOpen(c.env.DB, date);
+    }
+  } catch (err) {
+    return c.json({ error: err instanceof Error ? err.message : 'Accounting period is locked' }, 400);
+  }
+
+  // 1. Capture old variants and clear old line items / stock moves
+  const { results: oldItems } = await c.env.DB.prepare(
+    'SELECT variant_id, qty FROM purchase_items WHERE purchase_id = ?'
+  )
+    .bind(id)
+    .all<{ variant_id: number; qty: number }>();
+
+  await c.env.DB.prepare("DELETE FROM stock_moves WHERE ref_type = 'purchase' AND ref_id = ?").bind(id).run();
+  await c.env.DB.prepare("DELETE FROM account_transactions WHERE ref_type = 'purchase' AND ref_id = ?").bind(id).run();
+  await c.env.DB.prepare("DELETE FROM party_payments WHERE memo_type = 'purchase' AND memo_id = ? AND payment_type = 'cash_paid'").bind(id).run();
+  await c.env.DB.prepare('DELETE FROM purchase_items WHERE purchase_id = ?').bind(id).run();
+
+  if (old.supplier_id && old.due_amount !== 0) {
+    await c.env.DB.prepare('UPDATE suppliers SET current_due = current_due - ? WHERE id = ?')
+      .bind(old.due_amount, old.supplier_id)
+      .run();
+  }
+
+  // 2. Apply updated purchase
   let subtotal = 0;
   let groupDiscountTotal = 0;
   let netAmount = 0;
@@ -338,7 +347,6 @@ purchases.put('/:id', requireRole('admin', 'accounts'), async (c) => {
   const paidAmount = Number(body.paid_amount ?? 0);
   const dueAmount = Number((finalPayable - paidAmount).toFixed(2));
   const memoNo = (body.memo_no || old.memo_no).trim();
-  const date = body.date || new Date().toISOString().slice(0, 10);
 
   await c.env.DB.prepare(
     `UPDATE purchases SET
@@ -374,40 +382,11 @@ purchases.put('/:id', requireRole('admin', 'accounts'), async (c) => {
       )
       .run();
 
-    const variant = await c.env.DB.prepare('SELECT stock_qty, cost_wac FROM variants WHERE id = ?')
-      .bind(line.variant_id)
-      .first<{ stock_qty: number; cost_wac: number }>();
-    const oldQty = Math.max(0, variant?.stock_qty ?? 0);
-    const oldWac = Number(variant?.cost_wac ?? 0);
-    const denom = oldQty + line.qty;
-    const newWac = denom > 0 ? Number((((oldQty * oldWac) + lineFinalCost) / denom).toFixed(2)) : exactUnitCost;
-
-    await c.env.DB.prepare(
-      'UPDATE variants SET stock_qty = stock_qty + ?, cost_wac = ?, last_purchase_cost = ?, sale_price = CASE WHEN ? > 0 THEN ? ELSE sale_price END WHERE id = ?'
-    )
-      .bind(line.qty, newWac, exactUnitCost, line.selling_price, line.selling_price, line.variant_id)
-      .run();
-
-    // Recalculate profit on already-saved Sales Memos for this variant
-    await c.env.DB.prepare(
-      'UPDATE sale_items SET cost_snapshot = ?, line_profit = line_total - (qty * ?) WHERE variant_id = ?'
-    )
-      .bind(exactUnitCost, exactUnitCost, line.variant_id)
-      .run();
-
-    await c.env.DB.prepare(
-      `UPDATE sales
-       SET total_profit = COALESCE((SELECT SUM(line_profit) FROM sale_items WHERE sale_id = sales.id), 0) - less_commission
-       WHERE id IN (SELECT DISTINCT sale_id FROM sale_items WHERE variant_id = ?)`
-    )
-      .bind(line.variant_id)
-      .run();
-
-    await c.env.DB.prepare(
-      'INSERT INTO stock_batches (variant_id, purchase_id, unit_cost, qty_initial, qty_remaining, batch_date) VALUES (?, ?, ?, ?, ?, ?)'
-    )
-      .bind(line.variant_id, id, exactUnitCost, line.qty, line.qty, date)
-      .run();
+    if (line.selling_price > 0) {
+      await c.env.DB.prepare('UPDATE variants SET sale_price = ? WHERE id = ?')
+        .bind(line.selling_price, line.variant_id)
+        .run();
+    }
 
     await c.env.DB.prepare(
       "INSERT INTO stock_moves (variant_id, date, type, qty_delta, unit_cost, ref_type, ref_id, note) VALUES (?, ?, 'purchase', ?, ?, 'purchase', ?, ?)"
@@ -415,6 +394,13 @@ purchases.put('/:id', requireRole('admin', 'accounts'), async (c) => {
       .bind(line.variant_id, date, line.qty, exactUnitCost, id, `Purchase ${memoNo} (Edited)`)
       .run();
   }
+
+  // 3. Replay chronological FIFO batches & COGS ONLY for affected variants
+  const affectedVariantIds = [
+    ...oldItems.map((oi) => oi.variant_id),
+    ...computedLines.map((l) => l.variant_id),
+  ];
+  const recalc = await recalculateVariants(c.env.DB, affectedVariantIds);
 
   if (body.supplier_id && dueAmount !== 0) {
     await c.env.DB.prepare('UPDATE suppliers SET current_due = current_due + ? WHERE id = ?')
@@ -433,7 +419,29 @@ purchases.put('/:id', requireRole('admin', 'accounts'), async (c) => {
       .run();
   }
 
-  return c.json({ id, memo_no: memoNo, final_payable: finalPayable });
+  await logAudit(
+    c.env.DB,
+    user.id,
+    'edit',
+    'purchases',
+    id,
+    JSON.stringify({
+      memo_no: memoNo,
+      date,
+      affected_sales_count: recalc.affected_sales_count,
+      profit_delta: recalc.profit_delta,
+    })
+  );
+
+  return c.json({
+    id,
+    memo_no: memoNo,
+    final_payable: finalPayable,
+    recalc: {
+      affected_sales_count: recalc.affected_sales_count,
+      profit_delta: recalc.profit_delta,
+    },
+  });
   } catch (err) {
     return c.json({ error: err instanceof Error ? err.message : String(err) }, 500);
   }

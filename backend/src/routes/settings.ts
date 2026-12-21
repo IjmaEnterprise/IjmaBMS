@@ -1,5 +1,7 @@
 import { Hono } from 'hono';
 import { authMiddleware, requireRole } from '../middleware/auth';
+import { recalculateVariants } from '../lib/inventory';
+import { logAudit } from '../lib/audit';
 import type { AppVariables, Env } from '../types';
 
 const settings = new Hono<{ Bindings: Env; Variables: AppVariables }>();
@@ -336,6 +338,65 @@ settings.post('/restore', requireRole('admin'), async (c) => {
     skipped_rows: skippedRows,
     table_stats: tableStats,
     errors,
+  });
+});
+
+// Admin Inventory & Historical COGS Reconciliation (Chronological FIFO Replay)
+settings.post('/recalculate-inventory', requireRole('admin'), async (c) => {
+  const user = c.get('user');
+  const dryRun = c.req.query('dry_run') === '1' || c.req.query('dry_run') === 'true';
+
+  const { results: variants } = await c.env.DB.prepare('SELECT id FROM variants ORDER BY id ASC').all<{
+    id: number;
+  }>();
+
+  const summary = await recalculateVariants(
+    c.env.DB,
+    variants.map((v) => v.id),
+    { dryRun }
+  );
+
+  const stockChanged = summary.details.filter(
+    (d) => Math.abs(d.new_stock_qty - d.old_stock_qty) >= 0.0001
+  );
+  const wacChanged = summary.details.filter(
+    (d) => Math.abs(d.new_cost_wac - d.old_cost_wac) >= 0.01
+  );
+
+  if (!dryRun) {
+    await logAudit(
+      c.env.DB,
+      user.id,
+      'recalculate_inventory',
+      'variants',
+      null,
+      JSON.stringify({
+        variants_recalculated: summary.variants_recalculated,
+        stock_changed: stockChanged.length,
+        wac_changed: wacChanged.length,
+        affected_sales_count: summary.affected_sales_count,
+        profit_delta: summary.profit_delta,
+      })
+    );
+  }
+
+  return c.json({
+    ok: true,
+    dry_run: dryRun,
+    variants_recalculated: summary.variants_recalculated,
+    stock_changed_count: stockChanged.length,
+    wac_changed_count: wacChanged.length,
+    affected_sales_count: summary.affected_sales_count,
+    profit_delta: summary.profit_delta,
+    estimated_sales_count: summary.estimated_sales_count,
+    sample_changes: summary.details
+      .filter(
+        (d) =>
+          Math.abs(d.new_stock_qty - d.old_stock_qty) >= 0.0001 ||
+          Math.abs(d.new_cost_wac - d.old_cost_wac) >= 0.01 ||
+          d.affected_sales_count > 0
+      )
+      .slice(0, 25),
   });
 });
 

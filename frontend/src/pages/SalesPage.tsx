@@ -285,39 +285,50 @@ export default function SalesPage() {
 
     const url = editingId ? `/api/sales/${editingId}` : '/api/sales';
     const method = editingId ? 'PUT' : 'POST';
-    const res = await api<{ memo_no: string }>(url, {
-      method,
-      body: JSON.stringify({
-        memo_no: memoNo,
-        customer_id: customerId ? Number(customerId) : null,
-        customer_name: customerName,
-        customer_phone: phone,
-        customer_address: address,
-        reference,
-        date,
-        less_commission: less,
-        delivery_cost: delCost,
-        paid_amount: paid,
-        account_id: accountId ? Number(accountId) : null,
-        notes,
-        items: valid.map((l) => {
-          const v = variants.find((x) => x.id === Number(l.variant_id));
-          const factor = v?.unit === 'Coil' ? getUnitFactor(l.sell_unit) : 1;
-          return {
-            variant_id: Number(l.variant_id),
-            qty: Number((l.qty / factor).toFixed(8)),
-            unit_price: Number((l.unit_price * factor).toFixed(2)),
-            discount_pct: Number(l.discount_pct),
-            sell_unit: l.sell_unit || 'Pcs',
-          };
+    try {
+      const res = await api<{
+        memo_no: string;
+        recalc?: { affected_sales_count?: number; profit_delta?: number; estimated_sales_count?: number };
+      }>(url, {
+        method,
+        body: JSON.stringify({
+          memo_no: memoNo,
+          customer_id: customerId ? Number(customerId) : null,
+          customer_name: customerName,
+          customer_phone: phone,
+          customer_address: address,
+          reference,
+          date,
+          less_commission: less,
+          delivery_cost: delCost,
+          paid_amount: paid,
+          account_id: accountId ? Number(accountId) : null,
+          notes,
+          items: valid.map((l) => {
+            const v = variants.find((x) => x.id === Number(l.variant_id));
+            const factor = v?.unit === 'Coil' ? getUnitFactor(l.sell_unit) : 1;
+            return {
+              variant_id: Number(l.variant_id),
+              qty: Number((l.qty / factor).toFixed(8)),
+              unit_price: Number((l.unit_price * factor).toFixed(2)),
+              discount_pct: Number(l.discount_pct),
+              sell_unit: l.sell_unit || 'Pcs',
+            };
+          }),
         }),
-      }),
-    });
+      });
 
-    setSavedMsg(`Saved Memo #${res.memo_no}!`);
-    setTimeout(() => setSavedMsg(''), 3000);
-    clearAll();
-    load();
+      const estNote =
+        res.recalc?.estimated_sales_count
+          ? ' (Note: sold before purchase — cost estimated until purchase is entered)'
+          : '';
+      setSavedMsg(`${editingId ? 'Updated' : 'Saved'} Memo #${res.memo_no} using historical FIFO cost!${estNote}`);
+      setTimeout(() => setSavedMsg(''), 5000);
+      clearAll();
+      load();
+    } catch (err) {
+      alert(err instanceof Error ? err.message : 'Failed to save sales memo');
+    }
   };
 
   return (

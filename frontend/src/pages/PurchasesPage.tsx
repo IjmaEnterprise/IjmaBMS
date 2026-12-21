@@ -279,7 +279,10 @@ export default function PurchasesPage() {
     const url = editingId ? `/api/purchases/${editingId}` : '/api/purchases';
     const method = editingId ? 'PUT' : 'POST';
     try {
-      const res = await api<{ memo_no: string }>(url, {
+      const res = await api<{
+        memo_no: string;
+        recalc?: { affected_sales_count?: number; profit_delta?: number };
+      }>(url, {
       method,
       body: JSON.stringify({
         memo_no: memoNo,
@@ -313,8 +316,14 @@ export default function PurchasesPage() {
       }),
     });
 
-      setSavedMsg(`Saved Purchase #${res.memo_no} & updated WAC!`);
-      setTimeout(() => setSavedMsg(''), 3000);
+      const affected = res.recalc?.affected_sales_count || 0;
+      const delta = res.recalc?.profit_delta || 0;
+      const recalcNote =
+        affected > 0
+          ? ` (${affected} related sale${affected > 1 ? 's' : ''} recalculated, Profit Δ: ${delta >= 0 ? '+' : ''}৳${delta.toFixed(2)})`
+          : '';
+      setSavedMsg(`${editingId ? 'Updated' : 'Saved'} Purchase #${res.memo_no} & synced FIFO cost${recalcNote}`);
+      setTimeout(() => setSavedMsg(''), 5000);
       clearAll();
       load();
     } catch (err) {

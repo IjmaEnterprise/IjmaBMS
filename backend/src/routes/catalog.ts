@@ -1,5 +1,6 @@
 import { Hono } from 'hono';
 import { authMiddleware, requireRole } from '../middleware/auth';
+import { recalculateVariants } from '../lib/inventory';
 import type { AppVariables, Env } from '../types';
 
 const catalog = new Hono<{ Bindings: Env; Variables: AppVariables }>();
@@ -284,6 +285,7 @@ catalog.post('/products', requireRole('admin'), async (c) => {
       )
         .bind(vRes.meta.last_row_id, qty, cost)
         .run();
+      await recalculateVariants(c.env.DB, [Number(vRes.meta.last_row_id)]);
     }
   }
 
@@ -381,6 +383,7 @@ catalog.patch('/variants/:id', requireRole('admin'), async (c) => {
     )
       .bind(id, delta, body.cost_wac ?? existing.cost_wac)
       .run();
+    await recalculateVariants(c.env.DB, [id]);
   }
 
   await c.env.DB.prepare(

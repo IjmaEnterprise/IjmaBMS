@@ -51,3 +51,24 @@
 - **Next Steps:**
   - Re-upload your `.json` backup file in **Settings → Restore DB Backup** on `http://localhost:5173` and verify Dashboard, Sales, and Purchases history all populate completely.
   - Note: Do **not** blindly run `0009_complete_schema.sql` against a remote production DB that already has `sale_items.sell_unit` without checking first (since `ALTER TABLE ADD COLUMN` throws if the column already exists on production).
+
+---
+
+## 2026-12-21 — Chronological FIFO Inventory Costing Engine & Accounting Period Locks
+- **Root Cause Solved:**
+  - Removed the dangerous `UPDATE sale_items SET cost_snapshot = ? ... WHERE variant_id = ?` global overwrite in `backend/src/routes/purchases.ts` that previously corrupted all historical sale profits whenever a later purchase was edited at a different price.
+  - Fixed `PUT /api/sales/:id` so editing an old sale memo uses its true historical FIFO batch cost from that sale's date (never today's `cost_wac`) and keeps `stock_batches` synced.
+- **Changes Made:**
+  - Created `backend/src/lib/inventory.ts` (`replayVariantFifo`, `recalculateVariantInventory`, `recalculateVariants`) — deterministic chronological FIFO cost layer engine with same-day purchase-before-sale ordering and exact remaining-batch WAC calculation.
+  - Created `backend/test_inventory.ts` covering 5 real-world historical edit scenarios (later purchase edit, earlier purchase edit, old sale edit with split batches, same-day ordering, and fractional cable units).
+  - Wired `recalculateVariants` + `assertPeriodOpen` (locked month protection) + `logAudit` into `backend/src/routes/purchases.ts`, `backend/src/routes/sales.ts`, `backend/src/routes/returns.ts`, and `backend/src/routes/catalog.ts`.
+  - Added `POST /api/settings/recalculate-inventory` (supports `?dry_run=1` preview and live reconciliation) in `backend/src/routes/settings.ts`.
+  - Updated `frontend/src/pages/PurchasesPage.tsx` and `frontend/src/pages/SalesPage.tsx` to display FIFO recalculation feedback & locked-period errors.
+  - Added **Period Locks & FIFO** tab in `frontend/src/pages/SettingsPage.tsx` for locking/unlocking accounting months and running FIFO dry-run/reconciliation.
+- **Verification:**
+  - `node test_inventory.ts` & `node test_journal.ts`: All tests passed.
+  - `backend` (`npm run typecheck`): 0 errors.
+  - `frontend` (`npm run build`): Passed.
+- **Next Steps:**
+  - Test **Settings → Period Locks & FIFO → Preview FIFO Audit (Dry Run)** on `http://localhost:5173`, then apply when satisfied.
+  - Deploy updated `backend` & `frontend` to Cloudflare Workers once verified locally.

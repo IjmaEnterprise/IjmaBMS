@@ -1,6 +1,8 @@
 import { Hono } from 'hono';
 import type { AppVariables, Env } from '../types';
 import { authMiddleware } from '../middleware/auth';
+import { recalculateVariants } from '../lib/inventory';
+import { assertPeriodOpen } from '../lib/journal';
 
 const returns = new Hono<{ Bindings: Env; Variables: AppVariables }>();
 returns.use('*', authMiddleware);
@@ -43,6 +45,11 @@ returns.post('/', async (c) => {
   const productName = `${variant.product_en}${variant.variant_en !== 'Standard' ? ` — ${variant.variant_en}` : ''}`;
   const totalAmount = +(qty * unitPrice).toFixed(2);
   const date = body.date || new Date().toISOString().slice(0, 10);
+  try {
+    await assertPeriodOpen(c.env.DB, date);
+  } catch (err) {
+    return c.json({ error: err instanceof Error ? err.message : 'Accounting period is locked' }, 400);
+  }
   const refundMethod = body.refund_method === 'cash_refund' ? 'cash_refund' : 'due_adjust';
   const accountId = Number(body.account_id || 1);
   const partyId = body.party_id ? Number(body.party_id) : null;
@@ -59,7 +66,6 @@ returns.post('/', async (c) => {
   const returnId = res.meta.last_row_id;
 
   if (returnType === 'sale_return') {
-    await c.env.DB.prepare('UPDATE variants SET stock_qty = stock_qty + ? WHERE id = ?').bind(qty, variantId).run();
     await c.env.DB.prepare(
       "INSERT INTO stock_moves (variant_id, date, type, qty_delta, unit_cost, ref_type, ref_id, note) VALUES (?, ?, 'return', ?, ?, 'return', ?, ?)"
     )
@@ -77,7 +83,6 @@ returns.post('/', async (c) => {
       await c.env.DB.prepare('UPDATE accounts SET opening_balance = opening_balance - ? WHERE id = ?').bind(totalAmount, accountId).run();
     }
   } else {
-    await c.env.DB.prepare('UPDATE variants SET stock_qty = stock_qty - ? WHERE id = ?').bind(qty, variantId).run();
     await c.env.DB.prepare(
       "INSERT INTO stock_moves (variant_id, date, type, qty_delta, unit_cost, ref_type, ref_id, note) VALUES (?, ?, 'return', ?, ?, 'return', ?, ?)"
     )
@@ -95,6 +100,8 @@ returns.post('/', async (c) => {
       await c.env.DB.prepare('UPDATE accounts SET opening_balance = opening_balance + ? WHERE id = ?').bind(totalAmount, accountId).run();
     }
   }
+
+  await recalculateVariants(c.env.DB, [variantId]);
 
   return c.json({ id: returnId }, 201);
 });
