@@ -1,0 +1,16 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "ijma-bms-api",
+  "main": "src/index.ts",
+  "compatibility_date": "2024-11-27",
+  "vars": {
+    "JWT_SECRET": "dev-secret-change-in-production"
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "ijma_bms_db",
+      "database_id": "7fb95c3a-9e8b-4db5-b1e8-2586e29bba50"
+    }
+  ]
+}

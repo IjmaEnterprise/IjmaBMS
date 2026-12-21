@@ -1,0 +1,1008 @@
+import { useEffect, useState } from 'react';
+import { Plus, Trash2, Printer, Save, XCircle, RefreshCw, Eye, Edit2, UserPlus } from 'lucide-react';
+import { api } from '../api';
+import ProductSearchSelect from '../components/ProductSearchSelect';
+import NumInput from '../components/NumInput';
+
+interface VariantOption {
+  id: number;
+  product_en: string;
+  variant_en: string;
+  unit: string;
+  cost_wac?: number;
+  last_purchase_cost?: number;
+  sale_price: number;
+  discount_pct: number | null;
+  discount_spec1_pct?: number | null;
+  discount_spec2_pct?: number | null;
+  discount_group_id: number | null;
+}
+
+interface DiscountGroup {
+  id: number;
+  name: string;
+  percent: number;
+}
+
+interface Supplier {
+  id: number;
+  name: string;
+  phone: string;
+  address: string;
+  current_due: number;
+}
+
+interface Account {
+  id: number;
+  name: string;
+}
+
+interface PurchaseRow {
+  id: number;
+  memo_no: string;
+  date: string;
+  supplier_display_name: string | null;
+  supplier_name: string;
+  final_payable: number;
+  paid_amount: number;
+  due_amount: number;
+}
+
+interface Line {
+  variant_id: string;
+  unit: string;
+  qty: number;
+  unit_price: number;
+  basic_pct: number;
+  spec_pct: number;
+  spec2_pct: number;
+  selling_price?: number;
+}
+
+const emptyLine = (): Line => ({
+  variant_id: '',
+  unit: 'Pcs',
+  qty: 0,
+  unit_price: 0,
+  basic_pct: 0,
+  spec_pct: 0,
+  spec2_pct: 0,
+  selling_price: undefined,
+});
+
+export default function PurchasesPage() {
+  const [purchases, setPurchases] = useState<PurchaseRow[]>([]);
+  const [variants, setVariants] = useState<VariantOption[]>([]);
+  const [suppliers, setSuppliers] = useState<Supplier[]>([]);
+  const [accounts, setAccounts] = useState<Account[]>([]);
+  const [groups, setGroups] = useState<DiscountGroup[]>([]);
+  const [specGroupId, setSpecGroupId] = useState('');
+  const [specGroupPct, setSpecGroupPct] = useState('0');
+
+  const [memoNo, setMemoNo] = useState(`PUR-${Date.now().toString().slice(-4)}`);
+  const [date, setDate] = useState(new Date().toISOString().slice(0, 10));
+  const [supplierId, setSupplierId] = useState('');
+  const [phone, setPhone] = useState('');
+  const [address, setAddress] = useState('');
+  const [reference, setReference] = useState('');
+  const [previousDue, setPreviousDue] = useState(0);
+
+  const [lines, setLines] = useState<Line[]>(Array.from({ length: 5 }, emptyLine));
+  const [extraDiscount, setExtraDiscount] = useState('0');
+  const [memoDiscPct, setMemoDiscPct] = useState('0');
+  const [transportCost, setTransportCost] = useState('0');
+  const [paidAmount, setPaidAmount] = useState('0');
+  const [marginPct, setMarginPct] = useState(10);
+  const [editingId, setEditingId] = useState<number | null>(null);
+  const [accountId, setAccountId] = useState('1');
+  const [notes, setNotes] = useState('');
+  const [savedMsg, setSavedMsg] = useState('');
+  const [saving, setSaving] = useState(false);
+  const [showNewSup, setShowNewSup] = useState(false);
+  const [newSup, setNewSup] = useState({ name: '', phone: '', address: '', opening_due: '0' });
+  const [histSearch, setHistSearch] = useState('');
+  const [histFrom, setHistFrom] = useState('');
+  const [histTo, setHistTo] = useState('');
+  const [histSupplier, setHistSupplier] = useState('');
+  const [histPage, setHistPage] = useState(1);
+  const [histPerPage, setHistPerPage] = useState(10);
+  const [viewMemo, setViewMemo] = useState<{
+    purchase: PurchaseRow & { subtotal: number; group_discount_total: number; net_amount: number; extra_deduction_1_label: string; extra_deduction_1_amount: number; extra_deduction_2_label: string; extra_deduction_2_amount: number; notes: string };
+    items: Array<{ id: number; product_en: string; variant_en: string; unit: string; qty: number; unit_price: number; discount_pct: number; net_value: number; exact_unit_cost: number }>;
+  } | null>(null);
+
+  const load = () => {
+    api<{ items: PurchaseRow[] }>('/api/purchases').then((r) => setPurchases(r.items));
+    api<{ items: VariantOption[] }>('/api/catalog/variants').then((r) => setVariants(r.items));
+    api<{ items: Supplier[] }>('/api/parties/suppliers').then((r) => setSuppliers(r.items));
+    api<{ accounts: Account[] }>('/api/settings/accounts').then((r) => setAccounts(r.accounts));
+    api<{ items: DiscountGroup[] }>('/api/catalog/discount-groups').then((r) => setGroups(r.items));
+    api<{ settings: Record<string, string> }>('/api/settings').then((r) => {
+      if (r.settings.default_margin_pct) setMarginPct(Number(r.settings.default_margin_pct));
+    });
+  };
+
+  useEffect(() => {
+    load();
+  }, []);
+
+  const handleSupplierChange = (id: string) => {
+    setSupplierId(id);
+    const s = suppliers.find((x) => x.id === Number(id));
+    if (s) {
+      setPhone(s.phone || '');
+      setAddress(s.address || '');
+      setPreviousDue(s.current_due || 0);
+    } else {
+      setPreviousDue(0);
+    }
+  };
+
+  const updateLine = (idx: number, patch: Partial<Line>) => {
+    setLines((prev) =>
+      prev.map((l, i) => {
+        if (i !== idx) return l;
+        const next = { ...l, ...patch };
+        if (
+          patch.selling_price === undefined &&
+          (patch.qty !== undefined ||
+            patch.unit_price !== undefined ||
+            patch.basic_pct !== undefined ||
+            patch.spec_pct !== undefined ||
+            patch.spec2_pct !== undefined)
+        ) {
+          next.selling_price = undefined;
+        }
+        if (patch.variant_id) {
+          const v = variants.find((x) => x.id === Number(patch.variant_id));
+          if (v) {
+            next.unit = v.unit || 'Pcs';
+            next.unit_price = v.last_purchase_cost ?? v.cost_wac ?? 0;
+            next.basic_pct = v.discount_pct ?? 0;
+            next.spec_pct = v.discount_spec1_pct ?? 0;
+            next.spec2_pct = v.discount_spec2_pct ?? 0;
+            if (next.qty === 0) next.qty = 1;
+          }
+        }
+        return next;
+      })
+    );
+  };
+
+  const lineNet = (l: Line) =>
+    l.qty *
+    l.unit_price *
+    (1 - l.basic_pct / 100) *
+    (1 - l.spec_pct / 100) *
+    (1 - l.spec2_pct / 100);
+
+  const subtotal = lines.reduce((s, l) => s + lineNet(l), 0);
+  const disc = Number(extraDiscount || 0);
+  const memoPctAmt = Number(((subtotal * Number(memoDiscPct || 0)) / 100).toFixed(2));
+  const transport = Number(transportCost || 0);
+  const paid = Number(paidAmount || 0);
+  const finalPayable = Math.max(0, subtotal - disc - memoPctAmt + transport);
+  const allocationFactor = subtotal > 0 ? finalPayable / subtotal : 1;
+  const dueAmount = finalPayable + previousDue - paid;
+
+  const clearAll = () => {
+    setEditingId(null);
+    setMemoNo(`PUR-${Date.now().toString().slice(-4)}`);
+    setSupplierId('');
+    setPhone('');
+    setAddress('');
+    setReference('');
+    setPreviousDue(0);
+    setLines(Array.from({ length: 5 }, emptyLine));
+    setExtraDiscount('0');
+    setMemoDiscPct('0');
+    setTransportCost('0');
+    setPaidAmount('0');
+    setNotes('');
+  };
+
+  const startEdit = async (id: number) => {
+    const res = await api<{
+      purchase: {
+        id: number;
+        memo_no: string;
+        supplier_id: number | null;
+        date: string;
+        extra_deduction_1_amount: number;
+        extra_deduction_2_label?: string;
+        extra_deduction_2_amount: number;
+        transport_cost: number;
+        paid_amount: number;
+        due_amount?: number;
+        account_id: number | null;
+        notes: string;
+      };
+      items: Array<{
+        variant_id: number;
+        unit: string;
+        qty: number;
+        unit_price: number;
+        discount_pct: number;
+        selling_price: number;
+      }>;
+    }>(`/api/purchases/${id}`);
+    const p = res.purchase;
+    setEditingId(p.id);
+    setMemoNo(p.memo_no);
+    setDate(p.date);
+    setSupplierId(p.supplier_id ? String(p.supplier_id) : '');
+    const sup = suppliers.find((s) => s.id === Number(p.supplier_id));
+    setPhone(sup?.phone || '');
+    setAddress(sup?.address || '');
+    setPreviousDue(sup ? Math.max(0, Number(sup.current_due || 0) - Number(p.due_amount || 0)) : 0);
+    setExtraDiscount(String(p.extra_deduction_1_amount || 0));
+    setMemoDiscPct(p.extra_deduction_2_label ? String(p.extra_deduction_2_label).replace('%', '') : '0');
+    setTransportCost(String(p.transport_cost || 0));
+    setPaidAmount(String(p.paid_amount || 0));
+    setAccountId(p.account_id ? String(p.account_id) : '1');
+    const noteStr = p.notes || '';
+    if (noteStr.includes(' | ')) {
+      const [refPart, ...rest] = noteStr.split(' | ');
+      setReference(refPart);
+      setNotes(rest.join(' | '));
+    } else {
+      setReference('');
+      setNotes(noteStr);
+    }
+    setLines(
+      res.items.length > 0
+        ? res.items.map((it) => ({
+            variant_id: String(it.variant_id),
+            unit: it.unit || 'Pcs',
+            qty: it.qty,
+            unit_price: it.unit_price,
+            basic_pct: it.discount_pct,
+            spec_pct: 0,
+            spec2_pct: 0,
+            selling_price: it.selling_price || undefined,
+          }))
+        : Array.from({ length: 5 }, emptyLine)
+    );
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
+  const handleSave = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (saving) return;
+    const valid = lines.filter((l) => l.variant_id && l.qty > 0);
+    if (valid.length === 0) {
+      alert('Please select at least one product with quantity > 0.');
+      return;
+    }
+
+    setSaving(true);
+    const url = editingId ? `/api/purchases/${editingId}` : '/api/purchases';
+    const method = editingId ? 'PUT' : 'POST';
+    try {
+      const res = await api<{ memo_no: string }>(url, {
+      method,
+      body: JSON.stringify({
+        memo_no: memoNo,
+        supplier_id: supplierId ? Number(supplierId) : null,
+        date,
+        extra_deduction_1_label: 'Extra Discount',
+        extra_deduction_1_amount: disc,
+        extra_deduction_2_label: memoDiscPct ? `${memoDiscPct}%` : '',
+        extra_deduction_2_amount: memoPctAmt,
+        transport_cost: transport,
+        paid_amount: paid,
+        account_id: accountId ? Number(accountId) : null,
+        notes: reference ? `${reference}${notes ? ' | ' + notes : ''}` : notes,
+        items: valid.map((l) => {
+          const combinedPct =
+            (1 -
+              (1 - l.basic_pct / 100) *
+                (1 - l.spec_pct / 100) *
+                (1 - l.spec2_pct / 100)) *
+            100;
+          const exactCost = l.qty > 0 ? (lineNet(l) * allocationFactor) / l.qty : 0;
+          const autoSell = Number((exactCost * (1 + marginPct / 100)).toFixed(2));
+          return {
+            variant_id: Number(l.variant_id),
+            qty: Number(l.qty),
+            unit_price: Number(l.unit_price),
+            discount_pct: Number(combinedPct.toFixed(2)),
+            selling_price: l.selling_price ?? autoSell,
+          };
+        }),
+      }),
+    });
+
+      setSavedMsg(`Saved Purchase #${res.memo_no} & updated WAC!`);
+      setTimeout(() => setSavedMsg(''), 3000);
+      clearAll();
+      load();
+    } catch (err) {
+      alert(err instanceof Error ? err.message : 'Failed to save purchase memo');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div className="space-y-6">
+      <div className="flex items-center justify-between print:hidden">
+        <div>
+          <h1 className="text-2xl font-bold text-slate-900">Purchase Memo</h1>
+          <p className="text-sm text-slate-500">Create a new purchase invoice & auto-update product cost</p>
+        </div>
+        {savedMsg && (
+          <div className="px-4 py-2 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-700 text-sm font-medium">
+            {savedMsg}
+          </div>
+        )}
+      </div>
+
+      {/* Purchase Information */}
+      <div className="bg-white rounded-xl border border-slate-200 p-5 space-y-4">
+        <div className="text-sm font-semibold text-slate-800">Purchase Information</div>
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+          <div>
+            <label className="block text-xs font-medium text-slate-600 mb-1">Memo No *</label>
+            <div className="flex gap-1.5">
+              <input
+                type="text"
+                value={memoNo}
+                onChange={(e) => setMemoNo(e.target.value)}
+                className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm font-semibold"
+              />
+              <button
+                type="button"
+                onClick={() => setMemoNo(`PUR-${Date.now().toString().slice(-4)}`)}
+                className="p-2 rounded-lg border border-slate-300 text-slate-600 hover:bg-slate-50 print:hidden"
+              >
+                <RefreshCw className="w-4 h-4" />
+              </button>
+            </div>
+          </div>
+          <div>
+            <label className="block text-xs font-medium text-slate-600 mb-1">Purchase Date *</label>
+            <input
+              type="date"
+              value={date}
+              onChange={(e) => setDate(e.target.value)}
+              className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm"
+            />
+          </div>
+          <div>
+            <label className="block text-xs font-medium text-slate-600 mb-1">Supplier / SR Name *</label>
+            <div className="flex gap-1.5">
+              <select
+                value={supplierId}
+                onChange={(e) => handleSupplierChange(e.target.value)}
+                className="flex-1 px-3 py-2 rounded-lg border border-slate-300 text-sm"
+              >
+                <option value="">Select supplier / SR...</option>
+                {suppliers.map((s) => (
+                  <option key={s.id} value={s.id}>{s.name}</option>
+                ))}
+              </select>
+              <button
+                type="button"
+                onClick={() => setShowNewSup(true)}
+                title="Add New Supplier"
+                className="px-2.5 py-2 rounded-lg border border-slate-300 bg-slate-50 hover:bg-slate-100 text-slate-700"
+              >
+                <UserPlus className="w-4 h-4" />
+              </button>
+            </div>
+          </div>
+          <div>
+            <label className="block text-xs font-medium text-slate-600 mb-1">Phone</label>
+            <input
+              type="text"
+              placeholder="Enter phone number"
+              value={phone}
+              onChange={(e) => setPhone(e.target.value)}
+              className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm"
+            />
+          </div>
+          <div>
+            <label className="block text-xs font-medium text-slate-600 mb-1">Billing Address</label>
+            <input
+              type="text"
+              placeholder="Enter supplier address (optional)"
+              value={address}
+              onChange={(e) => setAddress(e.target.value)}
+              className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm"
+            />
+          </div>
+          <div>
+            <label className="block text-xs font-medium text-slate-600 mb-1">Reference (Optional)</label>
+            <input
+              type="text"
+              placeholder="e.g. Bill No, Challan No, Note..."
+              value={reference}
+              onChange={(e) => setReference(e.target.value)}
+              className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm"
+            />
+          </div>
+        </div>
+      </div>
+
+      {/* Main 2-column POS Grid */}
+      <form onSubmit={handleSave} className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+        {/* Left 2/3: Products Table */}
+        <div className="lg:col-span-2 bg-white rounded-xl border border-slate-200 p-5 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="text-sm font-semibold text-slate-800">Products</div>
+            <div className="flex items-center gap-2 print:hidden">
+              <select
+                value={specGroupId}
+                onChange={(e) => setSpecGroupId(e.target.value)}
+                className="px-2 py-1 rounded-lg border border-slate-300 text-xs"
+              >
+                <option value="">Group Special Disc...</option>
+                {groups.map((g) => (
+                  <option key={g.id} value={g.id}>{g.name}</option>
+                ))}
+              </select>
+              <input
+                type="number"
+                step="0.1"
+                placeholder="Spec %"
+                value={specGroupPct}
+                onChange={(e) => setSpecGroupPct(e.target.value)}
+                className="w-16 px-2 py-1 rounded-lg border border-slate-300 text-xs"
+              />
+              <button
+                type="button"
+                onClick={() => {
+                  if (!specGroupId) return;
+                  const gid = Number(specGroupId);
+                  const pct = Number(specGroupPct || 0);
+                  setLines((prev) =>
+                    prev.map((l) => {
+                      const v = variants.find((x) => x.id === Number(l.variant_id));
+                      return v && v.discount_group_id === gid ? { ...l, spec_pct: pct } : l;
+                    })
+                  );
+                }}
+                className="px-2.5 py-1 rounded-lg bg-slate-900 text-white text-xs font-medium hover:bg-slate-800"
+              >
+                Apply
+              </button>
+            </div>
+          </div>
+          <div className="overflow-x-auto">
+            <table className="w-full min-w-[680px] text-sm">
+              <thead>
+                <tr className="text-xs text-slate-500 border-b border-slate-200">
+                  <th className="py-2 text-left w-8">#</th>
+                  <th className="py-2 text-left">Product</th>
+                  <th className="py-2 text-left w-16">Unit</th>
+                  <th className="py-2 text-left w-20">Qty</th>
+                  <th className="py-2 text-left w-24">Price (৳)</th>
+                  <th className="py-2 text-left w-16">Basic%</th>
+                  <th className="py-2 text-left w-16">Spec 1%</th>
+                  <th className="py-2 text-left w-16">Spec 2%</th>
+                  <th className="py-2 text-right w-24">Total (৳)</th>
+                  <th className="py-2 text-left w-24">Sell Price</th>
+                  <th className="py-2 w-8 print:hidden"></th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {lines.map((l, idx) => (
+                  <tr key={idx}>
+                    <td className="py-2 text-slate-400">{idx + 1}</td>
+                    <td className="py-2 pr-2">
+                      <ProductSearchSelect
+                        variants={variants}
+                        value={l.variant_id}
+                        onChange={(variantId) => updateLine(idx, { variant_id: variantId })}
+                        placeholder="Search product..."
+                      />
+                    </td>
+                    <td className="py-2 pr-2 text-xs text-slate-500">{l.unit}</td>
+                    <td className="py-2 pr-2">
+                      <NumInput
+                        min={0}
+                        value={l.qty}
+                        onChange={(val) => updateLine(idx, { qty: val })}
+                        className="w-full px-2 py-1.5 rounded-lg border border-slate-300 text-sm"
+                      />
+                    </td>
+                    <td className="py-2 pr-2">
+                      <NumInput
+                        min={0}
+                        value={l.unit_price}
+                        onChange={(val) => updateLine(idx, { unit_price: val })}
+                        className="w-full px-2 py-1.5 rounded-lg border border-slate-300 text-sm"
+                      />
+                    </td>
+                    <td className="py-2 pr-2">
+                      <input
+                        type="number"
+                        step="0.1"
+                        value={l.basic_pct}
+                        onChange={(e) => updateLine(idx, { basic_pct: Number(e.target.value) })}
+                        className="w-full px-2 py-1.5 rounded-lg border border-slate-300 text-sm"
+                      />
+                    </td>
+                    <td className="py-2 pr-2">
+                      <input
+                        type="number"
+                        step="0.1"
+                        value={l.spec_pct}
+                        onChange={(e) => updateLine(idx, { spec_pct: Number(e.target.value) })}
+                        className="w-full px-2 py-1.5 rounded-lg border border-slate-300 text-sm"
+                      />
+                    </td>
+                    <td className="py-2 pr-2">
+                      <input
+                        type="number"
+                        step="0.1"
+                        value={l.spec2_pct}
+                        onChange={(e) => updateLine(idx, { spec2_pct: Number(e.target.value) })}
+                        className="w-full px-2 py-1.5 rounded-lg border border-slate-300 text-sm"
+                      />
+                    </td>
+                    <td className="py-2 text-right font-semibold">{lineNet(l).toFixed(2)}</td>
+                    <td className="py-2 pl-2">
+                      <input
+                        type="number"
+                        step="0.01"
+                        value={
+                          l.selling_price !== undefined
+                            ? l.selling_price
+                            : l.qty > 0
+                            ? Number((((lineNet(l) * allocationFactor) / l.qty) * (1 + marginPct / 100)).toFixed(2))
+                            : 0
+                        }
+                        onChange={(e) => updateLine(idx, { selling_price: Number(e.target.value) })}
+                        className="w-full px-2 py-1.5 rounded-lg border border-emerald-300 bg-emerald-50/40 text-sm font-medium"
+                      />
+                    </td>
+                    <td className="py-2 text-center print:hidden">
+                      <button
+                        type="button"
+                        onClick={() => setLines((p) => p.filter((_, i) => i !== idx))}
+                        className="text-rose-500 hover:text-rose-700"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+          <div className="flex gap-2 pt-2 print:hidden">
+            <button
+              type="button"
+              onClick={() => setLines([...lines, emptyLine()])}
+              className="flex items-center gap-1 px-3 py-1.5 rounded-lg border border-slate-300 text-xs font-medium text-slate-700 hover:bg-slate-50"
+            >
+              <Plus className="w-3.5 h-3.5" /> Add 1 Row
+            </button>
+            <button
+              type="button"
+              onClick={() => setLines([...lines, ...Array.from({ length: 5 }, emptyLine)])}
+              className="flex items-center gap-1 px-3 py-1.5 rounded-lg border border-slate-300 text-xs font-medium text-slate-700 hover:bg-slate-50"
+            >
+              <Plus className="w-3.5 h-3.5" /> Add 5 Rows
+            </button>
+          </div>
+        </div>
+
+        {/* Right 1/3: Summary */}
+        <div className="bg-white rounded-xl border border-slate-200 p-5 space-y-3">
+          <div className="text-sm font-semibold text-slate-800">Summary</div>
+
+          <div className="flex justify-between items-center p-2.5 rounded-lg bg-blue-50 text-blue-800 text-sm">
+            <span>Sub Total</span>
+            <span className="font-bold">৳ {subtotal.toFixed(2)}</span>
+          </div>
+
+          <div className="flex justify-between items-center p-2.5 rounded-lg bg-amber-50 text-amber-800 text-sm">
+            <span>Previous Due</span>
+            <span className="font-bold">৳ {previousDue.toFixed(2)}</span>
+          </div>
+
+          <div className="flex justify-between items-center p-2.5 rounded-lg bg-emerald-50 text-emerald-800 text-sm gap-2">
+            <div>
+              <div>Cash Paid</div>
+              <select
+                value={accountId}
+                onChange={(e) => setAccountId(e.target.value)}
+                className="mt-1 text-xs px-1.5 py-0.5 rounded border border-emerald-200 bg-white text-slate-700"
+              >
+                {accounts.map((a) => (
+                  <option key={a.id} value={a.id}>{a.name}</option>
+                ))}
+              </select>
+            </div>
+            <NumInput
+              value={paidAmount}
+              onChange={(val) => setPaidAmount(String(val))}
+              className="w-24 px-2 py-1 rounded border border-emerald-200 bg-white text-right font-semibold text-slate-900"
+            />
+          </div>
+
+          <div className="flex justify-between items-center p-2.5 rounded-lg bg-rose-50 text-rose-800 text-sm">
+            <span>Discount (৳)</span>
+            <NumInput
+              value={extraDiscount}
+              onChange={(val) => setExtraDiscount(String(val))}
+              className="w-24 px-2 py-1 rounded border border-rose-200 bg-white text-right font-semibold text-slate-900"
+            />
+          </div>
+
+          <div className="flex justify-between items-center p-2.5 rounded-lg bg-rose-50 text-rose-800 text-sm">
+            <span>Memo Disc % ({memoPctAmt.toFixed(2)})</span>
+            <input
+              type="number"
+              step="0.1"
+              value={memoDiscPct}
+              onChange={(e) => setMemoDiscPct(e.target.value)}
+              className="w-24 px-2 py-1 rounded border border-rose-200 bg-white text-right font-semibold text-slate-900"
+            />
+          </div>
+
+          <div className="flex justify-between items-center p-2.5 rounded-lg bg-purple-50 text-purple-800 text-sm">
+            <span>Transport / Other Cost</span>
+            <NumInput
+              value={transportCost}
+              onChange={(val) => setTransportCost(String(val))}
+              className="w-24 px-2 py-1 rounded border border-purple-200 bg-white text-right font-semibold text-slate-900"
+            />
+          </div>
+
+          <div className="flex justify-between items-center p-2.5 rounded-lg bg-blue-50 text-blue-900 text-sm">
+            <span className="font-semibold">Due Amount</span>
+            <span className="font-bold">৳ {dueAmount.toFixed(2)}</span>
+          </div>
+
+          <div>
+            <label className="block text-xs font-medium text-slate-600 mb-1">Notes (Optional)</label>
+            <textarea
+              rows={2}
+              value={notes}
+              onChange={(e) => setNotes(e.target.value)}
+              placeholder="Add any note here..."
+              className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm"
+            />
+          </div>
+
+          <div className="space-y-2 pt-2 print:hidden">
+            <button
+              type="submit"
+              className="w-full flex items-center justify-center gap-2 py-2.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white font-semibold text-sm"
+            >
+              <Save className="w-4 h-4" /> {editingId ? 'Update Memo' : 'Save Memo'}
+            </button>
+            <button
+              type="button"
+              onClick={() => window.print()}
+              className="w-full flex items-center justify-center gap-2 py-2 rounded-lg bg-slate-600 hover:bg-slate-700 text-white font-medium text-sm"
+            >
+              <Printer className="w-4 h-4" /> Print Memo
+            </button>
+            <button
+              type="button"
+              onClick={clearAll}
+              className="w-full flex items-center justify-center gap-2 py-2 rounded-lg bg-rose-600 hover:bg-rose-700 text-white font-medium text-sm"
+            >
+              <XCircle className="w-4 h-4" /> {editingId ? 'Cancel Edit' : 'Clear All'}
+            </button>
+          </div>
+        </div>
+      </form>
+
+      {/* Purchase History */}
+      <div className="bg-white rounded-xl border border-slate-200 p-5 space-y-4 print:hidden">
+        <div>
+          <div className="text-sm font-semibold text-slate-800">Purchase History</div>
+          <p className="text-xs text-slate-500">View previous purchase records</p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <input
+            type="text"
+            placeholder="Search by supplier or memo..."
+            value={histSearch}
+            onChange={(e) => { setHistSearch(e.target.value); setHistPage(1); }}
+            className="px-3 py-1.5 rounded-lg border border-slate-300 text-sm flex-1 min-w-[180px]"
+          />
+          <input
+            type="date"
+            value={histFrom}
+            onChange={(e) => { setHistFrom(e.target.value); setHistPage(1); }}
+            className="px-3 py-1.5 rounded-lg border border-slate-300 text-sm"
+          />
+          <input
+            type="date"
+            value={histTo}
+            onChange={(e) => { setHistTo(e.target.value); setHistPage(1); }}
+            className="px-3 py-1.5 rounded-lg border border-slate-300 text-sm"
+          />
+          <select
+            value={histSupplier}
+            onChange={(e) => { setHistSupplier(e.target.value); setHistPage(1); }}
+            className="px-3 py-1.5 rounded-lg border border-slate-300 text-sm"
+          >
+            <option value="">All Suppliers</option>
+            {suppliers.map((s) => (
+              <option key={s.id} value={s.name}>{s.name}</option>
+            ))}
+          </select>
+          <button
+            type="button"
+            onClick={() => { setHistSearch(''); setHistFrom(''); setHistTo(''); setHistSupplier(''); setHistPage(1); }}
+            className="px-3 py-1.5 rounded-lg border border-slate-300 text-xs font-medium text-slate-600 hover:bg-slate-50"
+          >
+            Reset
+          </button>
+        </div>
+
+        {(() => {
+          const filteredHist = purchases.filter((p) => {
+            const supName = (p.supplier_display_name || p.supplier_name || '').toLowerCase();
+            const matchSearch =
+              !histSearch ||
+              supName.includes(histSearch.toLowerCase()) ||
+              p.memo_no.toLowerCase().includes(histSearch.toLowerCase());
+            const matchFrom = !histFrom || p.date >= histFrom;
+            const matchTo = !histTo || p.date <= histTo;
+            const matchSup = !histSupplier || (p.supplier_display_name || p.supplier_name) === histSupplier;
+            return matchSearch && matchFrom && matchTo && matchSup;
+          });
+          const pagedHist = filteredHist.slice((histPage - 1) * histPerPage, histPage * histPerPage);
+
+          return (
+            <>
+              <div className="overflow-x-auto">
+                <table className="w-full text-sm text-left">
+                  <thead className="bg-slate-50 border-b border-slate-200 text-slate-600 text-xs uppercase">
+                    <tr>
+                      <th className="px-4 py-2.5">#</th>
+                      <th className="px-4 py-2.5">Date</th>
+                      <th className="px-4 py-2.5">Memo No</th>
+                      <th className="px-4 py-2.5">Supplier</th>
+                      <th className="px-4 py-2.5 text-right">Total (৳)</th>
+                      <th className="px-4 py-2.5 text-right">Paid (৳)</th>
+                      <th className="px-4 py-2.5 text-right">Due (৳)</th>
+                      <th className="px-4 py-2.5 text-right">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {pagedHist.map((p, idx) => (
+                      <tr key={p.id} className="hover:bg-slate-50">
+                        <td className="px-4 py-2.5 text-slate-400">{(histPage - 1) * histPerPage + idx + 1}</td>
+                        <td className="px-4 py-2.5 text-slate-600">{p.date}</td>
+                        <td className="px-4 py-2.5 font-semibold text-slate-900">{p.memo_no}</td>
+                        <td className="px-4 py-2.5 text-slate-700">{p.supplier_display_name || p.supplier_name || '—'}</td>
+                        <td className="px-4 py-2.5 text-right font-semibold">৳ {p.final_payable.toFixed(2)}</td>
+                        <td className="px-4 py-2.5 text-right text-emerald-600">৳ {p.paid_amount.toFixed(2)}</td>
+                        <td className={`px-4 py-2.5 text-right font-medium ${p.due_amount < 0 ? 'text-emerald-600' : 'text-rose-600'}`}>
+                          {p.due_amount < 0 ? `Adv ৳ ${Math.abs(p.due_amount).toFixed(2)}` : `৳ ${p.due_amount.toFixed(2)}`}
+                        </td>
+                        <td className="px-4 py-2.5 text-right space-x-1">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              api<typeof viewMemo>(`/api/purchases/${p.id}`).then(setViewMemo)
+                            }
+                            title="View Memo"
+                            className="p-1.5 rounded-lg text-blue-600 hover:bg-blue-50"
+                          >
+                            <Eye className="w-4 h-4" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => startEdit(p.id)}
+                            title="Edit Memo"
+                            className="p-1.5 rounded-lg text-amber-600 hover:bg-amber-50"
+                          >
+                            <Edit2 className="w-4 h-4" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => window.print()}
+                            title="Print"
+                            className="p-1.5 rounded-lg text-slate-500 hover:bg-slate-100"
+                          >
+                            <Printer className="w-4 h-4" />
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                    {pagedHist.length === 0 && (
+                      <tr>
+                        <td colSpan={8} className="px-4 py-6 text-center text-slate-400">
+                          No purchases recorded yet.
+                        </td>
+                      </tr>
+                    )}
+                  </tbody>
+                </table>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-3 pt-2 text-xs text-slate-500">
+                <div className="flex items-center gap-2">
+                  <span>Rows per page</span>
+                  <select
+                    value={histPerPage}
+                    onChange={(e) => { setHistPerPage(Number(e.target.value)); setHistPage(1); }}
+                    className="px-2 py-1 rounded border border-slate-300 bg-white"
+                  >
+                    <option value={10}>10</option>
+                    <option value={25}>25</option>
+                    <option value={50}>50</option>
+                  </select>
+                  <span>
+                    Showing {filteredHist.length === 0 ? 0 : (histPage - 1) * histPerPage + 1} to{' '}
+                    {Math.min(histPage * histPerPage, filteredHist.length)} of {filteredHist.length} records
+                  </span>
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={histPage <= 1}
+                    onClick={() => setHistPage((p) => p - 1)}
+                    className="px-2 py-1 rounded border border-slate-200 disabled:opacity-40"
+                  >
+                    &lt;
+                  </button>
+                  <span>Page {histPage} of {Math.max(1, Math.ceil(filteredHist.length / histPerPage))}</span>
+                  <button
+                    type="button"
+                    disabled={histPage >= Math.ceil(filteredHist.length / histPerPage)}
+                    onClick={() => setHistPage((p) => p + 1)}
+                    className="px-2 py-1 rounded border border-slate-200 disabled:opacity-40"
+                  >
+                    &gt;
+                  </button>
+                </div>
+              </div>
+            </>
+          );
+        })()}
+      </div>
+      {/* View Purchase Memo Modal */}
+      {viewMemo && (
+        <div className="fixed inset-0 bg-black/40 z-50 flex items-center justify-center p-4">
+          <div className="w-full max-w-2xl bg-white rounded-2xl shadow-xl border border-slate-200 p-6 space-y-4 max-h-[85vh] flex flex-col">
+            <div className="flex items-center justify-between">
+              <div>
+                <h3 className="text-lg font-bold text-slate-900">
+                  Purchase Memo #{viewMemo.purchase.memo_no}
+                </h3>
+                <p className="text-xs text-slate-500">
+                  {viewMemo.purchase.date} · {viewMemo.purchase.supplier_display_name || viewMemo.purchase.supplier_name || '—'}
+                </p>
+              </div>
+              <button onClick={() => setViewMemo(null)} className="text-slate-400 hover:text-slate-600 font-bold">
+                ✕
+              </button>
+            </div>
+            <div className="overflow-y-auto flex-1 border border-slate-200 rounded-lg">
+              <table className="w-full text-sm text-left">
+                <thead className="bg-slate-50 border-b border-slate-200 text-xs text-slate-600">
+                  <tr>
+                    <th className="px-3 py-2">Product</th>
+                    <th className="px-3 py-2 text-right">Qty</th>
+                    <th className="px-3 py-2 text-right">Price</th>
+                    <th className="px-3 py-2 text-right">Disc%</th>
+                    <th className="px-3 py-2 text-right">Net</th>
+                    <th className="px-3 py-2 text-right">Exact Cost</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {viewMemo.items.map((it) => (
+                    <tr key={it.id}>
+                      <td className="px-3 py-2 font-medium text-slate-800">{it.product_en}</td>
+                      <td className="px-3 py-2 text-right">{it.qty} {it.unit}</td>
+                      <td className="px-3 py-2 text-right">৳ {it.unit_price.toFixed(2)}</td>
+                      <td className="px-3 py-2 text-right">{it.discount_pct}%</td>
+                      <td className="px-3 py-2 text-right">৳ {it.net_value.toFixed(2)}</td>
+                      <td className="px-3 py-2 text-right font-semibold text-emerald-700">৳ {it.exact_unit_cost.toFixed(2)}</td>
+                    </tr>
+                  ))}
+                  {viewMemo.items.length === 0 && (
+                    <tr>
+                      <td colSpan={6} className="px-3 py-4 text-center text-slate-400">
+                        Summary-only memo (no line items).
+                      </td>
+                    </tr>
+                  )}
+                </tbody>
+              </table>
+            </div>
+            <div className="bg-slate-50 rounded-lg p-3 grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
+              <div>Subtotal: <span className="font-semibold">৳ {viewMemo.purchase.subtotal.toFixed(2)}</span></div>
+              <div>Final Payable: <span className="font-bold text-slate-900">৳ {viewMemo.purchase.final_payable.toFixed(2)}</span></div>
+              <div>Paid: <span className="font-semibold text-emerald-600">৳ {viewMemo.purchase.paid_amount.toFixed(2)}</span></div>
+              <div>Due: <span className="font-semibold text-rose-600">৳ {viewMemo.purchase.due_amount.toFixed(2)}</span></div>
+            </div>
+          </div>
+        </div>
+      )}
+      {showNewSup && (
+        <div className="fixed inset-0 bg-black/40 z-50 flex items-center justify-center p-4">
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault();
+              if (!newSup.name.trim()) return;
+              const res = await api<{ id: number }>('/api/parties/suppliers', {
+                method: 'POST',
+                body: JSON.stringify({
+                  name: newSup.name.trim(),
+                  phone: newSup.phone.trim(),
+                  address: newSup.address.trim(),
+                  opening_due: Number(newSup.opening_due || 0),
+                }),
+              });
+              load();
+              setSupplierId(String(res.id));
+              setPhone(newSup.phone.trim());
+              setAddress(newSup.address.trim());
+              setShowNewSup(false);
+              setNewSup({ name: '', phone: '', address: '', opening_due: '0' });
+            }}
+            className="bg-white rounded-xl border border-slate-200 shadow-xl w-full max-w-md p-6 space-y-4"
+          >
+            <div className="flex items-center justify-between border-b border-slate-100 pb-3">
+              <h3 className="font-semibold text-slate-800">Add New Supplier</h3>
+              <button type="button" onClick={() => setShowNewSup(false)} className="text-slate-400 hover:text-slate-700">✕</button>
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-600 mb-1">Supplier / SR Name *</label>
+              <input
+                type="text"
+                required
+                value={newSup.name}
+                onChange={(e) => setNewSup({ ...newSup, name: e.target.value })}
+                placeholder="e.g. Bright / SSG"
+                className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-600 mb-1">Phone</label>
+              <input
+                type="text"
+                value={newSup.phone}
+                onChange={(e) => setNewSup({ ...newSup, phone: e.target.value })}
+                placeholder="01XXXXXXXXX"
+                className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-600 mb-1">Address</label>
+              <input
+                type="text"
+                value={newSup.address}
+                onChange={(e) => setNewSup({ ...newSup, address: e.target.value })}
+                placeholder="Optional"
+                className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-600 mb-1">Opening Due (৳)</label>
+              <input
+                type="number"
+                step="0.01"
+                value={newSup.opening_due}
+                onChange={(e) => setNewSup({ ...newSup, opening_due: e.target.value })}
+                className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm"
+              />
+            </div>
+            <div className="flex justify-end gap-2 pt-2">
+              <button type="button" onClick={() => setShowNewSup(false)} className="px-4 py-2 text-sm text-slate-600">
+                Cancel
+              </button>
+              <button type="submit" className="px-4 py-2 rounded-lg bg-slate-900 text-white text-sm font-medium">
+                Save Supplier
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+    </div>
+  );
+}

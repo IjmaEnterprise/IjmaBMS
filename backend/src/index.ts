@@ -1,0 +1,38 @@
+import { Hono } from 'hono';
+import { cors } from 'hono/cors';
+import authRoutes from './routes/auth';
+import settingsRoutes from './routes/settings';
+import usersRoutes from './routes/users';
+import catalogRoutes from './routes/catalog';
+import partiesRoutes from './routes/parties';
+import dashboardRoutes from './routes/dashboard';
+import purchasesRoutes from './routes/purchases';
+import salesRoutes from './routes/sales';
+import expensesRoutes from './routes/expenses';
+import mobileRoutes from './routes/mobile';
+import returnsRoutes from './routes/returns';
+import accountingRoutes from './routes/accounting';
+import type { AppVariables, Env } from './types';
+
+const app = new Hono<{ Bindings: Env; Variables: AppVariables }>();
+
+app.use('/api/*', cors());
+
+app.get('/api/health', (c) => {
+  return c.json({ status: 'ok', service: 'ijma-bms-api' });
+});
+
+app.route('/api/auth', authRoutes);
+app.route('/api/settings', settingsRoutes);
+app.route('/api/users', usersRoutes);
+app.route('/api/catalog', catalogRoutes);
+app.route('/api/parties', partiesRoutes);
+app.route('/api/dashboard', dashboardRoutes);
+app.route('/api/purchases', purchasesRoutes);
+app.route('/api/sales', salesRoutes);
+app.route('/api/expenses', expensesRoutes);
+app.route('/api/mobile', mobileRoutes);
+app.route('/api/returns', returnsRoutes);
+app.route('/api/accounting', accountingRoutes);
+
+export default app;

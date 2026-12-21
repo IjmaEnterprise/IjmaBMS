@@ -1,0 +1,632 @@
+import { Hono } from 'hono';
+import { authMiddleware, requireRole } from '../middleware/auth';
+import type { AppVariables, Env } from '../types';
+
+const catalog = new Hono<{ Bindings: Env; Variables: AppVariables }>();
+catalog.use('*', authMiddleware);
+
+// --- Main Categories ---
+catalog.get('/main-categories', async (c) => {
+  const { results } = await c.env.DB.prepare('SELECT * FROM main_categories ORDER BY id ASC').all();
+  return c.json({ items: results });
+});
+
+catalog.post('/main-categories', requireRole('admin'), async (c) => {
+  const { name_en, name_bn } = await c.req.json<{ name_en: string; name_bn?: string }>();
+  if (!name_en) return c.json({ error: 'name_en required' }, 400);
+  const res = await c.env.DB.prepare('INSERT INTO main_categories (name_en, name_bn) VALUES (?, ?)')
+    .bind(name_en.trim(), (name_bn ?? '').trim())
+    .run();
+  return c.json({ id: res.meta.last_row_id }, 201);
+});
+
+catalog.patch('/main-categories/:id', requireRole('admin'), async (c) => {
+  const id = Number(c.req.param('id'));
+  const b = await c.req.json<{ name_en?: string; name_bn?: string }>();
+  await c.env.DB.prepare('UPDATE main_categories SET name_en = COALESCE(?, name_en), name_bn = COALESCE(?, name_bn) WHERE id = ?')
+    .bind(b.name_en?.trim() ?? null, b.name_bn?.trim() ?? null, id)
+    .run();
+  return c.json({ ok: true });
+});
+
+// --- Sub Categories ---
+catalog.get('/sub-categories', async (c) => {
+  const { results } = await c.env.DB.prepare(
+    `SELECT s.*, m.name_en as main_name_en, m.name_bn as main_name_bn
+     FROM sub_categories s
+     JOIN main_categories m ON m.id = s.main_category_id
+     ORDER BY s.id ASC`
+  ).all();
+  return c.json({ items: results });
+});
+
+catalog.post('/sub-categories', requireRole('admin'), async (c) => {
+  const { main_category_id, name_en, name_bn } = await c.req.json<{
+    main_category_id: number;
+    name_en: string;
+    name_bn?: string;
+  }>();
+  if (!main_category_id || !name_en) return c.json({ error: 'main_category_id and name_en required' }, 400);
+  const res = await c.env.DB.prepare(
+    'INSERT INTO sub_categories (main_category_id, name_en, name_bn) VALUES (?, ?, ?)'
+  )
+    .bind(main_category_id, name_en.trim(), (name_bn ?? '').trim())
+    .run();
+  return c.json({ id: res.meta.last_row_id }, 201);
+});
+
+catalog.patch('/sub-categories/:id', requireRole('admin'), async (c) => {
+  const id = Number(c.req.param('id'));
+  const b = await c.req.json<{ name_en?: string; name_bn?: string; main_category_id?: number }>();
+  await c.env.DB.prepare(
+    'UPDATE sub_categories SET name_en = COALESCE(?, name_en), name_bn = COALESCE(?, name_bn), main_category_id = COALESCE(?, main_category_id) WHERE id = ?'
+  )
+    .bind(b.name_en?.trim() ?? null, b.name_bn?.trim() ?? null, b.main_category_id ?? null, id)
+    .run();
+  return c.json({ ok: true });
+});
+
+// --- Brands ---
+catalog.get('/brands', async (c) => {
+  const { results } = await c.env.DB.prepare('SELECT * FROM brands ORDER BY id ASC').all();
+  return c.json({ items: results });
+});
+
+catalog.post('/brands', requireRole('admin'), async (c) => {
+  const { name_en, name_bn, note } = await c.req.json<{
+    name_en: string;
+    name_bn?: string;
+    note?: string;
+  }>();
+  if (!name_en) return c.json({ error: 'name_en required' }, 400);
+  const res = await c.env.DB.prepare('INSERT INTO brands (name_en, name_bn, note) VALUES (?, ?, ?)')
+    .bind(name_en.trim(), (name_bn ?? '').trim(), (note ?? '').trim())
+    .run();
+  return c.json({ id: res.meta.last_row_id }, 201);
+});
+
+catalog.patch('/brands/:id', requireRole('admin'), async (c) => {
+  const id = Number(c.req.param('id'));
+  const { name_en, name_bn, note } = await c.req.json<{
+    name_en?: string;
+    name_bn?: string;
+    note?: string;
+  }>();
+  await c.env.DB.prepare(
+    `UPDATE brands
+     SET name_en = COALESCE(?, name_en),
+         name_bn = COALESCE(?, name_bn),
+         note = COALESCE(?, note)
+     WHERE id = ?`
+  )
+    .bind(name_en?.trim() ?? null, name_bn?.trim() ?? null, note?.trim() ?? null, id)
+    .run();
+  return c.json({ ok: true });
+});
+
+catalog.delete('/brands/:id', requireRole('admin'), async (c) => {
+  const id = Number(c.req.param('id'));
+  await c.env.DB.prepare('UPDATE products SET brand_id = NULL WHERE brand_id = ?').bind(id).run();
+  await c.env.DB.prepare('DELETE FROM brands WHERE id = ?').bind(id).run();
+  return c.json({ ok: true });
+});
+
+// --- Discount Groups ---
+catalog.get('/discount-groups', async (c) => {
+  const { results } = await c.env.DB.prepare('SELECT * FROM discount_groups ORDER BY id ASC').all();
+  return c.json({ items: results });
+});
+
+catalog.post('/discount-groups', requireRole('admin'), async (c) => {
+  const { name, percent, spec1_pct, spec2_pct } = await c.req.json<{
+    name: string;
+    percent: number;
+    spec1_pct?: number;
+    spec2_pct?: number;
+  }>();
+  if (!name) return c.json({ error: 'name required' }, 400);
+  const res = await c.env.DB.prepare(
+    'INSERT INTO discount_groups (name, percent, spec1_pct, spec2_pct) VALUES (?, ?, ?, ?)'
+  )
+    .bind(name.trim(), Number(percent ?? 0), Number(spec1_pct ?? 0), Number(spec2_pct ?? 0))
+    .run();
+  return c.json({ id: res.meta.last_row_id }, 201);
+});
+
+catalog.patch('/discount-groups/:id', requireRole('admin'), async (c) => {
+  const id = Number(c.req.param('id'));
+  const user = c.get('user');
+  const { name, percent, spec1_pct, spec2_pct, is_active } = await c.req.json<{
+    name?: string;
+    percent?: number;
+    spec1_pct?: number;
+    spec2_pct?: number;
+    is_active?: number;
+  }>();
+
+  const old = await c.env.DB.prepare('SELECT * FROM discount_groups WHERE id = ?').bind(id).first<{
+    name: string;
+    percent: number;
+  }>();
+  if (!old) return c.json({ error: 'Not found' }, 404);
+
+  await c.env.DB.prepare(
+    `UPDATE discount_groups
+     SET name = COALESCE(?, name),
+         percent = COALESCE(?, percent),
+         spec1_pct = COALESCE(?, spec1_pct),
+         spec2_pct = COALESCE(?, spec2_pct),
+         is_active = COALESCE(?, is_active),
+         updated_at = datetime('now')
+     WHERE id = ?`
+  )
+    .bind(name ?? null, percent ?? null, spec1_pct ?? null, spec2_pct ?? null, is_active ?? null, id)
+    .run();
+
+  if (percent !== undefined && percent !== old.percent) {
+    await c.env.DB.prepare(
+      'INSERT INTO audit_log (user_id, action, table_name, row_id, details) VALUES (?, ?, ?, ?, ?)'
+    )
+      .bind(user.id, 'update_percent', 'discount_groups', id, `${old.percent}% -> ${percent}%`)
+      .run();
+  }
+
+  return c.json({ ok: true });
+});
+
+// --- Products & Variants ---
+catalog.get('/variants', async (c) => {
+  const user = c.get('user');
+  const hideCost = user.role === 'sales';
+
+  const { results } = await c.env.DB.prepare(
+    `SELECT v.id, v.product_id, v.name_en as variant_en, v.name_bn as variant_bn,
+            v.sku, v.unit, v.cost_wac, v.last_purchase_cost, v.sale_price,
+            v.reorder_qty, v.stock_qty, v.is_active,
+            p.name_en as product_en, p.name_bn as product_bn, p.sub_category_id,
+            p.brand_id, p.discount_group_id,
+            sc.name_en as sub_category_en, sc.main_category_id,
+            mc.name_en as main_category_en,
+            b.name_en as brand_en,
+            dg.name as discount_group_name, dg.percent as discount_pct,
+            dg.spec1_pct as discount_spec1_pct, dg.spec2_pct as discount_spec2_pct
+     FROM variants v
+     JOIN products p ON p.id = v.product_id
+     JOIN sub_categories sc ON sc.id = p.sub_category_id
+     JOIN main_categories mc ON mc.id = sc.main_category_id
+     LEFT JOIN brands b ON b.id = p.brand_id
+     LEFT JOIN discount_groups dg ON dg.id = p.discount_group_id
+     WHERE v.is_active = 1
+     ORDER BY p.id DESC, v.id ASC`
+  ).all<Record<string, unknown>>();
+
+  const { results: batches } = await c.env.DB.prepare(
+    'SELECT variant_id, unit_cost, qty_remaining, batch_date FROM stock_batches WHERE qty_remaining > 0 ORDER BY id ASC'
+  ).all<{ variant_id: number; unit_cost: number; qty_remaining: number; batch_date: string }>();
+
+  const batchMap = new Map<number, typeof batches>();
+  for (const b of batches) {
+    const arr = batchMap.get(b.variant_id) || [];
+    arr.push(b);
+    batchMap.set(b.variant_id, arr);
+  }
+
+  const items = hideCost
+    ? results.map((r) => ({ ...r, cost_wac: undefined, last_purchase_cost: undefined }))
+    : results.map((r) => ({ ...r, batches: batchMap.get(Number(r.id)) || [] }));
+
+  return c.json({ items });
+});
+
+catalog.post('/products', requireRole('admin'), async (c) => {
+  const body = await c.req.json<{
+    sub_category_id: number;
+    brand_id?: number | null;
+    name_en: string;
+    name_bn?: string;
+    base_unit?: string;
+    discount_group_id?: number | null;
+    variants: Array<{
+      name_en: string;
+      name_bn?: string;
+      sku?: string;
+      unit?: string;
+      cost_wac?: number;
+      sale_price?: number;
+      reorder_qty?: number;
+      stock_qty?: number;
+    }>;
+  }>();
+
+  if (!body.sub_category_id || !body.name_en || !body.variants?.length) {
+    return c.json({ error: 'sub_category_id, name_en, and at least one variant are required' }, 400);
+  }
+
+  const prodRes = await c.env.DB.prepare(
+    'INSERT INTO products (sub_category_id, brand_id, name_en, name_bn, base_unit, discount_group_id) VALUES (?, ?, ?, ?, ?, ?)'
+  )
+    .bind(
+      body.sub_category_id,
+      body.brand_id || null,
+      body.name_en.trim(),
+      (body.name_bn ?? '').trim(),
+      body.base_unit || 'Pcs',
+      body.discount_group_id || null
+    )
+    .run();
+
+  const productId = prodRes.meta.last_row_id;
+
+  for (const v of body.variants) {
+    const qty = Number(v.stock_qty ?? 0);
+    const cost = Number(v.cost_wac ?? 0);
+    const vRes = await c.env.DB.prepare(
+      `INSERT INTO variants (product_id, name_en, name_bn, sku, unit, cost_wac, last_purchase_cost, sale_price, reorder_qty, stock_qty)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    )
+      .bind(
+        productId,
+        v.name_en.trim(),
+        (v.name_bn ?? '').trim(),
+        (v.sku ?? '').trim(),
+        v.unit || body.base_unit || 'Pcs',
+        cost,
+        cost,
+        Number(v.sale_price ?? 0),
+        Number(v.reorder_qty ?? 0),
+        qty
+      )
+      .run();
+
+    if (qty !== 0) {
+      await c.env.DB.prepare(
+        "INSERT INTO stock_moves (variant_id, type, qty_delta, unit_cost, ref_type, note) VALUES (?, 'opening', ?, ?, 'product_create', 'Opening stock')"
+      )
+        .bind(vRes.meta.last_row_id, qty, cost)
+        .run();
+    }
+  }
+
+  return c.json({ id: productId }, 201);
+});
+
+// Safe edit variant (corrects mistakes in name, sku, cost, sale_price, reorder_qty, or stock_qty with audit + stock_move)
+catalog.patch('/variants/:id', requireRole('admin'), async (c) => {
+  const id = Number(c.req.param('id'));
+  const user = c.get('user');
+  const body = await c.req.json<{
+    name_en?: string;
+    name_bn?: string;
+    sku?: string;
+    unit?: string;
+    cost_wac?: number;
+    sale_price?: number;
+    reorder_qty?: number;
+    stock_qty?: number;
+    product_name_en?: string;
+    product_name_bn?: string;
+    brand_id?: number | null;
+    sub_category_id?: number;
+    discount_group_id?: number | null;
+  }>();
+
+  const existing = await c.env.DB.prepare('SELECT * FROM variants WHERE id = ?').bind(id).first<{
+    product_id: number;
+    stock_qty: number;
+    cost_wac: number;
+  }>();
+  if (!existing) return c.json({ error: 'Variant not found' }, 404);
+
+  if (
+    body.product_name_en !== undefined ||
+    body.brand_id !== undefined ||
+    body.sub_category_id !== undefined ||
+    body.discount_group_id !== undefined
+  ) {
+    const prod = await c.env.DB.prepare('SELECT name_en, name_bn, brand_id, sub_category_id, discount_group_id FROM products WHERE id = ?')
+      .bind(existing.product_id)
+      .first<{ name_en: string; name_bn: string | null; brand_id: number | null; sub_category_id: number; discount_group_id: number | null }>();
+
+    if (prod) {
+      await c.env.DB.prepare(
+        `UPDATE products
+         SET name_en = ?,
+             name_bn = ?,
+             brand_id = ?,
+             sub_category_id = ?,
+             discount_group_id = ?
+         WHERE id = ?`
+      )
+        .bind(
+          body.product_name_en !== undefined ? body.product_name_en : prod.name_en,
+          body.product_name_bn !== undefined ? body.product_name_bn : prod.name_bn,
+          body.brand_id !== undefined ? body.brand_id : prod.brand_id,
+          body.sub_category_id !== undefined ? body.sub_category_id : prod.sub_category_id,
+          body.discount_group_id !== undefined ? body.discount_group_id : prod.discount_group_id,
+          existing.product_id
+        )
+        .run();
+    }
+  }
+
+  await c.env.DB.prepare(
+    `UPDATE variants
+     SET name_en = COALESCE(?, name_en),
+         name_bn = COALESCE(?, name_bn),
+         sku = COALESCE(?, sku),
+         unit = COALESCE(?, unit),
+         cost_wac = COALESCE(?, cost_wac),
+         sale_price = COALESCE(?, sale_price),
+         reorder_qty = COALESCE(?, reorder_qty),
+         stock_qty = COALESCE(?, stock_qty)
+     WHERE id = ?`
+  )
+    .bind(
+      body.name_en ?? null,
+      body.name_bn ?? null,
+      body.sku ?? null,
+      body.unit ?? null,
+      body.cost_wac ?? null,
+      body.sale_price ?? null,
+      body.reorder_qty ?? null,
+      body.stock_qty ?? null,
+      id
+    )
+    .run();
+
+  if (body.stock_qty !== undefined && body.stock_qty !== existing.stock_qty) {
+    const delta = body.stock_qty - existing.stock_qty;
+    await c.env.DB.prepare(
+      "INSERT INTO stock_moves (variant_id, type, qty_delta, unit_cost, ref_type, note) VALUES (?, 'adjust', ?, ?, 'variant_edit', 'Manual stock correction')"
+    )
+      .bind(id, delta, body.cost_wac ?? existing.cost_wac)
+      .run();
+  }
+
+  await c.env.DB.prepare(
+    'INSERT INTO audit_log (user_id, action, table_name, row_id, details) VALUES (?, ?, ?, ?, ?)'
+  )
+    .bind(user.id, 'edit', 'variants', id, JSON.stringify(body))
+    .run();
+
+  return c.json({ ok: true });
+});
+
+// Bulk CSV import for products + variants
+catalog.post('/import', requireRole('admin'), async (c) => {
+  const { rows } = await c.req.json<{
+    rows: Array<{
+      main_category?: string;
+      sub_category?: string;
+      brand?: string;
+      product_name: string;
+      variant_name?: string;
+      sku?: string;
+      unit?: string;
+      cost_wac?: number;
+      sale_price?: number;
+      stock_qty?: number;
+      reorder_qty?: number;
+    }>;
+  }>();
+
+  if (!Array.isArray(rows) || rows.length === 0) {
+    return c.json({ error: 'No rows provided' }, 400);
+  }
+
+  let imported = 0;
+  for (const r of rows) {
+    if (!r.product_name?.trim()) continue;
+
+    const mainName = (r.main_category || 'General').trim();
+    let main = await c.env.DB.prepare('SELECT id FROM main_categories WHERE name_en = ?')
+      .bind(mainName)
+      .first<{ id: number }>();
+    if (!main) {
+      const mRes = await c.env.DB.prepare('INSERT INTO main_categories (name_en) VALUES (?)')
+        .bind(mainName)
+        .run();
+      main = { id: Number(mRes.meta.last_row_id) };
+    }
+
+    const subName = (r.sub_category || 'General').trim();
+    let sub = await c.env.DB.prepare(
+      'SELECT id FROM sub_categories WHERE main_category_id = ? AND name_en = ?'
+    )
+      .bind(main.id, subName)
+      .first<{ id: number }>();
+    if (!sub) {
+      const sRes = await c.env.DB.prepare(
+        'INSERT INTO sub_categories (main_category_id, name_en) VALUES (?, ?)'
+      )
+        .bind(main.id, subName)
+        .run();
+      sub = { id: Number(sRes.meta.last_row_id) };
+    }
+
+    let brandId: number | null = null;
+    if (r.brand?.trim()) {
+      const bName = r.brand.trim();
+      const b = await c.env.DB.prepare('SELECT id FROM brands WHERE name_en = ?')
+        .bind(bName)
+        .first<{ id: number }>();
+      if (b) {
+        brandId = b.id;
+      } else {
+        const bRes = await c.env.DB.prepare('INSERT INTO brands (name_en) VALUES (?)').bind(bName).run();
+        brandId = Number(bRes.meta.last_row_id);
+      }
+    }
+
+    const pRes = await c.env.DB.prepare(
+      'INSERT INTO products (sub_category_id, brand_id, name_en, base_unit) VALUES (?, ?, ?, ?)'
+    )
+      .bind(sub.id, brandId, r.product_name.trim(), r.unit || 'Pcs')
+      .run();
+
+    const qty = Number(r.stock_qty ?? 0);
+    const cost = Number(r.cost_wac ?? 0);
+    const vRes = await c.env.DB.prepare(
+      `INSERT INTO variants (product_id, name_en, sku, unit, cost_wac, last_purchase_cost, sale_price, reorder_qty, stock_qty)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    )
+      .bind(
+        pRes.meta.last_row_id,
+        (r.variant_name || 'Standard').trim(),
+        (r.sku || '').trim(),
+        r.unit || 'Pcs',
+        cost,
+        cost,
+        Number(r.sale_price ?? 0),
+        Number(r.reorder_qty ?? 5),
+        qty
+      )
+      .run();
+
+    if (qty !== 0) {
+      await c.env.DB.prepare(
+        "INSERT INTO stock_moves (variant_id, type, qty_delta, unit_cost, ref_type, note) VALUES (?, 'opening', ?, ?, 'csv_import', 'CSV Import')"
+      )
+        .bind(vRes.meta.last_row_id, qty, cost)
+        .run();
+    }
+    imported++;
+  }
+
+  return c.json({ imported });
+});
+
+// Stock movement history for a variant
+catalog.get('/variants/:id/history', async (c) => {
+  const id = Number(c.req.param('id'));
+  const { results } = await c.env.DB.prepare(
+    'SELECT * FROM stock_moves WHERE variant_id = ? ORDER BY id DESC LIMIT 100'
+  )
+    .bind(id)
+    .all();
+  return c.json({ items: results });
+});
+
+// Bulk Rename Export (with IDs + Bangla/Alias)
+catalog.get('/export-rename-csv', async (c) => {
+  const { results } = await c.env.DB.prepare(
+    `SELECT v.id as variant_id, p.id as product_id, p.brand_id, p.sub_category_id,
+            COALESCE(b.name_en, '') as company_name,
+            COALESCE(sc.name_en, '') as category_name,
+            p.name_en as product_name,
+            COALESCE(p.name_bn, '') as product_name_bn,
+            v.name_en as variant_name,
+            COALESCE(v.name_bn, '') as variant_name_bn,
+            COALESCE(v.unit, 'Pcs') as unit,
+            COALESCE(v.sku, '') as sku
+     FROM variants v
+     JOIN products p ON p.id = v.product_id
+     LEFT JOIN brands b ON b.id = p.brand_id
+     LEFT JOIN sub_categories sc ON sc.id = p.sub_category_id
+     ORDER BY v.id ASC`
+  ).all();
+  return c.json({ rows: results });
+});
+
+// Bulk Rename Import (ID-safe, with optional duplicate merge confirmation)
+catalog.post('/import-rename-csv', requireRole('admin'), async (c) => {
+  const body = await c.req.json<{
+    rows: Array<{
+      variant_id: number;
+      product_id: number;
+      brand_id?: number | null;
+      sub_category_id?: number | null;
+      company_name?: string;
+      category_name?: string;
+      product_name?: string;
+      product_name_bn?: string;
+      variant_name?: string;
+      variant_name_bn?: string;
+      unit?: string;
+      sku?: string;
+    }>;
+    merge_duplicates?: boolean;
+  }>();
+
+  const rows = body.rows || [];
+  if (!rows.length) return c.json({ error: 'No rows provided' }, 400);
+
+  // Detect duplicate company/category names across different IDs
+  const brandMap = new Map<string, Set<number>>();
+  const catMap = new Map<string, Set<number>>();
+  for (const r of rows) {
+    if (r.brand_id && r.company_name?.trim()) {
+      const key = r.company_name.trim().toLowerCase();
+      if (!brandMap.has(key)) brandMap.set(key, new Set());
+      brandMap.get(key)!.add(Number(r.brand_id));
+    }
+    if (r.sub_category_id && r.category_name?.trim()) {
+      const key = r.category_name.trim().toLowerCase();
+      if (!catMap.has(key)) catMap.set(key, new Set());
+      catMap.get(key)!.add(Number(r.sub_category_id));
+    }
+  }
+
+  const dupBrands = Array.from(brandMap.entries()).filter(([, ids]) => ids.size > 1).map(([name]) => name);
+  const dupCats = Array.from(catMap.entries()).filter(([, ids]) => ids.size > 1).map(([name]) => name);
+
+  if (body.merge_duplicates === undefined && (dupBrands.length > 0 || dupCats.length > 0)) {
+    return c.json({
+      needs_confirm: true,
+      duplicate_companies: dupBrands,
+      duplicate_categories: dupCats,
+    });
+  }
+
+  let updatedVariants = 0;
+  for (const r of rows) {
+    if (r.brand_id && r.company_name?.trim()) {
+      await c.env.DB.prepare('UPDATE brands SET name_en = ? WHERE id = ?')
+        .bind(r.company_name.trim(), Number(r.brand_id))
+        .run();
+    }
+    if (r.sub_category_id && r.category_name?.trim()) {
+      await c.env.DB.prepare('UPDATE sub_categories SET name_en = ? WHERE id = ?')
+        .bind(r.category_name.trim(), Number(r.sub_category_id))
+        .run();
+    }
+    if (r.product_id && r.product_name?.trim()) {
+      await c.env.DB.prepare('UPDATE products SET name_en = ?, name_bn = ? WHERE id = ?')
+        .bind(r.product_name.trim(), (r.product_name_bn || '').trim(), Number(r.product_id))
+        .run();
+    }
+    if (r.variant_id && r.variant_name?.trim()) {
+      await c.env.DB.prepare('UPDATE variants SET name_en = ?, name_bn = ?, unit = ?, sku = ? WHERE id = ?')
+        .bind(r.variant_name.trim(), (r.variant_name_bn || '').trim(), (r.unit || 'Pcs').trim(), (r.sku || '').trim(), Number(r.variant_id))
+        .run();
+      updatedVariants++;
+    }
+  }
+
+  if (body.merge_duplicates) {
+    for (const [, idsSet] of brandMap.entries()) {
+      if (idsSet.size > 1) {
+        const ids = Array.from(idsSet).sort((a, b) => a - b);
+        const primaryId = ids[0];
+        for (const dupId of ids.slice(1)) {
+          await c.env.DB.prepare('UPDATE products SET brand_id = ? WHERE brand_id = ?').bind(primaryId, dupId).run();
+          await c.env.DB.prepare('DELETE FROM brands WHERE id = ?').bind(dupId).run();
+        }
+      }
+    }
+    for (const [, idsSet] of catMap.entries()) {
+      if (idsSet.size > 1) {
+        const ids = Array.from(idsSet).sort((a, b) => a - b);
+        const primaryId = ids[0];
+        for (const dupId of ids.slice(1)) {
+          await c.env.DB.prepare('UPDATE products SET sub_category_id = ? WHERE sub_category_id = ?').bind(primaryId, dupId).run();
+          await c.env.DB.prepare('DELETE FROM sub_categories WHERE id = ?').bind(dupId).run();
+        }
+      }
+    }
+  }
+
+  return c.json({ ok: true, updated_variants: updatedVariants });
+});
+
+export default catalog;

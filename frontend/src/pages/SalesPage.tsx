@@ -1,0 +1,978 @@
+import { useEffect, useState } from 'react';
+import { RefreshCw, Plus, Trash2, Printer, Save, XCircle, UserPlus, Edit2, Eye } from 'lucide-react';
+import { api } from '../api';
+import { useAuth } from '../AuthContext';
+import ProductSearchSelect from '../components/ProductSearchSelect';
+import NumInput from '../components/NumInput';
+
+interface VariantOption {
+  id: number;
+  product_en: string;
+  variant_en: string;
+  unit: string;
+  cost_wac?: number;
+  sale_price: number;
+  stock_qty: number;
+  discount_pct: number | null;
+  batches?: Array<{ unit_cost: number; qty_remaining: number; batch_date: string }>;
+}
+
+interface Customer {
+  id: number;
+  name: string;
+  phone: string;
+  address: string;
+  current_due: number;
+}
+
+interface Account {
+  id: number;
+  name: string;
+}
+
+interface SaleRow {
+  id: number;
+  memo_no: string;
+  date: string;
+  customer_display_name: string | null;
+  customer_name: string;
+  net_total: number;
+  paid_amount: number;
+  closing_balance: number;
+  total_profit?: number;
+}
+
+interface Line {
+  variant_id: string;
+  qty: number;
+  unit_price: number;
+  discount_pct: number;
+  sell_unit?: 'Coil' | 'Goj' | 'Meter';
+  selected?: boolean;
+}
+
+const emptyLine = (): Line => ({ variant_id: '', qty: 0, unit_price: 0, discount_pct: 0, sell_unit: 'Coil', selected: false });
+
+export default function SalesPage() {
+  const { user } = useAuth();
+  const showProfit = user?.role !== 'sales';
+
+  const [variants, setVariants] = useState<VariantOption[]>([]);
+  const [customers, setCustomers] = useState<Customer[]>([]);
+  const [accounts, setAccounts] = useState<Account[]>([]);
+  const [history, setHistory] = useState<SaleRow[]>([]);
+
+  const [memoNo, setMemoNo] = useState('');
+  const [date, setDate] = useState(new Date().toISOString().slice(0, 10));
+  const [customerId, setCustomerId] = useState('');
+  const [customerName, setCustomerName] = useState('');
+  const [phone, setPhone] = useState('');
+  const [address, setAddress] = useState('');
+  const [reference, setReference] = useState('');
+  const [previousDue, setPreviousDue] = useState(0);
+
+  const [lines, setLines] = useState<Line[]>(Array.from({ length: 5 }, emptyLine));
+  const [deliveryCost, setDeliveryCost] = useState('0');
+  const [lessCommission, setLessCommission] = useState('0');
+  const [paidAmount, setPaidAmount] = useState('0');
+  const [accountId, setAccountId] = useState('1');
+  const [notes, setNotes] = useState('');
+  const [savedMsg, setSavedMsg] = useState('');
+  const [marginPct, setMarginPct] = useState(10);
+  const [gojPerCoil, setGojPerCoil] = useState(108);
+  const [editingId, setEditingId] = useState<number | null>(null);
+  const [viewSale, setViewSale] = useState<{
+    sale: SaleRow & { subtotal?: number; less_commission?: number; delivery_cost?: number; notes?: string };
+    items: { product_en: string; variant_en: string; qty: number; sell_unit?: string; unit_price: number; line_total: number }[];
+  } | null>(null);
+  const [showNewCust, setShowNewCust] = useState(false);
+  const [newCust, setNewCust] = useState({
+    type: 'Customer',
+    name: '',
+    phone: '',
+    address: '',
+    route: '',
+    opening_due: '0',
+  });
+
+  const [histSearch, setHistSearch] = useState('');
+  const [histFrom, setHistFrom] = useState('');
+  const [histTo, setHistTo] = useState('');
+  const [histCustomer, setHistCustomer] = useState('');
+  const [histPage, setHistPage] = useState(1);
+  const [histPerPage, setHistPerPage] = useState(10);
+
+  const load = () => {
+    api<{ memo_no: string }>('/api/sales/next-memo-no').then((r) => setMemoNo(r.memo_no));
+    api<{ items: VariantOption[] }>('/api/catalog/variants').then((r) => setVariants(r.items));
+    api<{ items: Customer[] }>('/api/parties/customers').then((r) => setCustomers(r.items));
+    api<{ accounts: Account[] }>('/api/settings/accounts').then((r) => setAccounts(r.accounts));
+    api<{ items: SaleRow[] }>('/api/sales').then((r) => setHistory(r.items));
+    api<{ settings: Record<string, string> }>('/api/settings').then((r) => {
+      if (r.settings.default_margin_pct) setMarginPct(Number(r.settings.default_margin_pct));
+      if (r.settings.cable_goj_per_coil) setGojPerCoil(Number(r.settings.cable_goj_per_coil));
+    });
+  };
+
+  useEffect(() => {
+    load();
+  }, []);
+
+  const getUnitFactor = (u?: string) => (u === 'Goj' ? gojPerCoil : u === 'Meter' ? 100 : 1);
+
+  const handleCustomerChange = (id: string) => {
+    setCustomerId(id);
+    const c = customers.find((x) => x.id === Number(id));
+    if (c) {
+      setCustomerName(c.name);
+      setPhone(c.phone || '');
+      setAddress(c.address || '');
+      setPreviousDue(c.current_due || 0);
+    } else {
+      setPreviousDue(0);
+    }
+  };
+
+  const updateLine = (idx: number, patch: Partial<Line>) => {
+    setLines((prev) =>
+      prev.map((l, i) => {
+        if (i !== idx) return l;
+        const next = { ...l, ...patch };
+        if (patch.variant_id === '') {
+          next.qty = 0;
+          next.unit_price = 0;
+          next.discount_pct = 0;
+          next.sell_unit = undefined;
+        } else if (patch.variant_id) {
+          const v = variants.find((x) => x.id === Number(patch.variant_id));
+          if (v) {
+            const cost = v.cost_wac ?? 0;
+            next.sell_unit = v.unit === 'Coil' ? 'Coil' : undefined;
+            next.unit_price = Number((v.sale_price && v.sale_price > 0 ? v.sale_price : cost * (1 + marginPct / 100)).toFixed(2));
+            next.discount_pct = 0;
+            if (next.qty === 0) next.qty = 1;
+          }
+        }
+        if (patch.sell_unit && next.variant_id) {
+          const v = variants.find((x) => x.id === Number(next.variant_id));
+          if (v && v.unit === 'Coil') {
+            const cost = v.cost_wac ?? 0;
+            const coilPrice = v.sale_price && v.sale_price > 0 ? v.sale_price : cost * (1 + marginPct / 100);
+            const factor = getUnitFactor(patch.sell_unit);
+            next.unit_price = Number((coilPrice / factor).toFixed(2));
+          }
+        }
+        return next;
+      })
+    );
+  };
+
+  const subtotal = lines.reduce((s, l) => (l.variant_id && l.qty > 0 ? s + l.qty * l.unit_price * (1 - l.discount_pct / 100) : s), 0);
+  const delCost = Number(deliveryCost || 0);
+  const less = Number(lessCommission || 0);
+  const paid = Number(paidAmount || 0);
+  const totalAmount = subtotal + previousDue + delCost - less;
+  const dueAmount = totalAmount - paid;
+
+  const totalProfit = lines.reduce((s, l) => {
+    if (!l.variant_id || l.qty <= 0) return s;
+    const v = variants.find((x) => x.id === Number(l.variant_id));
+    const factor = v?.unit === 'Coil' ? getUnitFactor(l.sell_unit) : 1;
+    const cost = (v?.cost_wac ?? 0) / factor;
+    const lineTotal = l.qty * l.unit_price * (1 - l.discount_pct / 100);
+    return s + (lineTotal - l.qty * cost);
+  }, 0) - less;
+
+  const handleAddCustomer = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newCust.name.trim()) return;
+    const endpoint = newCust.type === 'Supplier' ? '/api/parties/suppliers' : '/api/parties/customers';
+    const due = Number(newCust.opening_due || 0);
+    const res = await api<{ id: number }>(endpoint, {
+      method: 'POST',
+      body: JSON.stringify({
+        name: newCust.name,
+        phone: newCust.phone,
+        address: newCust.address,
+        route: newCust.route,
+        opening_due: due,
+      }),
+    });
+    if (newCust.type !== 'Supplier') {
+      const list = await api<{ items: Customer[] }>('/api/parties/customers');
+      setCustomers(list.items);
+      setCustomerId(String(res.id));
+      setCustomerName(newCust.name);
+      setPhone(newCust.phone);
+      setAddress(newCust.address);
+      setPreviousDue(due);
+    }
+    setNewCust({ type: 'Customer', name: '', phone: '', address: '', route: '', opening_due: '0' });
+    setShowNewCust(false);
+  };
+
+  const clearAll = () => {
+    setEditingId(null);
+    setCustomerId('');
+    setCustomerName('');
+    setPhone('');
+    setAddress('');
+    setReference('');
+    setPreviousDue(0);
+    setLines(Array.from({ length: 5 }, emptyLine));
+    setDeliveryCost('0');
+    setLessCommission('0');
+    setPaidAmount('0');
+    setNotes('');
+  };
+
+  const startEdit = async (id: number) => {
+    const res = await api<{
+      sale: {
+        id: number;
+        memo_no: string;
+        customer_id: number | null;
+        customer_name: string;
+        customer_phone: string;
+        customer_address: string;
+        reference: string;
+        date: string;
+        less_commission: number;
+        delivery_cost: number;
+        previous_balance: number;
+        paid_amount: number;
+        account_id: number | null;
+        notes: string;
+      };
+      items: Array<{ variant_id: number; qty: number; unit_price: number; discount_pct: number; sell_unit?: string }>;
+    }>(`/api/sales/${id}`);
+    const s = res.sale;
+    setEditingId(s.id);
+    setMemoNo(s.memo_no);
+    setDate(s.date);
+    setCustomerId(s.customer_id ? String(s.customer_id) : '');
+    setCustomerName(s.customer_name || '');
+    setPhone(s.customer_phone || '');
+    setAddress(s.customer_address || '');
+    setReference(s.reference || '');
+    setPreviousDue(s.previous_balance || 0);
+    setDeliveryCost(String(s.delivery_cost || 0));
+    setLessCommission(String(s.less_commission || 0));
+    setPaidAmount(String(s.paid_amount || 0));
+    setAccountId(s.account_id ? String(s.account_id) : '1');
+    setNotes(s.notes || '');
+    setLines(
+      res.items.length > 0
+        ? res.items.map((it) => {
+            const factor = getUnitFactor(it.sell_unit);
+            return {
+              variant_id: String(it.variant_id),
+              qty: +(it.qty * factor).toFixed(2),
+              unit_price: +(it.unit_price / factor).toFixed(2),
+              discount_pct: it.discount_pct,
+              sell_unit: (it.sell_unit as 'Coil' | 'Goj' | 'Meter') || undefined,
+            };
+          })
+        : Array.from({ length: 5 }, emptyLine)
+    );
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
+  const handleSave = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const valid = lines.filter((l) => l.variant_id && l.qty > 0);
+    if (valid.length === 0) return;
+
+    const url = editingId ? `/api/sales/${editingId}` : '/api/sales';
+    const method = editingId ? 'PUT' : 'POST';
+    const res = await api<{ memo_no: string }>(url, {
+      method,
+      body: JSON.stringify({
+        memo_no: memoNo,
+        customer_id: customerId ? Number(customerId) : null,
+        customer_name: customerName,
+        customer_phone: phone,
+        customer_address: address,
+        reference,
+        date,
+        less_commission: less,
+        delivery_cost: delCost,
+        paid_amount: paid,
+        account_id: accountId ? Number(accountId) : null,
+        notes,
+        items: valid.map((l) => {
+          const v = variants.find((x) => x.id === Number(l.variant_id));
+          const factor = v?.unit === 'Coil' ? getUnitFactor(l.sell_unit) : 1;
+          return {
+            variant_id: Number(l.variant_id),
+            qty: Number((l.qty / factor).toFixed(8)),
+            unit_price: Number((l.unit_price * factor).toFixed(2)),
+            discount_pct: Number(l.discount_pct),
+            sell_unit: l.sell_unit || 'Pcs',
+          };
+        }),
+      }),
+    });
+
+    setSavedMsg(`Saved Memo #${res.memo_no}!`);
+    setTimeout(() => setSavedMsg(''), 3000);
+    clearAll();
+    load();
+  };
+
+  return (
+    <div className="space-y-6">
+      <div className="flex items-center justify-between print:hidden">
+        <div>
+          <h1 className="text-2xl font-bold text-slate-900">Sales Memo</h1>
+          <p className="text-sm text-slate-500">Create a new sales invoice</p>    </div>
+        {savedMsg && (
+          <div className="px-4 py-2 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-700 text-sm font-medium">
+            {savedMsg}    </div>
+        )}    </div>
+
+      {/* Sales Information */}
+      <div className="bg-white rounded-xl border border-slate-200 p-5 space-y-4">
+        <div className="text-sm font-semibold text-slate-800">Sales Information</div>
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+          <div>
+            <label className="block text-xs font-medium text-slate-600 mb-1">Memo No *</label>
+            <div className="flex gap-1.5">
+              <input
+                type="text"
+                value={memoNo}
+                onChange={(e) => setMemoNo(e.target.value)}
+                className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm font-semibold"
+              />
+              <button
+                type="button"
+                onClick={() => api<{ memo_no: string }>('/api/sales/next-memo-no').then((r) => setMemoNo(r.memo_no))}
+                className="p-2 rounded-lg border border-slate-300 text-slate-600 hover:bg-slate-50 print:hidden"
+              >
+                <RefreshCw className="w-4 h-4" />
+              </button>    </div>    </div>
+          <div>
+            <label className="block text-xs font-medium text-slate-600 mb-1">Sale Date *</label>
+            <input
+              type="date"
+              value={date}
+              onChange={(e) => setDate(e.target.value)}
+              className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm"
+            />    </div>
+          <div>
+            <label className="block text-xs font-medium text-slate-600 mb-1">Customer Name *</label>
+            <div className="flex gap-1.5">
+              <select
+                value={customerId}
+                onChange={(e) => handleCustomerChange(e.target.value)}
+                className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm"
+              >
+                <option value="">Select customer...</option>
+                {customers.map((c) => (
+                  <option key={c.id} value={c.id}>{c.name} (Due: ৳{c.current_due})</option>
+                ))}
+              </select>
+              <button
+                type="button"
+                onClick={() => setShowNewCust(!showNewCust)}
+                title="Add New Customer"
+                className="p-2 rounded-lg border border-slate-300 text-slate-700 hover:bg-slate-50 print:hidden"
+              >
+                <UserPlus className="w-4 h-4" />
+              </button>    </div>    </div>
+          <div>
+            <label className="block text-xs font-medium text-slate-600 mb-1">Phone</label>
+            <input
+              type="text"
+              placeholder="Enter phone number"
+              value={phone}
+              onChange={(e) => setPhone(e.target.value)}
+              className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm"
+            />    </div>
+          <div>
+            <label className="block text-xs font-medium text-slate-600 mb-1">Billing Address</label>
+            <input
+              type="text"
+              placeholder="Enter address (optional)"
+              value={address}
+              onChange={(e) => setAddress(e.target.value)}
+              className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm"
+            />    </div>
+          <div>
+            <label className="block text-xs font-medium text-slate-600 mb-1">Reference / Electric Worker Name</label>
+            <input
+              type="text"
+              placeholder="Electric worker name / Order ref..."
+              value={reference}
+              onChange={(e) => setReference(e.target.value)}
+              className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm"
+            />    </div>    </div>
+
+        {showNewCust && (
+          <div className="fixed inset-0 bg-black/40 z-50 flex items-center justify-center p-4 print:hidden">
+            <form
+              onSubmit={handleAddCustomer}
+              className="w-full max-w-md bg-white rounded-2xl shadow-xl border border-slate-200 p-6 space-y-4"
+            >
+              <div className="flex items-center justify-between">
+                <div>
+                  <h3 className="text-lg font-bold text-slate-900">Add Contact</h3>
+                  <p className="text-xs text-slate-500">Add a new customer, vendor/retailer, or supplier</p>    </div>
+                <button
+                  type="button"
+                  onClick={() => setShowNewCust(false)}
+                  className="text-slate-400 hover:text-slate-600 text-lg font-bold"
+                >
+                  ✕
+                </button>    </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">Contact Type *</label>
+                <select
+                  value={newCust.type}
+                  onChange={(e) => setNewCust({ ...newCust, type: e.target.value })}
+                  className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm"
+                >
+                  <option value="Customer">Customer</option>
+                  <option value="Vendor / Retailer">Vendor / Retailer</option>
+                  <option value="Supplier">Supplier</option>
+                </select>    </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">Name *</label>
+                <input
+                  type="text"
+                  required
+                  placeholder="Enter contact name"
+                  value={newCust.name}
+                  onChange={(e) => setNewCust({ ...newCust, name: e.target.value })}
+                  className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm"
+                />    </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">Phone</label>
+                <input
+                  type="text"
+                  placeholder="Enter phone number"
+                  value={newCust.phone}
+                  onChange={(e) => setNewCust({ ...newCust, phone: e.target.value })}
+                  className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm"
+                />    </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">Address</label>
+                <textarea
+                  rows={2}
+                  placeholder="Enter address"
+                  value={newCust.address}
+                  onChange={(e) => setNewCust({ ...newCust, address: e.target.value })}
+                  className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm"
+                />    </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">Route</label>
+                  <input
+                    type="text"
+                    placeholder="e.g. Nalitabari"
+                    value={newCust.route}
+                    onChange={(e) => setNewCust({ ...newCust, route: e.target.value })}
+                    className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm"
+                  />    </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">Opening Balance (৳)</label>
+                  <input
+                    type="number"
+                    step="0.01"
+                    value={newCust.opening_due}
+                    onChange={(e) => setNewCust({ ...newCust, opening_due: e.target.value })}
+                    className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm"
+                  />    </div>    </div>
+              <p className="text-[11px] text-slate-400">0 = none · + due · − advance (e.g. -500)</p>
+
+              <div className="flex justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setShowNewCust(false)}
+                  className="px-4 py-2 rounded-lg border border-slate-200 text-sm font-medium text-slate-700 hover:bg-slate-50"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  className="px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-sm font-semibold"
+                >
+                  Save Contact
+                </button>    </div>
+            </form>    </div>
+        )}    </div>
+
+      {/* Main 2-column POS Grid */}
+      <form onSubmit={handleSave} className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+        {/* Left 2/3: Products Table */}
+        <div className="lg:col-span-2 bg-white rounded-xl border border-slate-200 p-5 space-y-4">
+          <div className="text-sm font-semibold text-slate-800">Products</div>
+          <div className="overflow-x-auto">
+            <table className="w-full min-w-[640px] text-sm">
+              <thead>
+                <tr className="text-xs text-slate-500 border-b border-slate-200">
+                  <th className="py-2 text-left w-8">#</th>
+                  <th className="py-2 text-left">Product</th>
+                  <th className="py-2 text-left w-40">Qty</th>
+                  <th className="py-2 text-left w-24">Price (৳)</th>
+                  <th className="py-2 text-right w-24">Total (৳)</th>
+                  <th className="py-2 text-center w-16">Avail</th>
+                  <th className="py-2 w-8 print:hidden"></th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {lines.map((l, idx) => {
+                  const v = variants.find((x) => x.id === Number(l.variant_id));
+                  const lineTotal = l.qty * l.unit_price * (1 - l.discount_pct / 100);
+                  const factor = v?.unit === 'Coil' ? getUnitFactor(l.sell_unit) : 1;
+                  const cost = (v?.cost_wac ?? 0) / factor;
+                  const netUnit = l.unit_price * (1 - l.discount_pct / 100);
+                  const marginPct = netUnit > 0 ? ((netUnit - cost) / netUnit) * 100 : 0;
+                  const isLowMargin = showProfit && v && netUnit > 0 && marginPct < 10;
+
+                  return (
+                    <tr key={idx} className={isLowMargin ? 'bg-amber-50/70' : ''}>
+                      <td className="py-2 text-slate-400">{idx + 1}</td>
+                      <td className="py-2 pr-2">
+                        <ProductSearchSelect
+                          variants={variants}
+                          value={l.variant_id}
+                          onChange={(variantId) => updateLine(idx, { variant_id: variantId })}
+                          placeholder="Search product..."
+                          showStock
+                        />
+                        {showProfit && v && netUnit > 0 && (
+                          <div className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[11px] font-medium mt-1 ${
+                            marginPct < 0
+                              ? 'bg-rose-50 text-rose-700 border-rose-200'
+                              : isLowMargin
+                              ? 'bg-amber-50 text-amber-700 border-amber-200'
+                              : 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                          }`}>
+                            {marginPct < 0
+                              ? `Loss: -৳${Math.abs(netUnit - cost).toFixed(2)}/unit · Cost: ৳${cost.toFixed(2)}`
+                              : isLowMargin
+                              ? `Low Margin: ${marginPct.toFixed(1)}% (+৳${(netUnit - cost).toFixed(2)}/unit · Cost: ৳${cost.toFixed(2)})`
+                              : `Margin: ${marginPct.toFixed(1)}% (+৳${(netUnit - cost).toFixed(2)}/unit)`}    </div>
+                        )}
+                        {showProfit && v?.batches && v.batches.length > 1 && (
+                          <div className="text-[11px] text-blue-600 mt-0.5">
+                            FIFO: {v.batches.map((b) => `${b.qty_remaining}@৳${b.unit_cost}`).join(' | ')}    </div>
+                        )}
+                      </td>
+                      <td className="py-2 pr-2">
+                        <div className="flex gap-1.5">
+                          <NumInput
+                            min={0}
+                            value={l.qty}
+                            onChange={(val) => updateLine(idx, { qty: val })}
+                            className="w-20 px-2 py-1.5 rounded-lg border border-slate-300 text-sm"
+                          />
+                          {v?.unit === 'Coil' && (
+                            <select
+                              value={l.sell_unit || 'Coil'}
+                              onChange={(e) => updateLine(idx, { sell_unit: e.target.value as 'Coil' | 'Goj' | 'Meter' })}
+                              className="w-20 px-1.5 py-1.5 rounded-lg border border-slate-300 bg-slate-50 text-xs font-medium"
+                            >
+                              <option value="Coil">Coil</option>
+                              <option value="Goj">Goj</option>
+                              <option value="Meter">Meter</option>
+                            </select>
+                          )}    </div>
+                      </td>
+                      <td className="py-2 pr-2">
+                        <NumInput
+                          min={0}
+                          value={l.unit_price}
+                          onChange={(val) => updateLine(idx, { unit_price: val })}
+                          className="w-full px-2 py-1.5 rounded-lg border border-slate-300 text-sm"
+                        />
+                      </td>
+                      <td className="py-2 text-right font-semibold">{lineTotal.toFixed(2)}</td>
+                      <td className="py-2 text-center text-xs text-slate-500">
+                        {v ? (
+                          v.unit === 'Coil' ? (
+                            factor > 1 ? (
+                              +(v.stock_qty * factor).toFixed(2)
+                            ) : v.stock_qty % 1 !== 0 ? (
+                              `${Math.floor(v.stock_qty)}C + ${Math.round((v.stock_qty % 1) * gojPerCoil)}G`
+                            ) : (
+                              `${v.stock_qty}C`
+                            )
+                          ) : (
+                            v.stock_qty
+                          )
+                        ) : '—'}
+                      </td>
+                      <td className="py-2 text-center print:hidden">
+                        <div className="flex items-center justify-center gap-1.5">
+                          <input
+                            type="checkbox"
+                            checked={!!l.selected}
+                            onChange={(e) => updateLine(idx, { selected: e.target.checked })}
+                            className="rounded border-slate-300"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => setLines((p) => p.filter((_, i) => i !== idx))}
+                            className="text-rose-500 hover:text-rose-700"
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>    </div>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>    </div>
+          <div className="flex gap-2 pt-2 print:hidden">
+            <button
+              type="button"
+              onClick={() => setLines([...lines, emptyLine()])}
+              className="flex items-center gap-1 px-3 py-1.5 rounded-lg border border-slate-300 text-xs font-medium text-slate-700 hover:bg-slate-50"
+            >
+              <Plus className="w-3.5 h-3.5" /> Add 1 Row
+            </button>
+            <button
+              type="button"
+              onClick={() => setLines([...lines, ...Array.from({ length: 5 }, emptyLine)])}
+              className="flex items-center gap-1 px-3 py-1.5 rounded-lg border border-slate-300 text-xs font-medium text-slate-700 hover:bg-slate-50"
+            >
+              <Plus className="w-3.5 h-3.5" /> Add 5 Rows
+            </button>
+            <button
+              type="button"
+              onClick={() => setLines((p) => p.filter((l) => !l.selected))}
+              className="flex items-center gap-1 px-3 py-1.5 rounded-lg border border-slate-300 text-xs font-medium text-rose-600 hover:bg-rose-50"
+            >
+              <Trash2 className="w-3.5 h-3.5" /> Remove Selected
+            </button>    </div>    </div>
+
+        {/* Right 1/3: Summary */}
+        <div className="bg-white rounded-xl border border-slate-200 p-5 space-y-3">
+          <div className="text-sm font-semibold text-slate-800">Summary</div>
+
+          <div className="flex justify-between items-center p-2.5 rounded-lg bg-blue-50 text-blue-800 text-sm">
+            <span>Sub Total</span>
+            <span className="font-bold">৳ {subtotal.toFixed(2)}</span>    </div>
+
+          <div className="flex justify-between items-center p-2.5 rounded-lg bg-amber-50 text-amber-800 text-sm">
+            <span>Previous Due</span>
+            <span className="font-bold">৳ {previousDue.toFixed(2)}</span>    </div>
+
+          <div className="flex justify-between items-center p-2.5 rounded-lg bg-purple-50 text-purple-800 text-sm">
+            <span>Delivery / Load</span>
+            <NumInput
+              value={deliveryCost}
+              onChange={(val) => setDeliveryCost(String(val))}
+              className="w-24 px-2 py-1 rounded border border-purple-200 bg-white text-right font-semibold text-slate-900"
+            />    </div>
+
+          <div className="flex justify-between items-center p-2.5 rounded-lg bg-rose-50 text-rose-800 text-sm">
+            <span>Less / Commission</span>
+            <NumInput
+              value={lessCommission}
+              onChange={(val) => setLessCommission(String(val))}
+              className="w-24 px-2 py-1 rounded border border-rose-200 bg-white text-right font-semibold text-slate-900"
+            />    </div>
+
+          <div className="flex justify-between items-center p-2.5 rounded-lg bg-emerald-50 text-emerald-800 text-sm gap-2">
+            <div>
+              <div>Paid</div>
+              <select
+                value={accountId}
+                onChange={(e) => setAccountId(e.target.value)}
+                className="mt-1 text-xs px-1.5 py-0.5 rounded border border-emerald-200 bg-white text-slate-700"
+              >
+                {accounts.map((a) => (
+                  <option key={a.id} value={a.id}>{a.name}</option>
+                ))}
+              </select>    </div>
+            <NumInput
+              value={paidAmount}
+              onChange={(val) => setPaidAmount(String(val))}
+              className="w-24 px-2 py-1 rounded border border-emerald-200 bg-white text-right font-semibold text-slate-900"
+            />    </div>
+
+          <div className="flex justify-between items-center p-2.5 rounded-lg bg-slate-100 text-slate-900 text-sm">
+            <span className="font-semibold">Total Amount</span>
+            <span className="font-bold">৳ {totalAmount.toFixed(2)}</span>    </div>
+
+          <div className="flex justify-between items-center p-2.5 rounded-lg bg-blue-50 text-blue-900 text-sm">
+            <span className="font-semibold">Due Amount</span>
+            <span className="font-bold">৳ {dueAmount.toFixed(2)}</span>    </div>
+
+          {showProfit && (
+            <div className="flex justify-between items-center p-2.5 rounded-lg bg-emerald-100 text-emerald-900 text-sm print:hidden">
+              <span className="font-semibold">Total Profit</span>
+              <span className="font-bold">৳ {totalProfit.toFixed(2)}</span>    </div>
+          )}
+
+          <div>
+            <label className="block text-xs font-medium text-slate-600 mb-1">Notes (Optional)</label>
+            <textarea
+              rows={2}
+              value={notes}
+              onChange={(e) => setNotes(e.target.value)}
+              placeholder="Add any note here..."
+              className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm"
+            />    </div>
+
+          <div className="space-y-2 pt-2 print:hidden">
+            <button
+              type="submit"
+              className="w-full flex items-center justify-center gap-2 py-2.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white font-semibold text-sm"
+            >
+              <Save className="w-4 h-4" /> {editingId ? 'Update Memo' : 'Save Memo'}
+            </button>
+            <button
+              type="button"
+              onClick={() => window.print()}
+              className="w-full flex items-center justify-center gap-2 py-2 rounded-lg bg-slate-600 hover:bg-slate-700 text-white font-medium text-sm"
+            >
+              <Printer className="w-4 h-4" /> Print Memo
+            </button>
+            <button
+              type="button"
+              onClick={clearAll}
+              className="w-full flex items-center justify-center gap-2 py-2 rounded-lg bg-rose-600 hover:bg-rose-700 text-white font-medium text-sm"
+            >
+              <XCircle className="w-4 h-4" /> {editingId ? 'Cancel Edit' : 'Clear All'}
+            </button>    </div>    </div>
+      </form>
+
+      {/* Sales History */}
+      <div className="bg-white rounded-xl border border-slate-200 p-5 space-y-4 print:hidden">
+        <div>
+          <div className="text-sm font-semibold text-slate-800">Sales History</div>
+          <p className="text-xs text-slate-500">View previous sales records</p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <input
+            type="text"
+            placeholder="Search by customer or memo..."
+            value={histSearch}
+            onChange={(e) => { setHistSearch(e.target.value); setHistPage(1); }}
+            className="px-3 py-1.5 rounded-lg border border-slate-300 text-sm flex-1 min-w-[180px]"
+          />
+          <input
+            type="date"
+            value={histFrom}
+            onChange={(e) => { setHistFrom(e.target.value); setHistPage(1); }}
+            className="px-3 py-1.5 rounded-lg border border-slate-300 text-sm"
+          />
+          <input
+            type="date"
+            value={histTo}
+            onChange={(e) => { setHistTo(e.target.value); setHistPage(1); }}
+            className="px-3 py-1.5 rounded-lg border border-slate-300 text-sm"
+          />
+          <select
+            value={histCustomer}
+            onChange={(e) => { setHistCustomer(e.target.value); setHistPage(1); }}
+            className="px-3 py-1.5 rounded-lg border border-slate-300 text-sm"
+          >
+            <option value="">All Customers</option>
+            {customers.map((c) => (
+              <option key={c.id} value={c.name}>{c.name}</option>
+            ))}
+          </select>
+          <button
+            type="button"
+            onClick={() => { setHistSearch(''); setHistFrom(''); setHistTo(''); setHistCustomer(''); setHistPage(1); }}
+            className="px-3 py-1.5 rounded-lg border border-slate-300 text-xs font-medium text-slate-600 hover:bg-slate-50"
+          >
+            Reset
+          </button>
+        </div>
+
+        {(() => {
+          const filteredHist = history.filter((s) => {
+            const custName = (s.customer_display_name || s.customer_name || 'Walk-in').toLowerCase();
+            const matchSearch =
+              !histSearch ||
+              custName.includes(histSearch.toLowerCase()) ||
+              s.memo_no.toLowerCase().includes(histSearch.toLowerCase());
+            const matchFrom = !histFrom || s.date >= histFrom;
+            const matchTo = !histTo || s.date <= histTo;
+            const matchCust = !histCustomer || (s.customer_display_name || s.customer_name) === histCustomer;
+            return matchSearch && matchFrom && matchTo && matchCust;
+          });
+          const pagedHist = filteredHist.slice((histPage - 1) * histPerPage, histPage * histPerPage);
+
+          return (
+            <>
+              <div className="overflow-x-auto">
+                <table className="w-full text-sm text-left">
+                  <thead className="bg-slate-50 border-b border-slate-200 text-slate-600">
+                    <tr>
+                      <th className="px-4 py-2.5">Date</th>
+                      <th className="px-4 py-2.5">Memo No</th>
+                      <th className="px-4 py-2.5">Customer</th>
+                      <th className="px-4 py-2.5 text-right">Net Total</th>
+                      <th className="px-4 py-2.5 text-right">Paid</th>
+                      <th className="px-4 py-2.5 text-right">Closing Due</th>
+                      {showProfit && <th className="px-4 py-2.5 text-right">Profit</th>}
+                      <th className="px-4 py-2.5 text-right">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {pagedHist.map((s) => (
+                      <tr key={s.id} className="hover:bg-slate-50">
+                        <td className="px-4 py-2.5 text-slate-600">{s.date}</td>
+                        <td className="px-4 py-2.5 font-semibold text-slate-900">{s.memo_no}</td>
+                        <td className="px-4 py-2.5 text-slate-700">{s.customer_display_name || s.customer_name || 'Walk-in'}</td>
+                        <td className="px-4 py-2.5 text-right font-semibold">৳ {s.net_total.toFixed(2)}</td>
+                        <td className="px-4 py-2.5 text-right text-emerald-600">৳ {s.paid_amount.toFixed(2)}</td>
+                        <td className={`px-4 py-2.5 text-right font-medium ${s.closing_balance < 0 ? 'text-emerald-600' : 'text-rose-600'}`}>
+                          {s.closing_balance < 0 ? `Adv ৳ ${Math.abs(s.closing_balance).toFixed(2)}` : `৳ ${s.closing_balance.toFixed(2)}`}
+                        </td>
+                        {showProfit && (
+                          <td className="px-4 py-2.5 text-right font-semibold text-emerald-700">
+                            ৳ {(s.total_profit ?? 0).toFixed(2)}
+                          </td>
+                        )}
+                        <td className="px-4 py-2.5 text-right space-x-1 whitespace-nowrap">
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              const res = await api<typeof viewSale>(`/api/sales/${s.id}`);
+                              setViewSale(res);
+                            }}
+                            title="View Memo"
+                            className="p-1.5 rounded-lg text-slate-600 hover:bg-slate-100"
+                          >
+                            <Eye className="w-4 h-4" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => startEdit(s.id)}
+                            title="Edit Memo"
+                            className="p-1.5 rounded-lg text-amber-600 hover:bg-amber-50"
+                          >
+                            <Edit2 className="w-4 h-4" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              await startEdit(s.id);
+                              setTimeout(() => window.print(), 300);
+                            }}
+                            title="Print Memo"
+                            className="p-1.5 rounded-lg text-blue-600 hover:bg-blue-50"
+                          >
+                            <Printer className="w-4 h-4" />
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                    {pagedHist.length === 0 && (
+                      <tr>
+                        <td colSpan={showProfit ? 8 : 7} className="px-4 py-6 text-center text-slate-400">
+                          No sales records found.
+                        </td>
+                      </tr>
+                    )}
+                  </tbody>
+                </table>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-3 pt-2 text-xs text-slate-500">
+                <div className="flex items-center gap-2">
+                  <span>Rows per page</span>
+                  <select
+                    value={histPerPage}
+                    onChange={(e) => { setHistPerPage(Number(e.target.value)); setHistPage(1); }}
+                    className="px-2 py-1 rounded border border-slate-300 bg-white"
+                  >
+                    <option value={10}>10</option>
+                    <option value={25}>25</option>
+                    <option value={50}>50</option>
+                  </select>
+                  <span>
+                    Showing {filteredHist.length === 0 ? 0 : (histPage - 1) * histPerPage + 1} to{' '}
+                    {Math.min(histPage * histPerPage, filteredHist.length)} of {filteredHist.length} records
+                  </span>
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={histPage <= 1}
+                    onClick={() => setHistPage((p) => p - 1)}
+                    className="px-2 py-1 rounded border border-slate-200 disabled:opacity-40"
+                  >
+                    &lt;
+                  </button>
+                  <span>Page {histPage} of {Math.max(1, Math.ceil(filteredHist.length / histPerPage))}</span>
+                  <button
+                    type="button"
+                    disabled={histPage >= Math.ceil(filteredHist.length / histPerPage)}
+                    onClick={() => setHistPage((p) => p + 1)}
+                    className="px-2 py-1 rounded border border-slate-200 disabled:opacity-40"
+                  >
+                    &gt;
+                  </button>
+                </div>
+              </div>
+            </>
+          );
+        })()}
+      </div>
+
+      {viewSale && (
+        <div className="fixed inset-0 bg-black/40 z-50 flex items-center justify-center p-4">
+          <div className="bg-white rounded-xl border border-slate-200 shadow-xl w-full max-w-2xl max-h-[90vh] overflow-y-auto p-6 space-y-4">
+            <div className="flex items-center justify-between border-b border-slate-100 pb-3">
+              <div>
+                <h3 className="font-semibold text-slate-800">Sales Memo #{viewSale.sale.memo_no}</h3>
+                <div className="text-xs text-slate-500">{viewSale.sale.date} · {viewSale.sale.customer_name || 'Walk-in'}</div>
+              </div>
+              <div className="flex items-center gap-2">
+                <button type="button" onClick={() => window.print()} className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-slate-900 text-white text-xs font-medium">
+                  <Printer className="w-3.5 h-3.5" /> Print
+                </button>
+                <button type="button" onClick={() => setViewSale(null)} className="text-slate-400 hover:text-slate-700 text-lg">✕</button>
+              </div>
+            </div>
+            <table className="w-full text-sm text-left border border-slate-200 rounded-lg overflow-hidden">
+              <thead className="bg-slate-50 border-b border-slate-200 text-xs text-slate-600 uppercase">
+                <tr>
+                  <th className="px-3 py-2">Product</th>
+                  <th className="px-3 py-2 text-right">Qty</th>
+                  <th className="px-3 py-2 text-right">Price (৳)</th>
+                  <th className="px-3 py-2 text-right">Total (৳)</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {viewSale.items.map((it, i) => {
+                  const factor = getUnitFactor(it.sell_unit);
+                  const dispQty = +(it.qty * factor).toFixed(2);
+                  const dispPrice = +(it.unit_price / factor).toFixed(2);
+                  return (
+                    <tr key={i}>
+                      <td className="px-3 py-2 font-medium">{it.product_en}{it.variant_en !== 'Standard' ? ` — ${it.variant_en}` : ''}</td>
+                      <td className="px-3 py-2 text-right">{dispQty} {it.sell_unit || ''}</td>
+                      <td className="px-3 py-2 text-right">৳ {dispPrice.toFixed(2)}</td>
+                      <td className="px-3 py-2 text-right font-semibold">৳ {Number(it.line_total).toFixed(2)}</td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+            <div className="flex flex-wrap justify-between gap-2 text-sm bg-slate-50 p-3 rounded-lg">
+              <div>Net Total: <b>৳ {Number(viewSale.sale.net_total).toFixed(2)}</b></div>
+              <div>Paid: <b className="text-emerald-600">৳ {Number(viewSale.sale.paid_amount).toFixed(2)}</b></div>
+              <div>Due: <b className="text-rose-600">৳ {Number(viewSale.sale.closing_balance).toFixed(2)}</b></div>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

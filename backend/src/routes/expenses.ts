@@ -1,0 +1,538 @@
+import { Hono } from 'hono';
+import type { AppVariables, Env } from '../types';
+import { authMiddleware, requireRole } from '../middleware/auth';
+
+const expenses = new Hono<{ Bindings: Env; Variables: AppVariables }>();
+expenses.use('*', authMiddleware, requireRole('admin', 'accounts'));
+
+expenses.get('/categories', async (c) => {
+  const { results } = await c.env.DB.prepare(
+    'SELECT * FROM expense_categories ORDER BY accounting_type ASC, name ASC'
+  ).all();
+  return c.json({ items: results });
+});
+
+expenses.post('/categories', async (c) => {
+  const body = await c.req.json<{ name: string; accounting_type?: string }>();
+  const name = (body.name || '').trim();
+  if (!name) return c.json({ error: 'Category name required' }, 400);
+  const accountingType = body.accounting_type === 'fixed_asset' ? 'fixed_asset' : 'operating_expense';
+  try {
+    const res = await c.env.DB.prepare(
+      'INSERT INTO expense_categories (name, accounting_type) VALUES (?, ?)'
+    )
+      .bind(name, accountingType)
+      .run();
+    return c.json({ id: res.meta.last_row_id, name, accounting_type: accountingType }, 201);
+  } catch {
+    return c.json({ error: 'Category already exists' }, 400);
+  }
+});
+
+expenses.get('/', async (c) => {
+  const { results } = await c.env.DB.prepare(
+    `SELECT e.*, a.name as account_name
+     FROM expenses e
+     LEFT JOIN accounts a ON a.id = e.account_id
+     ORDER BY e.date DESC, e.id DESC`
+  ).all<{ accounting_type: string; amount: number }>();
+
+  let totalOperating = 0;
+  let totalFixedAsset = 0;
+  for (const r of results) {
+    if (r.accounting_type === 'fixed_asset') totalFixedAsset += Number(r.amount || 0);
+    else totalOperating += Number(r.amount || 0);
+  }
+
+  return c.json({
+    items: results,
+    summary: {
+      total_operating_expense: +totalOperating.toFixed(2),
+      total_fixed_asset: +totalFixedAsset.toFixed(2),
+      grand_total: +(totalOperating + totalFixedAsset).toFixed(2),
+    },
+  });
+});
+
+expenses.post('/', async (c) => {
+  const user = c.get('user');
+  const body = await c.req.json<{
+    date?: string;
+    category: string;
+    accounting_type?: string;
+    amount: number;
+    account_id?: number;
+    note?: string;
+  }>();
+
+  const amount = Number(body.amount || 0);
+  if (amount <= 0) return c.json({ error: 'Amount must be > 0' }, 400);
+  const category = (body.category || '').trim();
+  if (!category) return c.json({ error: 'Category is required' }, 400);
+
+  const accountingType = ['fixed_asset', 'owner_drawing', 'owner_capital', 'security_deposit'].includes(body.accounting_type || '')
+    ? (body.accounting_type as string)
+    : 'operating_expense';
+  const accountId = Number(body.account_id || 1);
+  const date = body.date || new Date().toISOString().slice(0, 10);
+  const note = (body.note || '').trim();
+
+  const res = await c.env.DB.prepare(
+    `INSERT INTO expenses (date, category, accounting_type, amount, account_id, paid_by, note, user_id)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+  )
+    .bind(date, category, accountingType, amount, accountId, String(accountId), note, user.id)
+    .run();
+
+  const expenseId = res.meta.last_row_id;
+  const isInflow = accountingType === 'owner_capital';
+
+  await c.env.DB.prepare(`UPDATE accounts SET opening_balance = opening_balance ${isInflow ? '+' : '-'} ? WHERE id = ?`)
+    .bind(amount, accountId)
+    .run();
+  await c.env.DB.prepare(
+    "INSERT INTO account_transactions (account_id, date, direction, category, amount, ref_type, ref_id, note, user_id) VALUES (?, ?, ?, ?, ?, 'expense', ?, ?, ?)"
+  )
+    .bind(accountId, date, isInflow ? 'in' : 'out', accountingType, amount, expenseId, `${category}${note ? ': ' + note : ''}`, user.id)
+    .run();
+
+  return c.json({ id: expenseId }, 201);
+});
+
+expenses.put('/:id', async (c) => {
+  const id = Number(c.req.param('id'));
+  const existing = await c.env.DB.prepare('SELECT amount, account_id, accounting_type FROM expenses WHERE id = ?')
+    .bind(id)
+    .first<{ amount: number; account_id: number; accounting_type: string }>();
+  if (!existing) return c.json({ error: 'Expense not found' }, 404);
+
+  const body = await c.req.json<{
+    date?: string;
+    category: string;
+    accounting_type?: string;
+    amount: number;
+    account_id?: number;
+    note?: string;
+  }>();
+
+  const amount = Number(body.amount || 0);
+  if (amount <= 0) return c.json({ error: 'Amount must be > 0' }, 400);
+  const category = (body.category || '').trim();
+  if (!category) return c.json({ error: 'Category is required' }, 400);
+
+  const accountingType = ['fixed_asset', 'owner_drawing', 'owner_capital', 'security_deposit'].includes(body.accounting_type || '')
+    ? (body.accounting_type as string)
+    : 'operating_expense';
+  const accountId = Number(body.account_id || 1);
+  const date = body.date || new Date().toISOString().slice(0, 10);
+  const note = (body.note || '').trim();
+
+  // Reverse old balance effect
+  if (existing.account_id) {
+    const wasInflow = existing.accounting_type === 'owner_capital';
+    await c.env.DB.prepare(`UPDATE accounts SET opening_balance = opening_balance ${wasInflow ? '-' : '+'} ? WHERE id = ?`)
+      .bind(existing.amount, existing.account_id)
+      .run();
+  }
+
+  // Apply new balance effect
+  const isInflow = accountingType === 'owner_capital';
+  await c.env.DB.prepare(`UPDATE accounts SET opening_balance = opening_balance ${isInflow ? '+' : '-'} ? WHERE id = ?`)
+    .bind(amount, accountId)
+    .run();
+
+  await c.env.DB.prepare(
+    'UPDATE expenses SET date = ?, category = ?, accounting_type = ?, amount = ?, account_id = ?, note = ? WHERE id = ?'
+  )
+    .bind(date, category, accountingType, amount, accountId, note, id)
+    .run();
+
+  return c.json({ ok: true });
+});
+
+expenses.delete('/:id', async (c) => {
+  const id = Number(c.req.param('id'));
+  const existing = await c.env.DB.prepare('SELECT amount, account_id FROM expenses WHERE id = ?')
+    .bind(id)
+    .first<{ amount: number; account_id: number }>();
+  if (!existing) return c.json({ error: 'Expense not found' }, 404);
+
+  if (existing.account_id) {
+    await c.env.DB.prepare('UPDATE accounts SET opening_balance = opening_balance + ? WHERE id = ?')
+      .bind(existing.amount, existing.account_id)
+      .run();
+  }
+  await c.env.DB.prepare("DELETE FROM account_transactions WHERE ref_type = 'expense' AND ref_id = ?").bind(id).run();
+  await c.env.DB.prepare('DELETE FROM expenses WHERE id = ?').bind(id).run();
+
+  return c.json({ ok: true });
+});
+
+// --- Staff & Salary ---
+expenses.get('/staff', async (c) => {
+  const month = new Date().toISOString().slice(0, 7);
+  const { results: staff } = await c.env.DB.prepare('SELECT * FROM staff_members WHERE is_active = 1 ORDER BY name ASC').all();
+  const { results: pays } = await c.env.DB.prepare(
+    `SELECT sp.*, a.name as account_name
+     FROM staff_payments sp
+     LEFT JOIN accounts a ON a.id = sp.account_id
+     WHERE sp.date LIKE ?
+     ORDER BY sp.date DESC, sp.id DESC`
+  )
+    .bind(`${month}%`)
+    .all();
+  return c.json({ staff, payments: pays, month });
+});
+
+expenses.post('/staff', async (c) => {
+  const body = await c.req.json<{ name: string; phone?: string; role?: string; monthly_salary?: number }>();
+  if (!body.name?.trim()) return c.json({ error: 'Name required' }, 400);
+  const res = await c.env.DB.prepare(
+    'INSERT INTO staff_members (name, phone, role, monthly_salary) VALUES (?, ?, ?, ?)'
+  )
+    .bind(body.name.trim(), (body.phone || '').trim(), (body.role || '').trim(), Number(body.monthly_salary || 0))
+    .run();
+  return c.json({ id: res.meta.last_row_id }, 201);
+});
+
+expenses.post('/staff/:id/pay', async (c) => {
+  const staffId = Number(c.req.param('id'));
+  const user = c.get('user');
+  const body = await c.req.json<{ amount: number; payment_type?: string; account_id?: number; date?: string; note?: string }>();
+  const amount = Number(body.amount || 0);
+  if (amount <= 0) return c.json({ error: 'Amount must be > 0' }, 400);
+  const accountId = Number(body.account_id || 1);
+  const date = body.date || new Date().toISOString().slice(0, 10);
+  const paymentType = body.payment_type === 'salary' ? 'salary' : 'advance';
+
+  const staff = await c.env.DB.prepare('SELECT name FROM staff_members WHERE id = ?').bind(staffId).first<{ name: string }>();
+  const staffName = staff?.name || 'Staff';
+
+  await c.env.DB.prepare(
+    'INSERT INTO staff_payments (staff_id, date, payment_type, amount, account_id, note) VALUES (?, ?, ?, ?, ?, ?)'
+  )
+    .bind(staffId, date, paymentType, amount, accountId, (body.note || '').trim())
+    .run();
+
+  await c.env.DB.prepare(
+    "INSERT INTO expenses (date, category, accounting_type, amount, account_id, paid_by, note, user_id) VALUES (?, 'Salary', 'operating_expense', ?, ?, ?, ?, ?)"
+  )
+    .bind(date, amount, accountId, String(accountId), `${staffName} (${paymentType})${body.note ? ': ' + body.note : ''}`, user.id)
+    .run();
+
+  await c.env.DB.prepare('UPDATE accounts SET opening_balance = opening_balance - ? WHERE id = ?').bind(amount, accountId).run();
+  return c.json({ ok: true }, 201);
+});
+
+// --- Recurring Bills ---
+expenses.get('/bills', async (c) => {
+  const { results } = await c.env.DB.prepare(
+    `SELECT rb.*, a.name as account_name
+     FROM recurring_bills rb
+     LEFT JOIN accounts a ON a.id = rb.account_id
+     ORDER BY rb.due_day ASC, rb.name ASC`
+  ).all();
+  return c.json({ items: results, current_month: new Date().toISOString().slice(0, 7) });
+});
+
+expenses.post('/bills', async (c) => {
+  const body = await c.req.json<{ name: string; category?: string; amount: number; account_id?: number; due_day?: number }>();
+  if (!body.name?.trim() || Number(body.amount) <= 0) return c.json({ error: 'Name and amount required' }, 400);
+  const res = await c.env.DB.prepare(
+    'INSERT INTO recurring_bills (name, category, amount, account_id, due_day) VALUES (?, ?, ?, ?, ?)'
+  )
+    .bind(body.name.trim(), (body.category || body.name).trim(), Number(body.amount), Number(body.account_id || 1), Number(body.due_day || 1))
+    .run();
+  return c.json({ id: res.meta.last_row_id }, 201);
+});
+
+expenses.post('/bills/:id/pay', async (c) => {
+  const id = Number(c.req.param('id'));
+  const user = c.get('user');
+  const bill = await c.env.DB.prepare('SELECT * FROM recurring_bills WHERE id = ?').bind(id).first<{
+    name: string;
+    category: string;
+    amount: number;
+    account_id: number;
+  }>();
+  if (!bill) return c.json({ error: 'Bill not found' }, 404);
+
+  const date = new Date().toISOString().slice(0, 10);
+  const month = date.slice(0, 7);
+
+  await c.env.DB.prepare(
+    "INSERT INTO expenses (date, category, accounting_type, amount, account_id, paid_by, note, user_id) VALUES (?, ?, 'operating_expense', ?, ?, ?, ?, ?)"
+  )
+    .bind(date, bill.category, bill.amount, bill.account_id, String(bill.account_id), `Monthly bill: ${bill.name} (${month})`, user.id)
+    .run();
+  await c.env.DB.prepare('UPDATE accounts SET opening_balance = opening_balance - ? WHERE id = ?').bind(bill.amount, bill.account_id).run();
+  await c.env.DB.prepare('UPDATE recurring_bills SET last_paid_month = ? WHERE id = ?').bind(month, id).run();
+
+  return c.json({ ok: true });
+});
+
+expenses.delete('/bills/:id', async (c) => {
+  const id = Number(c.req.param('id'));
+  await c.env.DB.prepare('DELETE FROM recurring_bills WHERE id = ?').bind(id).run();
+  return c.json({ ok: true });
+});
+
+// --- Profit & Loss (P&L) ---
+expenses.get('/pnl', async (c) => {
+  const from = c.req.query('from') || new Date().toISOString().slice(0, 7) + '-01';
+  const to = c.req.query('to') || new Date().toISOString().slice(0, 10);
+
+  const salesRow = await c.env.DB.prepare(
+    `SELECT COALESCE(SUM(final_payable), 0) as total_sales, COALESCE(SUM(total_profit), 0) as gross_profit
+     FROM sales WHERE date >= ? AND date <= ?`
+  )
+    .bind(from, to)
+    .first<{ total_sales: number; gross_profit: number }>();
+
+  const { results: expRows } = await c.env.DB.prepare(
+    `SELECT accounting_type, COALESCE(SUM(amount), 0) as total
+     FROM expenses WHERE date >= ? AND date <= ? GROUP BY accounting_type`
+  )
+    .bind(from, to)
+    .all<{ accounting_type: string; total: number }>();
+
+  const map: Record<string, number> = {};
+  for (const r of expRows) map[r.accounting_type] = Number(r.total || 0);
+
+  const totalSales = Number(salesRow?.total_sales || 0);
+  const grossProfit = Number(salesRow?.gross_profit || 0);
+  const operatingExpenses = map['operating_expense'] || 0;
+  const fixedAssets = map['fixed_asset'] || 0;
+  const ownerDrawings = map['owner_drawing'] || 0;
+  const ownerCapital = map['owner_capital'] || 0;
+
+  return c.json({
+    from,
+    to,
+    total_sales: +totalSales.toFixed(2),
+    gross_profit: +grossProfit.toFixed(2),
+    operating_expenses: +operatingExpenses.toFixed(2),
+    net_profit: +(grossProfit - operatingExpenses).toFixed(2),
+    fixed_assets: +fixedAssets.toFixed(2),
+    owner_drawings: +ownerDrawings.toFixed(2),
+    owner_capital: +ownerCapital.toFixed(2),
+  });
+});
+
+// --- Account-to-Account Transfer (Cash -> GP/BL Flexiload, bKash, Bank, etc.) ---
+expenses.get('/transfers', async (c) => {
+  const { results } = await c.env.DB.prepare(
+    `SELECT t.id, t.date, t.amount, t.note, a_from.name as from_account, a_to.name as to_account
+     FROM account_transactions t
+     JOIN accounts a_from ON a_from.id = t.account_id
+     LEFT JOIN accounts a_to ON a_to.id = t.ref_id
+     WHERE t.category = 'transfer' AND t.direction = 'out'
+     ORDER BY t.date DESC, t.id DESC LIMIT 50`
+  ).all();
+  return c.json({ items: results });
+});
+
+expenses.post('/transfer', async (c) => {
+  const user = c.get('user');
+  const body = await c.req.json<{
+    from_account_id: number;
+    to_account_id: number;
+    amount: number;
+    date?: string;
+    note?: string;
+  }>();
+
+  const fromId = Number(body.from_account_id);
+  const toId = Number(body.to_account_id);
+  const amount = Number(body.amount || 0);
+  if (!fromId || !toId || fromId === toId) return c.json({ error: 'Select two different accounts' }, 400);
+  if (amount <= 0) return c.json({ error: 'Amount must be > 0' }, 400);
+
+  const date = body.date || new Date().toISOString().slice(0, 10);
+  const note = (body.note || '').trim();
+
+  await c.env.DB.prepare('UPDATE accounts SET opening_balance = opening_balance - ? WHERE id = ?').bind(amount, fromId).run();
+  await c.env.DB.prepare('UPDATE accounts SET opening_balance = opening_balance + ? WHERE id = ?').bind(amount, toId).run();
+
+  await c.env.DB.prepare(
+    "INSERT INTO account_transactions (account_id, date, direction, category, amount, ref_type, ref_id, note, user_id) VALUES (?, ?, 'out', 'transfer', ?, 'account', ?, ?, ?)"
+  )
+    .bind(fromId, date, amount, toId, note || 'Account transfer', user.id)
+    .run();
+
+  await c.env.DB.prepare(
+    "INSERT INTO account_transactions (account_id, date, direction, category, amount, ref_type, ref_id, note, user_id) VALUES (?, ?, 'in', 'transfer', ?, 'account', ?, ?, ?)"
+  )
+    .bind(toId, date, amount, fromId, note || 'Account transfer', user.id)
+    .run();
+
+  return c.json({ ok: true }, 201);
+});
+
+// --- Capital & Fund Inflow ---
+expenses.get('/capital', async (c) => {
+  const { results } = await c.env.DB.prepare(
+    `SELECT ce.*, a.name as account_name
+     FROM capital_entries ce
+     LEFT JOIN accounts a ON a.id = ce.account_id
+     ORDER BY ce.date DESC, ce.id DESC`
+  ).all<{ amount: number }>();
+  const total = results.reduce((s, r) => s + Number(r.amount || 0), 0);
+  return c.json({ items: results, total: +total.toFixed(2) });
+});
+
+expenses.post('/capital', async (c) => {
+  const user = c.get('user');
+  const body = await c.req.json<{ date?: string; source: string; amount: number; account_id?: number; note?: string }>();
+  const source = (body.source || '').trim();
+  const amount = Number(body.amount || 0);
+  if (!source || amount <= 0) return c.json({ error: 'Source and amount > 0 required' }, 400);
+  const accountId = Number(body.account_id || 1);
+  const date = body.date || new Date().toISOString().slice(0, 10);
+  const note = (body.note || '').trim();
+
+  const res = await c.env.DB.prepare(
+    'INSERT INTO capital_entries (date, source, amount, account_id, note, user_id) VALUES (?, ?, ?, ?, ?, ?)'
+  )
+    .bind(date, source, amount, accountId, note, user.id)
+    .run();
+
+  await c.env.DB.prepare('UPDATE accounts SET opening_balance = opening_balance + ? WHERE id = ?')
+    .bind(amount, accountId)
+    .run();
+
+  return c.json({ id: res.meta.last_row_id }, 201);
+});
+
+expenses.delete('/capital/:id', async (c) => {
+  const id = Number(c.req.param('id'));
+  const existing = await c.env.DB.prepare('SELECT amount, account_id FROM capital_entries WHERE id = ?')
+    .bind(id)
+    .first<{ amount: number; account_id: number }>();
+  if (!existing) return c.json({ error: 'Capital entry not found' }, 404);
+
+  if (existing.account_id) {
+    await c.env.DB.prepare('UPDATE accounts SET opening_balance = opening_balance - ? WHERE id = ?')
+      .bind(existing.amount, existing.account_id)
+      .run();
+  }
+  await c.env.DB.prepare('DELETE FROM capital_entries WHERE id = ?').bind(id).run();
+  return c.json({ ok: true });
+});
+
+expenses.put('/capital/:id', async (c) => {
+  const id = Number(c.req.param('id'));
+  const existing = await c.env.DB.prepare('SELECT amount, account_id FROM capital_entries WHERE id = ?')
+    .bind(id)
+    .first<{ amount: number; account_id: number }>();
+  if (!existing) return c.json({ error: 'Capital entry not found' }, 404);
+
+  const body = await c.req.json<{ date?: string; source: string; amount: number; account_id?: number; note?: string }>();
+  const source = (body.source || '').trim();
+  const amount = Number(body.amount || 0);
+  if (!source || amount <= 0) return c.json({ error: 'Source and amount > 0 required' }, 400);
+  const accountId = Number(body.account_id || 1);
+  const date = body.date || new Date().toISOString().slice(0, 10);
+  const note = (body.note || '').trim();
+
+  if (existing.account_id) {
+    await c.env.DB.prepare('UPDATE accounts SET opening_balance = opening_balance - ? WHERE id = ?')
+      .bind(existing.amount, existing.account_id)
+      .run();
+  }
+  await c.env.DB.prepare('UPDATE accounts SET opening_balance = opening_balance + ? WHERE id = ?')
+    .bind(amount, accountId)
+    .run();
+
+  await c.env.DB.prepare(
+    'UPDATE capital_entries SET date = ?, source = ?, amount = ?, account_id = ?, note = ? WHERE id = ?'
+  )
+    .bind(date, source, amount, accountId, note, id)
+    .run();
+
+  return c.json({ ok: true });
+});
+
+// --- Complete Balance Sheet ---
+expenses.get('/balance-sheet', async (c) => {
+  const accRow = await c.env.DB.prepare('SELECT COALESCE(SUM(opening_balance), 0) as total FROM accounts WHERE is_active = 1').first<{ total: number }>();
+  const stockRow = await c.env.DB.prepare('SELECT COALESCE(SUM(MAX(0, stock_qty) * COALESCE(NULLIF(cost_wac, 0), last_purchase_cost, 0)), 0) as total FROM variants').first<{ total: number }>();
+  const custDueRow = await c.env.DB.prepare(
+    `SELECT COALESCE(SUM(
+       COALESCE(c.opening_due, 0)
+       + COALESCE((SELECT SUM(net_total - paid_amount) FROM sales WHERE customer_id = c.id), 0)
+       - COALESCE((SELECT SUM(amount) FROM party_payments WHERE party_type = 'customer' AND party_id = c.id AND payment_type != 'cash_paid'), 0)
+     ), 0) as total FROM customers c`
+  ).first<{ total: number }>();
+  const supDueRow = await c.env.DB.prepare(
+    `SELECT COALESCE(SUM(
+       COALESCE(s.opening_due, 0)
+       + COALESCE((SELECT SUM(final_payable - paid_amount) FROM purchases WHERE supplier_id = s.id), 0)
+       - COALESCE((SELECT SUM(amount) FROM party_payments WHERE party_type = 'supplier' AND party_id = s.id AND payment_type != 'cash_paid'), 0)
+     ), 0) as total FROM suppliers s`
+  ).first<{ total: number }>();
+
+  const purPaidRow = await c.env.DB.prepare('SELECT COALESCE(SUM(paid_amount), 0) as total FROM purchases').first<{ total: number }>();
+  const capRow = await c.env.DB.prepare('SELECT COALESCE(SUM(amount), 0) as total FROM capital_entries').first<{ total: number }>();
+  const salesProfitRow = await c.env.DB.prepare('SELECT COALESCE(SUM(total_profit), 0) as total FROM sales').first<{ total: number }>();
+  const mfsProfitRow = await c.env.DB.prepare('SELECT COALESCE(SUM(commission), 0) as total FROM mobile_transactions').first<{ total: number }>();
+
+  const { results: expRows } = await c.env.DB.prepare(
+    'SELECT accounting_type, COALESCE(SUM(amount), 0) as total FROM expenses GROUP BY accounting_type'
+  ).all<{ accounting_type: string; total: number }>();
+
+  const expMap: Record<string, number> = {};
+  for (const r of expRows) expMap[r.accounting_type] = Number(r.total || 0);
+
+  const salesPaidRow = await c.env.DB.prepare('SELECT COALESCE(SUM(paid_amount), 0) as total FROM sales').first<{ total: number }>();
+  const mfsSaleRow = await c.env.DB.prepare("SELECT COALESCE(SUM(cash_amount), 0) as total FROM mobile_transactions WHERE tx_type = 'sale'").first<{ total: number }>();
+  const mfsLoadRow = await c.env.DB.prepare("SELECT COALESCE(SUM(cash_amount), 0) as total FROM mobile_transactions WHERE tx_type = 'load'").first<{ total: number }>();
+
+  const cashAndMfs =
+    Number(accRow?.total || 0) +
+    Number(salesPaidRow?.total || 0) +
+    Number(mfsSaleRow?.total || 0) -
+    Number(purPaidRow?.total || 0) -
+    (expMap['operating_expense'] || 0) -
+    (expMap['fixed_asset'] || 0) -
+    (expMap['security_deposit'] || 0) -
+    (expMap['owner_drawing'] || 0) -
+    Number(mfsLoadRow?.total || 0);
+  const stockValue = Number(stockRow?.total || 0);
+  const customerDue = Number(custDueRow?.total || 0);
+  const fixedAssets = expMap['fixed_asset'] || 0;
+  const securityDeposits = expMap['security_deposit'] || 0;
+  const totalAssets = cashAndMfs + stockValue + customerDue + fixedAssets + securityDeposits;
+
+  const supplierDue = Number(supDueRow?.total || 0);
+  const totalCapital = Number(capRow?.total || 0) + (expMap['owner_capital'] || 0);
+  const operatingExpenses = expMap['operating_expense'] || 0;
+  const netProfit = Number(salesProfitRow?.total || 0) + Number(mfsProfitRow?.total || 0) - operatingExpenses;
+  const ownerDrawings = expMap['owner_drawing'] || 0;
+
+  return c.json({
+    assets: {
+      cash_and_mfs: +cashAndMfs.toFixed(2),
+      stock_value: +stockValue.toFixed(2),
+      customer_due: +customerDue.toFixed(2),
+      fixed_assets: +fixedAssets.toFixed(2),
+      security_deposits: +securityDeposits.toFixed(2),
+      total_assets: +totalAssets.toFixed(2),
+    },
+    liabilities_equity: {
+      supplier_due: +supplierDue.toFixed(2),
+      total_capital: +totalCapital.toFixed(2),
+      net_profit: +netProfit.toFixed(2),
+      owner_drawings: +ownerDrawings.toFixed(2),
+      total_liabilities_equity: +(supplierDue + totalCapital + netProfit - ownerDrawings).toFixed(2),
+    },
+    fund_utilization: {
+      purchases_paid: +Number(purPaidRow?.total || 0).toFixed(2),
+      fixed_assets: +fixedAssets.toFixed(2),
+      security_deposits: +securityDeposits.toFixed(2),
+      operating_expenses: +operatingExpenses.toFixed(2),
+    },
+  });
+});
+
+export default expenses;

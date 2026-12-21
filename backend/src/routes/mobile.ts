@@ -1,0 +1,755 @@
+import { Hono } from 'hono';
+import type { AppVariables, Env } from '../types';
+import { authMiddleware, requireRole } from '../middleware/auth';
+
+const mobile = new Hono<{ Bindings: Env; Variables: AppVariables }>();
+mobile.use('*', authMiddleware);
+
+const round2 = (n: number) => +Number(n || 0).toFixed(2);
+const round6 = (n: number) => +Number(n || 0).toFixed(6);
+
+mobile.get('/', async (c) => {
+  const { date, from, to, account_id, sub_type, status } = c.req.query();
+  const today = date || new Date().toISOString().slice(0, 10);
+
+  const { results: accounts } = await c.env.DB.prepare('SELECT * FROM accounts ORDER BY id ASC').all();
+
+  const where: string[] = [];
+  const params: unknown[] = [];
+  if (from) { where.push('date >= ?'); params.push(from); }
+  if (to) { where.push('date <= ?'); params.push(to); }
+  if (account_id) { where.push('(account_id = ? OR source_account_id = ?)'); params.push(Number(account_id), Number(account_id)); }
+  if (sub_type) { where.push('sub_type = ?'); params.push(sub_type); }
+  if (status) { where.push('status = ?'); params.push(status); }
+
+  const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
+  const { results: txs } = await c.env.DB.prepare(
+    `SELECT * FROM mobile_transactions ${whereSql} ORDER BY date DESC, id DESC LIMIT 200`
+  )
+    .bind(...params)
+    .all();
+
+  const { results: todayRows } = await c.env.DB.prepare(
+    `SELECT sub_type, amount, fee_amount, profit_amount, due_amount, status
+     FROM mobile_transactions
+     WHERE date = ? AND status = 'completed'`
+  )
+    .bind(today)
+    .all<{ sub_type: string; amount: number; fee_amount: number; profit_amount: number; due_amount: number; status: string }>();
+
+  const summary = {
+    date: today,
+    recharge: 0,
+    bill_pay: 0,
+    cash_in: 0,
+    cash_out: 0,
+    commission_fees: 0,
+    profit: 0,
+    load_charges: 0,
+  };
+  for (const r of todayRows) {
+    if (r.sub_type === 'recharge') summary.recharge = round2(summary.recharge + r.amount);
+    if (r.sub_type === 'bill_pay') summary.bill_pay = round2(summary.bill_pay + r.amount);
+    if (r.sub_type === 'cash_in') summary.cash_in = round2(summary.cash_in + r.amount);
+    if (r.sub_type === 'cash_out') summary.cash_out = round2(summary.cash_out + r.amount);
+    if (r.sub_type === 'mfs_load') summary.load_charges = round2(summary.load_charges + r.fee_amount);
+    else summary.commission_fees = round2(summary.commission_fees + r.fee_amount);
+    summary.profit = round2(summary.profit + r.profit_amount);
+  }
+
+  const dueRow = await c.env.DB.prepare(
+    `SELECT COALESCE(SUM(due_amount), 0) as total_due FROM mobile_transactions WHERE status = 'completed' AND due_amount > 0`
+  ).first<{ total_due: number }>();
+
+  const { results: reconciliations } = await c.env.DB.prepare(
+    `SELECT r.*, a.name as account_name
+     FROM account_reconciliations r
+     LEFT JOIN accounts a ON a.id = r.account_id
+     ORDER BY r.id DESC LIMIT 30`
+  ).all();
+
+  return c.json({
+    accounts,
+    transactions: txs,
+    summary: { ...summary, total_due: round2(dueRow?.total_due || 0) },
+    reconciliations,
+  });
+});
+
+// Load Balance into Flexiload SIM (with weighted avg cost) OR MFS Wallet (with optional load charge)
+mobile.post('/load', async (c) => {
+  const user = c.get('user');
+  const body = await c.req.json<{
+    load_type: 'sim_load' | 'mfs_load';
+    account_id: number;
+    source_account_id?: number;
+    cash_paid: number;
+    received_amount: number;
+    fee_amount?: number;
+    date?: string;
+    note?: string;
+  }>();
+
+  const accountId = Number(body.account_id);
+  const sourceId = Number(body.source_account_id || 1);
+  const cashPaid = round2(body.cash_paid);
+  const feeAmount = round2(body.fee_amount || 0);
+  const receivedAmount = round2(body.received_amount);
+  const date = body.date || new Date().toISOString().slice(0, 10);
+
+  if (!accountId || cashPaid <= 0 || receivedAmount <= 0) {
+    return c.json({ error: 'Wallet, cash paid, and received amount > 0 are required' }, 400);
+  }
+  if (accountId === sourceId) {
+    return c.json({ error: 'Source and destination accounts must be different' }, 400);
+  }
+
+  const wallet = await c.env.DB.prepare('SELECT id, name, opening_balance, cost_ratio FROM accounts WHERE id = ?')
+    .bind(accountId)
+    .first<{ id: number; name: string; opening_balance: number; cost_ratio: number }>();
+  if (!wallet) return c.json({ error: 'Wallet not found' }, 404);
+
+  const subType = body.load_type === 'mfs_load' ? 'mfs_load' : 'sim_load';
+
+  // Weighted average cost ratio for SIMs: (old_bal * old_ratio + cash_paid) / (old_bal + received)
+  let newCostRatio = Number(wallet.cost_ratio || 1);
+  if (subType === 'sim_load') {
+    const oldBal = Math.max(0, Number(wallet.opening_balance || 0));
+    const oldRatio = Number(wallet.cost_ratio || 1);
+    newCostRatio = round6((oldBal * oldRatio + cashPaid) / (oldBal + receivedAmount));
+  }
+
+  await c.env.DB.prepare('UPDATE accounts SET opening_balance = ROUND(opening_balance - ?, 2) WHERE id = ?')
+    .bind(cashPaid, sourceId)
+    .run();
+
+  await c.env.DB.prepare('UPDATE accounts SET opening_balance = ROUND(opening_balance + ?, 2), cost_ratio = ? WHERE id = ?')
+    .bind(receivedAmount, newCostRatio, accountId)
+    .run();
+
+  // Record MFS load charge as Expense (for P&L / Daybook)
+  if (subType === 'mfs_load' && feeAmount > 0) {
+    await c.env.DB.prepare(
+      `INSERT INTO expenses (date, category, amount, account_id, note, user_id)
+       VALUES (?, 'MFS Load Charge', ?, ?, ?, ?)`
+    )
+      .bind(date, feeAmount, sourceId, `Load charge for ${wallet.name}${body.note ? ` - ${body.note}` : ''}`, user.id)
+      .run();
+  }
+
+  const res = await c.env.DB.prepare(
+    `INSERT INTO mobile_transactions
+     (date, tx_type, sub_type, account_id, account_name, source_account_id, amount, commission, fee_amount, cash_amount, cost_ratio_snapshot, profit_amount, paid_amount, due_amount, status, note, user_id)
+     VALUES (?, 'load', ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 0, 'completed', ?, ?)`
+  )
+    .bind(
+      date,
+      subType,
+      accountId,
+      wallet.name,
+      sourceId,
+      receivedAmount,
+      round2(receivedAmount - cashPaid),
+      feeAmount,
+      cashPaid,
+      newCostRatio,
+      cashPaid,
+      (body.note || '').trim(),
+      user.id
+    )
+    .run();
+
+  return c.json({ id: res.meta.last_row_id, cost_ratio: newCostRatio }, 201);
+});
+
+// Customer Transaction: Mobile Recharge, Bill Pay, MFS Cash-In, MFS Cash-Out
+mobile.post('/tx', async (c) => {
+  const user = c.get('user');
+  const body = await c.req.json<{
+    sub_type: 'recharge' | 'bill_pay' | 'cash_in' | 'cash_out';
+    account_id: number;
+    source_account_id?: number;
+    amount: number;
+    fee_amount?: number;
+    sim_commission?: number;
+    paid_amount?: number;
+    date?: string;
+    customer_phone?: string;
+    customer_name?: string;
+    reference_no?: string;
+    note?: string;
+  }>();
+
+  const subType = body.sub_type || 'recharge';
+  const accountId = Number(body.account_id);
+  const cashAccountId = Number(body.source_account_id || 1);
+  const amount = round2(body.amount);
+  const feeAmount = round2(body.fee_amount || 0);
+  const simComm = round2(body.sim_commission || 0);
+  const date = body.date || new Date().toISOString().slice(0, 10);
+
+  if (!accountId || amount <= 0) {
+    return c.json({ error: 'Wallet and amount > 0 are required' }, 400);
+  }
+
+  const wallet = await c.env.DB.prepare('SELECT id, name, type, opening_balance, cost_ratio FROM accounts WHERE id = ?')
+    .bind(accountId)
+    .first<{ id: number; name: string; type: string; opening_balance: number; cost_ratio: number }>();
+  if (!wallet) return c.json({ error: 'Wallet not found' }, 404);
+
+  // Validate sufficient wallet balance for outgoing wallet transactions
+  if (subType !== 'cash_out' && Number(wallet.opening_balance || 0) < amount) {
+    return c.json({ error: `Insufficient balance in ${wallet.name} (Available: ৳${Number(wallet.opening_balance || 0).toFixed(2)})` }, 400);
+  }
+
+  const costRatio = Number(wallet.cost_ratio || 1);
+  let expectedCash = 0;
+  let profitAmount = 0;
+
+  if (subType === 'recharge') {
+    expectedCash = round2(amount + feeAmount);
+    profitAmount = round2(amount - amount * costRatio + simComm + feeAmount);
+  } else if (subType === 'bill_pay' || subType === 'cash_in') {
+    expectedCash = round2(amount + feeAmount);
+    profitAmount = feeAmount;
+  } else if (subType === 'cash_out') {
+    // Customer sends `amount` to our MFS; we give customer `amount - feeAmount` cash
+    expectedCash = round2(Math.max(0, amount - feeAmount));
+    profitAmount = feeAmount;
+  }
+
+  const paidAmount = body.paid_amount !== undefined ? round2(body.paid_amount) : expectedCash;
+  const dueAmount = subType === 'cash_out' ? 0 : round2(Math.max(0, expectedCash - paidAmount));
+
+  if (subType === 'cash_out') {
+    await c.env.DB.prepare('UPDATE accounts SET opening_balance = ROUND(opening_balance + ?, 2) WHERE id = ?')
+      .bind(amount, accountId)
+      .run();
+    await c.env.DB.prepare('UPDATE accounts SET opening_balance = ROUND(opening_balance - ?, 2) WHERE id = ?')
+      .bind(expectedCash, cashAccountId)
+      .run();
+  } else {
+    const netWalletDeduct = subType === 'recharge' ? round2(Math.max(0, amount - simComm)) : amount;
+    await c.env.DB.prepare('UPDATE accounts SET opening_balance = ROUND(opening_balance - ?, 2) WHERE id = ?')
+      .bind(netWalletDeduct, accountId)
+      .run();
+    if (paidAmount > 0) {
+      await c.env.DB.prepare('UPDATE accounts SET opening_balance = ROUND(opening_balance + ?, 2) WHERE id = ?')
+        .bind(paidAmount, cashAccountId)
+        .run();
+    }
+  }
+
+  const res = await c.env.DB.prepare(
+    `INSERT INTO mobile_transactions
+     (date, tx_type, sub_type, account_id, account_name, source_account_id, amount, commission, fee_amount, cash_amount, cost_ratio_snapshot, profit_amount, paid_amount, due_amount, status, customer_phone, customer_name, reference_no, note, user_id)
+     VALUES (?, 'sale', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'completed', ?, ?, ?, ?, ?)`
+  )
+    .bind(
+      date,
+      subType,
+      accountId,
+      wallet.name,
+      cashAccountId,
+      amount,
+      feeAmount,
+      feeAmount,
+      paidAmount,
+      costRatio,
+      profitAmount,
+      paidAmount,
+      dueAmount,
+      (body.customer_phone || '').trim(),
+      (body.customer_name || '').trim(),
+      (body.reference_no || '').trim(),
+      (body.note || '').trim(),
+      user.id
+    )
+    .run();
+
+  return c.json({ id: res.meta.last_row_id, profit_amount: profitAmount, due_amount: dueAmount }, 201);
+});
+
+// Edit/Update a completed transaction (reverts old balance impact, applies new)
+mobile.put('/tx/:id', async (c) => {
+  const id = Number(c.req.param('id'));
+  const old = await c.env.DB.prepare('SELECT * FROM mobile_transactions WHERE id = ?')
+    .bind(id)
+    .first<Record<string, unknown>>();
+  if (!old) return c.json({ error: 'Transaction not found' }, 404);
+  if (old.status === 'reversed') return c.json({ error: 'Cannot edit a reversed transaction' }, 400);
+
+  const b = await c.req.json<{
+    date?: string;
+    amount?: number;
+    fee_amount?: number;
+    paid_amount?: number;
+    customer_name?: string;
+    customer_phone?: string;
+    note?: string;
+  }>();
+
+  const subType = String(old.sub_type || 'recharge');
+  const accountId = Number(old.account_id);
+  const sourceId = Number(old.source_account_id || 1);
+  const oldAmt = Number(old.amount || 0);
+  const oldCash = Number(old.cash_amount || 0);
+
+  // 1. Revert old balance impact
+  if (subType === 'sim_load' || subType === 'mfs_load') {
+    await c.env.DB.prepare('UPDATE accounts SET opening_balance = ROUND(opening_balance + ?, 2) WHERE id = ?').bind(oldCash, sourceId).run();
+    await c.env.DB.prepare('UPDATE accounts SET opening_balance = ROUND(opening_balance - ?, 2) WHERE id = ?').bind(oldAmt, accountId).run();
+  } else if (subType === 'cash_out') {
+    await c.env.DB.prepare('UPDATE accounts SET opening_balance = ROUND(opening_balance - ?, 2) WHERE id = ?').bind(oldAmt, accountId).run();
+    await c.env.DB.prepare('UPDATE accounts SET opening_balance = ROUND(opening_balance + ?, 2) WHERE id = ?').bind(oldCash, sourceId).run();
+  } else {
+    await c.env.DB.prepare('UPDATE accounts SET opening_balance = ROUND(opening_balance + ?, 2) WHERE id = ?').bind(oldAmt, accountId).run();
+    if (oldCash > 0) {
+      await c.env.DB.prepare('UPDATE accounts SET opening_balance = ROUND(opening_balance - ?, 2) WHERE id = ?').bind(oldCash, sourceId).run();
+    }
+  }
+
+  // 2. Compute new values
+  const newAmt = b.amount !== undefined ? round2(b.amount) : oldAmt;
+  const newFee = b.fee_amount !== undefined ? round2(b.fee_amount) : Number(old.fee_amount || 0);
+  const costRatio = Number(old.cost_ratio_snapshot || 1);
+  let newCash = oldCash;
+  let newProfit = Number(old.profit_amount || 0);
+  let newDue = Number(old.due_amount || 0);
+
+  if (subType === 'sim_load' || subType === 'mfs_load') {
+    newCash = b.paid_amount !== undefined ? round2(b.paid_amount) : oldCash;
+    await c.env.DB.prepare('UPDATE accounts SET opening_balance = ROUND(opening_balance - ?, 2) WHERE id = ?').bind(newCash, sourceId).run();
+    await c.env.DB.prepare('UPDATE accounts SET opening_balance = ROUND(opening_balance + ?, 2) WHERE id = ?').bind(newAmt, accountId).run();
+  } else if (subType === 'cash_out') {
+    newCash = round2(Math.max(0, newAmt - newFee));
+    newProfit = newFee;
+    await c.env.DB.prepare('UPDATE accounts SET opening_balance = ROUND(opening_balance + ?, 2) WHERE id = ?').bind(newAmt, accountId).run();
+    await c.env.DB.prepare('UPDATE accounts SET opening_balance = ROUND(opening_balance - ?, 2) WHERE id = ?').bind(newCash, sourceId).run();
+  } else {
+    const expected = round2(newAmt + newFee);
+    newCash = b.paid_amount !== undefined ? round2(b.paid_amount) : expected;
+    newDue = round2(Math.max(0, expected - newCash));
+    newProfit = subType === 'recharge' ? round2(newAmt - newAmt * costRatio + newFee) : newFee;
+    await c.env.DB.prepare('UPDATE accounts SET opening_balance = ROUND(opening_balance - ?, 2) WHERE id = ?').bind(newAmt, accountId).run();
+    if (newCash > 0) {
+      await c.env.DB.prepare('UPDATE accounts SET opening_balance = ROUND(opening_balance + ?, 2) WHERE id = ?').bind(newCash, sourceId).run();
+    }
+  }
+
+  await c.env.DB.prepare(
+    `UPDATE mobile_transactions
+     SET date = ?, amount = ?, fee_amount = ?, commission = ?, cash_amount = ?, profit_amount = ?, paid_amount = ?, due_amount = ?, customer_name = ?, customer_phone = ?, note = ?
+     WHERE id = ?`
+  )
+    .bind(
+      b.date || String(old.date),
+      newAmt,
+      newFee,
+      newFee,
+      newCash,
+      newProfit,
+      newCash,
+      newDue,
+      b.customer_name !== undefined ? b.customer_name.trim() : String(old.customer_name || ''),
+      b.customer_phone !== undefined ? b.customer_phone.trim() : String(old.customer_phone || ''),
+      b.note !== undefined ? b.note.trim() : String(old.note || ''),
+      id
+    )
+    .run();
+
+  return c.json({ ok: true });
+});
+
+// Reverse a completed transaction (audit-safe, never deletes)
+mobile.post('/tx/:id/reverse', requireRole('admin', 'accounts'), async (c) => {
+  const user = c.get('user');
+  const id = Number(c.req.param('id'));
+  const tx = await c.env.DB.prepare('SELECT * FROM mobile_transactions WHERE id = ?')
+    .bind(id)
+    .first<Record<string, unknown>>();
+  if (!tx) return c.json({ error: 'Transaction not found' }, 404);
+  if (tx.status === 'reversed') return c.json({ error: 'Transaction is already reversed' }, 400);
+
+  const subType = String(tx.sub_type || 'recharge');
+  const accountId = Number(tx.account_id);
+  const sourceId = Number(tx.source_account_id || 1);
+  const amount = Number(tx.amount || 0);
+  const cashAmount = Number(tx.cash_amount || 0);
+  const profitAmount = Number(tx.profit_amount || 0);
+
+  if (subType === 'sim_load' || subType === 'mfs_load') {
+    await c.env.DB.prepare('UPDATE accounts SET opening_balance = ROUND(opening_balance + ?, 2) WHERE id = ?').bind(cashAmount, sourceId).run();
+    await c.env.DB.prepare('UPDATE accounts SET opening_balance = ROUND(opening_balance - ?, 2) WHERE id = ?').bind(amount, accountId).run();
+  } else if (subType === 'cash_out') {
+    await c.env.DB.prepare('UPDATE accounts SET opening_balance = ROUND(opening_balance - ?, 2) WHERE id = ?').bind(amount, accountId).run();
+    await c.env.DB.prepare('UPDATE accounts SET opening_balance = ROUND(opening_balance + ?, 2) WHERE id = ?').bind(cashAmount, sourceId).run();
+  } else if (subType === 'transfer') {
+    await c.env.DB.prepare('UPDATE accounts SET opening_balance = ROUND(opening_balance + ?, 2) WHERE id = ?').bind(amount + Number(tx.fee_amount || 0), sourceId).run();
+    await c.env.DB.prepare('UPDATE accounts SET opening_balance = ROUND(opening_balance - ?, 2) WHERE id = ?').bind(amount, accountId).run();
+  } else {
+    await c.env.DB.prepare('UPDATE accounts SET opening_balance = ROUND(opening_balance + ?, 2) WHERE id = ?').bind(amount, accountId).run();
+    if (cashAmount > 0) {
+      await c.env.DB.prepare('UPDATE accounts SET opening_balance = ROUND(opening_balance - ?, 2) WHERE id = ?').bind(cashAmount, sourceId).run();
+    }
+  }
+
+  await c.env.DB.prepare("UPDATE mobile_transactions SET status = 'reversed', due_amount = 0 WHERE id = ?").bind(id).run();
+
+  const today = new Date().toISOString().slice(0, 10);
+  await c.env.DB.prepare(
+    `INSERT INTO mobile_transactions
+     (date, tx_type, sub_type, account_id, account_name, source_account_id, amount, commission, fee_amount, cash_amount, cost_ratio_snapshot, profit_amount, paid_amount, due_amount, status, parent_tx_id, note, user_id)
+     VALUES (?, ?, 'reversal', ?, ?, ?, ?, 0, 0, ?, ?, ?, 0, 0, 'completed', ?, ?, ?)`
+  )
+    .bind(
+      today,
+      String(tx.tx_type || 'sale'),
+      accountId,
+      String(tx.account_name || ''),
+      sourceId,
+      -amount,
+      -cashAmount,
+      Number(tx.cost_ratio_snapshot || 1),
+      -profitAmount,
+      id,
+      `Reversal of TX #${id}`,
+      user.id
+    )
+    .run();
+
+  return c.json({ ok: true });
+});
+
+// Collect partial or full due on a transaction
+mobile.post('/tx/:id/collect-due', async (c) => {
+  const body = await c.req.json<{ amount: number; account_id?: number }>();
+  const id = Number(c.req.param('id'));
+  const collectAmt = round2(body.amount);
+  const cashAccountId = Number(body.account_id || 1);
+
+  const tx = await c.env.DB.prepare('SELECT id, due_amount, paid_amount FROM mobile_transactions WHERE id = ?')
+    .bind(id)
+    .first<{ id: number; due_amount: number; paid_amount: number }>();
+  if (!tx) return c.json({ error: 'Transaction not found' }, 404);
+  if (collectAmt <= 0 || collectAmt > Number(tx.due_amount || 0)) {
+    return c.json({ error: 'Invalid collection amount' }, 400);
+  }
+
+  await c.env.DB.prepare(
+    'UPDATE mobile_transactions SET due_amount = ROUND(due_amount - ?, 2), paid_amount = ROUND(paid_amount + ?, 2), cash_amount = ROUND(cash_amount + ?, 2) WHERE id = ?'
+  )
+    .bind(collectAmt, collectAmt, collectAmt, id)
+    .run();
+
+  await c.env.DB.prepare('UPDATE accounts SET opening_balance = ROUND(opening_balance + ?, 2) WHERE id = ?')
+    .bind(collectAmt, cashAccountId)
+    .run();
+
+  return c.json({ ok: true });
+});
+
+// Internal Transfer between any two accounts (Cash, Bank, SIM, MFS)
+mobile.post('/transfer', async (c) => {
+  const user = c.get('user');
+  const body = await c.req.json<{
+    from_account_id: number;
+    to_account_id: number;
+    amount: number;
+    fee_amount?: number;
+    date?: string;
+    note?: string;
+  }>();
+
+  const fromId = Number(body.from_account_id);
+  const toId = Number(body.to_account_id);
+  const amount = round2(body.amount);
+  const feeAmount = round2(body.fee_amount || 0);
+  const simComm = round2(body.sim_commission || 0);
+  const date = body.date || new Date().toISOString().slice(0, 10);
+
+  if (!fromId || !toId || fromId === toId || amount <= 0) {
+    return c.json({ error: 'Valid source, destination, and amount > 0 required' }, 400);
+  }
+
+  const fromAcc = await c.env.DB.prepare('SELECT id, name, opening_balance FROM accounts WHERE id = ?')
+    .bind(fromId)
+    .first<{ id: number; name: string; opening_balance: number }>();
+  const toAcc = await c.env.DB.prepare('SELECT id, name FROM accounts WHERE id = ?')
+    .bind(toId)
+    .first<{ id: number; name: string }>();
+
+  if (!fromAcc || !toAcc) return c.json({ error: 'Account not found' }, 404);
+  if (Number(fromAcc.opening_balance || 0) < amount + feeAmount) {
+    return c.json({ error: `Insufficient balance in ${fromAcc.name}` }, 400);
+  }
+
+  await c.env.DB.prepare('UPDATE accounts SET opening_balance = ROUND(opening_balance - ?, 2) WHERE id = ?')
+    .bind(amount + feeAmount, fromId)
+    .run();
+  await c.env.DB.prepare('UPDATE accounts SET opening_balance = ROUND(opening_balance + ?, 2) WHERE id = ?')
+    .bind(amount, toId)
+    .run();
+
+  if (feeAmount > 0) {
+    await c.env.DB.prepare(
+      `INSERT INTO expenses (date, category, amount, account_id, note, user_id)
+       VALUES (?, 'Transfer Fee', ?, ?, ?, ?)`
+    )
+      .bind(date, feeAmount, fromId, `Transfer ${fromAcc.name} -> ${toAcc.name}`, user.id)
+      .run();
+  }
+
+  const res = await c.env.DB.prepare(
+    `INSERT INTO mobile_transactions
+     (date, tx_type, sub_type, account_id, account_name, source_account_id, amount, commission, fee_amount, cash_amount, cost_ratio_snapshot, profit_amount, paid_amount, due_amount, status, note, user_id)
+     VALUES (?, 'transfer', 'transfer', ?, ?, ?, ?, 0, ?, ?, 1.0, 0, ?, 0, 'completed', ?, ?)`
+  )
+    .bind(date, toId, `${fromAcc.name} → ${toAcc.name}`, fromId, amount, feeAmount, amount, amount, (body.note || '').trim(), user.id)
+    .run();
+
+  return c.json({ id: res.meta.last_row_id }, 201);
+});
+
+// Account Reconciliation
+mobile.post('/reconcile', requireRole('admin', 'accounts'), async (c) => {
+  const user = c.get('user');
+  const body = await c.req.json<{
+    account_id: number;
+    actual_balance: number;
+    reason: string;
+    date?: string;
+  }>();
+
+  const accountId = Number(body.account_id);
+  const actualBalance = round2(body.actual_balance);
+  const reason = (body.reason || '').trim();
+  const date = body.date || new Date().toISOString().slice(0, 10);
+
+  if (!accountId || !reason) {
+    return c.json({ error: 'Account and reason are required' }, 400);
+  }
+
+  const acc = await c.env.DB.prepare('SELECT id, name, opening_balance FROM accounts WHERE id = ?')
+    .bind(accountId)
+    .first<{ id: number; name: string; opening_balance: number }>();
+  if (!acc) return c.json({ error: 'Account not found' }, 404);
+
+  const systemBalance = round2(acc.opening_balance);
+  const difference = round2(actualBalance - systemBalance);
+
+  await c.env.DB.prepare('UPDATE accounts SET opening_balance = ? WHERE id = ?')
+    .bind(actualBalance, accountId)
+    .run();
+
+  await c.env.DB.prepare(
+    `INSERT INTO account_reconciliations (account_id, date, system_balance, actual_balance, difference, reason, user_id)
+     VALUES (?, ?, ?, ?, ?, ?, ?)`
+  )
+    .bind(accountId, date, systemBalance, actualBalance, difference, reason, user.id)
+    .run();
+
+  return c.json({ ok: true, difference }, 201);
+});
+
+// ---------------- RECHARGE / MINUTE / INTERNET CARDS ----------------
+
+mobile.get('/cards', async (c) => {
+  const { results: cards } = await c.env.DB.prepare('SELECT * FROM recharge_cards ORDER BY operator ASC, face_value ASC').all();
+  const { results: txs } = await c.env.DB.prepare(
+    `SELECT ct.*, rc.operator, rc.card_type, rc.name as card_name, rc.face_value
+     FROM card_transactions ct
+     LEFT JOIN recharge_cards rc ON rc.id = ct.card_id
+     ORDER BY ct.date DESC, ct.id DESC LIMIT 150`
+  ).all();
+  return c.json({ cards, transactions: txs });
+});
+
+mobile.post('/cards', async (c) => {
+  const user = c.get('user');
+  const b = await c.req.json<{ operator: string; card_type: string; name: string; face_value: number; qty?: number; total_paid?: number; date?: string }>();
+  if (!b.operator || !b.name || !b.face_value) return c.json({ error: 'Operator, name, and face value required' }, 400);
+  const qty = Math.max(0, Math.floor(Number(b.qty || 0)));
+  const totalPaid = round2(b.total_paid || 0);
+  const avgCost = qty > 0 && totalPaid > 0 ? round2(totalPaid / qty) : 0;
+
+  const res = await c.env.DB.prepare(
+    'INSERT INTO recharge_cards (operator, card_type, name, face_value, stock_qty, avg_cost) VALUES (?, ?, ?, ?, ?, ?)'
+  )
+    .bind(b.operator.trim(), (b.card_type || 'Minute').trim(), b.name.trim(), round2(b.face_value), qty, avgCost)
+    .run();
+
+  const cardId = Number(res.meta.last_row_id);
+  if (qty > 0 && totalPaid > 0) {
+    const today = b.date || new Date().toISOString().slice(0, 10);
+    await c.env.DB.prepare('UPDATE accounts SET opening_balance = ROUND(opening_balance - ?, 2) WHERE id = 1').bind(totalPaid).run();
+    await c.env.DB.prepare(
+      `INSERT INTO card_transactions (card_id, date, tx_type, qty, unit_price, total_amount, profit_amount, account_id, paid_amount, due_amount, note, user_id)
+       VALUES (?, ?, 'buy', ?, ?, ?, 0, 1, ?, 0, 'Initial stock', ?)`
+    )
+      .bind(cardId, today, qty, avgCost, totalPaid, totalPaid, user.id)
+      .run();
+  }
+  return c.json({ id: cardId }, 201);
+});
+
+mobile.put('/cards/:id', async (c) => {
+  const id = Number(c.req.param('id'));
+  const b = await c.req.json<{ operator: string; card_type: string; name: string; face_value: number; qty?: number; total_paid?: number; date?: string }>();
+  const old = await c.env.DB.prepare('SELECT stock_qty, avg_cost FROM recharge_cards WHERE id = ?')
+    .bind(id)
+    .first<{ stock_qty: number; avg_cost: number }>();
+  if (!old) return c.json({ error: 'Card not found' }, 404);
+
+  const newQty = b.qty !== undefined ? Math.max(0, Math.floor(Number(b.qty))) : old.stock_qty;
+  const oldTotalCost = round2(old.stock_qty * old.avg_cost);
+  const newTotalCost = b.total_paid !== undefined ? round2(b.total_paid) : oldTotalCost;
+  const newAvg = newQty > 0 && newTotalCost > 0 ? round2(newTotalCost / newQty) : 0;
+  const costDiff = round2(newTotalCost - oldTotalCost);
+
+  if (costDiff !== 0) {
+    await c.env.DB.prepare('UPDATE accounts SET opening_balance = ROUND(opening_balance - ?, 2) WHERE id = 1')
+      .bind(costDiff)
+      .run();
+  }
+
+  await c.env.DB.prepare(
+    'UPDATE recharge_cards SET operator = ?, card_type = ?, name = ?, face_value = ?, stock_qty = ?, avg_cost = ? WHERE id = ?'
+  )
+    .bind(b.operator.trim(), (b.card_type || 'Minute').trim(), b.name.trim(), round2(b.face_value), newQty, newAvg, id)
+    .run();
+
+  if (newQty !== old.stock_qty || costDiff !== 0) {
+    const qtyDiff = newQty - old.stock_qty;
+    const today = b.date || new Date().toISOString().slice(0, 10);
+    await c.env.DB.prepare(
+      `INSERT INTO card_transactions (card_id, date, tx_type, qty, unit_price, total_amount, profit_amount, account_id, paid_amount, due_amount, note, user_id)
+       VALUES (?, ?, 'buy', ?, ?, ?, 0, 1, ?, 0, 'Card stock updated', ?)`
+    )
+      .bind(id, today, qtyDiff !== 0 ? qtyDiff : newQty, newAvg, costDiff !== 0 ? costDiff : newTotalCost, costDiff !== 0 ? costDiff : newTotalCost, user.id)
+      .run();
+  }
+  return c.json({ ok: true });
+});
+
+mobile.post('/cards/tx', async (c) => {
+  const user = c.get('user');
+  const b = await c.req.json<{
+    card_id: number;
+    tx_type: 'buy' | 'sell';
+    qty: number;
+    unit_price?: number;
+    total_amount?: number;
+    paid_amount?: number;
+    account_id?: number;
+    date?: string;
+    customer_name?: string;
+    note?: string;
+  }>();
+
+  const cardId = Number(b.card_id);
+  const qty = Math.floor(Number(b.qty || 0));
+  const accountId = Number(b.account_id || 1);
+  const date = b.date || new Date().toISOString().slice(0, 10);
+  if (!cardId || qty <= 0) return c.json({ error: 'Card and qty > 0 required' }, 400);
+
+  const card = await c.env.DB.prepare('SELECT * FROM recharge_cards WHERE id = ?')
+    .bind(cardId)
+    .first<{ id: number; face_value: number; stock_qty: number; avg_cost: number }>();
+  if (!card) return c.json({ error: 'Card not found' }, 404);
+
+  if (b.tx_type === 'buy') {
+    const totalPaid = round2(b.total_amount || 0);
+    if (totalPaid <= 0) return c.json({ error: 'Total cash paid > 0 required' }, 400);
+    const unitCost = round2(totalPaid / qty);
+    const oldQty = Math.max(0, Number(card.stock_qty || 0));
+    const oldAvg = Number(card.avg_cost || 0);
+    const newAvg = round2((oldQty * oldAvg + totalPaid) / (oldQty + qty));
+
+    await c.env.DB.prepare('UPDATE recharge_cards SET stock_qty = stock_qty + ?, avg_cost = ? WHERE id = ?')
+      .bind(qty, newAvg, cardId)
+      .run();
+    await c.env.DB.prepare('UPDATE accounts SET opening_balance = ROUND(opening_balance - ?, 2) WHERE id = ?')
+      .bind(totalPaid, accountId)
+      .run();
+
+    const res = await c.env.DB.prepare(
+      `INSERT INTO card_transactions (card_id, date, tx_type, qty, unit_price, total_amount, profit_amount, account_id, paid_amount, due_amount, note, user_id)
+       VALUES (?, ?, 'buy', ?, ?, ?, 0, ?, ?, 0, ?, ?)`
+    )
+      .bind(cardId, date, qty, unitCost, totalPaid, accountId, totalPaid, (b.note || '').trim(), user.id)
+      .run();
+    return c.json({ id: res.meta.last_row_id }, 201);
+  } else {
+    if (Number(card.stock_qty || 0) < qty) {
+      return c.json({ error: `Insufficient card stock (Available: ${card.stock_qty})` }, 400);
+    }
+    const unitPrice = round2(b.unit_price ?? card.face_value);
+    const totalAmt = round2(unitPrice * qty);
+    const paidAmt = b.paid_amount !== undefined ? round2(b.paid_amount) : totalAmt;
+    const dueAmt = round2(Math.max(0, totalAmt - paidAmt));
+    const profitAmt = round2((unitPrice - Number(card.avg_cost || 0)) * qty);
+
+    await c.env.DB.prepare('UPDATE recharge_cards SET stock_qty = stock_qty - ? WHERE id = ?').bind(qty, cardId).run();
+    if (paidAmt > 0) {
+      await c.env.DB.prepare('UPDATE accounts SET opening_balance = ROUND(opening_balance + ?, 2) WHERE id = ?')
+        .bind(paidAmt, accountId)
+        .run();
+    }
+
+    const res = await c.env.DB.prepare(
+      `INSERT INTO card_transactions (card_id, date, tx_type, qty, unit_price, total_amount, profit_amount, account_id, paid_amount, due_amount, customer_name, note, user_id)
+       VALUES (?, ?, 'sell', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    )
+      .bind(cardId, date, qty, unitPrice, totalAmt, profitAmt, accountId, paidAmt, dueAmt, (b.customer_name || '').trim(), (b.note || '').trim(), user.id)
+      .run();
+    return c.json({ id: res.meta.last_row_id, profit_amount: profitAmt }, 201);
+  }
+});
+
+mobile.put('/cards/tx/:id', async (c) => {
+  const id = Number(c.req.param('id'));
+  const old = await c.env.DB.prepare('SELECT * FROM card_transactions WHERE id = ?')
+    .bind(id)
+    .first<{ card_id: number; tx_type: 'buy' | 'sell'; qty: number; paid_amount: number; account_id: number }>();
+  if (!old) return c.json({ error: 'Card transaction not found' }, 404);
+
+  const b = await c.req.json<{ qty: number; unit_price: number; total_amount: number; paid_amount?: number; date: string; customer_name?: string; note?: string }>();
+  const qty = Math.floor(Number(b.qty || 0));
+  if (qty <= 0) return c.json({ error: 'Qty > 0 required' }, 400);
+
+  // Revert old stock & cash
+  if (old.tx_type === 'buy') {
+    await c.env.DB.prepare('UPDATE recharge_cards SET stock_qty = stock_qty - ? WHERE id = ?').bind(old.qty, old.card_id).run();
+    await c.env.DB.prepare('UPDATE accounts SET opening_balance = ROUND(opening_balance + ?, 2) WHERE id = ?').bind(old.paid_amount, old.account_id).run();
+  } else {
+    await c.env.DB.prepare('UPDATE recharge_cards SET stock_qty = stock_qty + ? WHERE id = ?').bind(old.qty, old.card_id).run();
+    await c.env.DB.prepare('UPDATE accounts SET opening_balance = ROUND(opening_balance - ?, 2) WHERE id = ?').bind(old.paid_amount, old.account_id).run();
+  }
+
+  const card = await c.env.DB.prepare('SELECT avg_cost FROM recharge_cards WHERE id = ?').bind(old.card_id).first<{ avg_cost: number }>();
+  const totalAmt = round2(b.total_amount);
+  const unitPrice = round2(b.unit_price || totalAmt / qty);
+  const paidAmt = b.paid_amount !== undefined ? round2(b.paid_amount) : totalAmt;
+  const dueAmt = old.tx_type === 'buy' ? 0 : round2(Math.max(0, totalAmt - paidAmt));
+  const profitAmt = old.tx_type === 'buy' ? 0 : round2((unitPrice - Number(card?.avg_cost || 0)) * qty);
+
+  // Apply new stock & cash
+  if (old.tx_type === 'buy') {
+    await c.env.DB.prepare('UPDATE recharge_cards SET stock_qty = stock_qty + ? WHERE id = ?').bind(qty, old.card_id).run();
+    await c.env.DB.prepare('UPDATE accounts SET opening_balance = ROUND(opening_balance - ?, 2) WHERE id = ?').bind(paidAmt, old.account_id).run();
+  } else {
+    await c.env.DB.prepare('UPDATE recharge_cards SET stock_qty = stock_qty - ? WHERE id = ?').bind(qty, old.card_id).run();
+    await c.env.DB.prepare('UPDATE accounts SET opening_balance = ROUND(opening_balance + ?, 2) WHERE id = ?').bind(paidAmt, old.account_id).run();
+  }
+
+  await c.env.DB.prepare(
+    `UPDATE card_transactions SET date = ?, qty = ?, unit_price = ?, total_amount = ?, profit_amount = ?, paid_amount = ?, due_amount = ?, customer_name = ?, note = ? WHERE id = ?`
+  )
+    .bind(b.date, qty, unitPrice, totalAmt, profitAmt, paidAmt, dueAmt, (b.customer_name || '').trim(), (b.note || '').trim(), id)
+    .run();
+
+  return c.json({ ok: true });
+});
+
+export default mobile;

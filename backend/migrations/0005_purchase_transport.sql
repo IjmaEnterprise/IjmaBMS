@@ -1,0 +1,1 @@
+ALTER TABLE purchases ADD COLUMN transport_cost REAL NOT NULL DEFAULT 0;

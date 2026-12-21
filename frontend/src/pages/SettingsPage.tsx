@@ -1,0 +1,903 @@
+import { useEffect, useState } from 'react';
+import { useTranslation } from 'react-i18next';
+import { Store, Percent, Wallet, Users, Tag } from 'lucide-react';
+import { api } from '../api';
+
+interface Account {
+  id: number;
+  name: string;
+  type: 'cash' | 'bank' | 'mfs';
+  opening_balance: number;
+  opening_date?: string | null;
+}
+
+interface UserRow {
+  id: number;
+  name: string;
+  username: string;
+  role: 'admin' | 'sales' | 'accounts';
+  is_active: number;
+}
+
+interface DiscountGroup {
+  id: number;
+  name: string;
+  percent: number;
+  spec1_pct: number;
+  spec2_pct: number;
+}
+
+interface Brand {
+  id: number;
+  name_en: string;
+}
+
+type Tab = 'shop' | 'pricing' | 'accounts' | 'catalog' | 'users';
+
+export default function SettingsPage() {
+  const { t } = useTranslation();
+  const [tab, setTab] = useState<Tab>('shop');
+  const [settings, setSettings] = useState<Record<string, string>>({});
+  const [accounts, setAccounts] = useState<Account[]>([]);
+  const [users, setUsers] = useState<UserRow[]>([]);
+  const [groups, setGroups] = useState<DiscountGroup[]>([]);
+  const [brands, setBrands] = useState<Brand[]>([]);
+  const [saved, setSaved] = useState(false);
+
+  const [newAcc, setNewAcc] = useState({ name: '', type: 'bank' as const, opening_balance: '0' });
+  const [newGroup, setNewGroup] = useState({ name: '', percent: '0', spec1_pct: '0', spec2_pct: '0' });
+  const [editingGroup, setEditingGroup] = useState<DiscountGroup | null>(null);
+  const [newBrand, setNewBrand] = useState('');
+  const [editingBrand, setEditingBrand] = useState<Brand | null>(null);
+  const [editingAcc, setEditingAcc] = useState<Account | null>(null);
+  const [restoring, setRestoring] = useState(false);
+  const [restoreMsg, setRestoreMsg] = useState('');
+  const [newUser, setNewUser] = useState({
+    name: '',
+    username: '',
+    password: '',
+    role: 'sales' as 'admin' | 'sales' | 'accounts',
+  });
+
+  const loadAll = () => {
+    api<{ settings: Record<string, string> }>('/api/settings').then((r) => setSettings(r.settings));
+    api<{ accounts: Account[] }>('/api/settings/accounts').then((r) => setAccounts(r.accounts));
+    api<{ users: UserRow[] }>('/api/users').then((r) => setUsers(r.users));
+    api<{ items: DiscountGroup[] }>('/api/catalog/discount-groups').then((r) => setGroups(r.items));
+    api<{ items: Brand[] }>('/api/catalog/brands').then((r) => setBrands(r.items));
+  };
+
+  useEffect(() => {
+    loadAll();
+  }, []);
+
+  const saveShopSettings = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await api('/api/settings', { method: 'PUT', body: JSON.stringify(settings) });
+    setSaved(true);
+    setTimeout(() => setSaved(false), 2000);
+  };
+
+  const addAccount = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await api('/api/settings/accounts', {
+      method: 'POST',
+      body: JSON.stringify({
+        name: newAcc.name,
+        type: newAcc.type,
+        opening_balance: Number(newAcc.opening_balance),
+      }),
+    });
+    setNewAcc({ name: '', type: 'bank', opening_balance: '0' });
+    loadAll();
+  };
+
+  const addUser = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await api('/api/users', { method: 'POST', body: JSON.stringify(newUser) });
+    setNewUser({ name: '', username: '', password: '', role: 'sales' });
+    loadAll();
+  };
+
+  const addGroup = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await api('/api/catalog/discount-groups', {
+      method: 'POST',
+      body: JSON.stringify({
+        name: newGroup.name,
+        percent: Number(newGroup.percent),
+        spec1_pct: Number(newGroup.spec1_pct),
+        spec2_pct: Number(newGroup.spec2_pct),
+      }),
+    });
+    setNewGroup({ name: '', percent: '0', spec1_pct: '0', spec2_pct: '0' });
+    loadAll();
+  };
+
+  const saveGroupEdit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingGroup) return;
+    await api(`/api/catalog/discount-groups/${editingGroup.id}`, {
+      method: 'PATCH',
+      body: JSON.stringify({
+        name: editingGroup.name,
+        percent: Number(editingGroup.percent),
+        spec1_pct: Number(editingGroup.spec1_pct),
+        spec2_pct: Number(editingGroup.spec2_pct),
+      }),
+    });
+    setEditingGroup(null);
+    loadAll();
+  };
+
+  const addBrand = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await api('/api/catalog/brands', {
+      method: 'POST',
+      body: JSON.stringify({ name_en: newBrand }),
+    });
+    setNewBrand('');
+    loadAll();
+  };
+
+  const saveBrandEdit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingBrand) return;
+    await api(`/api/catalog/brands/${editingBrand.id}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ name_en: editingBrand.name_en }),
+    });
+    setEditingBrand(null);
+    loadAll();
+  };
+
+  const deleteBrand = async (b: Brand) => {
+    if (!confirm(`Remove company "${b.name_en}"? Products using it will have no company assigned.`)) return;
+    await api(`/api/catalog/brands/${b.id}`, { method: 'DELETE' });
+    loadAll();
+  };
+
+  const tabs: Array<{ id: Tab; label: string; icon: typeof Store }> = [
+    { id: 'shop', label: 'Shop & Print Memo', icon: Store },
+    { id: 'pricing', label: 'Pricing & Memo No.', icon: Percent },
+    { id: 'accounts', label: 'Payment Accounts', icon: Wallet },
+    { id: 'catalog', label: 'Discount Groups & Brands', icon: Tag },
+    { id: 'users', label: 'Users & Roles', icon: Users },
+  ];
+
+  return (
+    <div className="space-y-6 max-w-5xl">
+      <div>
+        <h1 className="text-2xl font-bold text-slate-900">{t('settings')}</h1>
+        <p className="text-sm text-slate-500">Manage shop details, pricing rules, payment accounts, discount groups, and team access</p>
+      </div>
+
+      {/* Section Tabs */}
+      <div className="flex flex-wrap gap-2 border-b border-slate-200 pb-3">
+        {tabs.map((item) => {
+          const Icon = item.icon;
+          const active = tab === item.id;
+          return (
+            <button
+              key={item.id}
+              type="button"
+              onClick={() => setTab(item.id)}
+              className={`flex items-center gap-2 px-3.5 py-2 rounded-lg text-sm font-medium transition-colors ${
+                active
+                  ? 'bg-slate-900 text-white'
+                  : 'bg-white border border-slate-200 text-slate-600 hover:bg-slate-50'
+              }`}
+            >
+              <Icon className="w-4 h-4" />
+              <span>{item.label}</span>
+            </button>
+          );
+        })}
+      </div>
+
+      {/* 1. Shop & Print Memo */}
+      {tab === 'shop' && (
+        <form onSubmit={saveShopSettings} className="bg-white rounded-xl border border-slate-200 p-6 space-y-5">
+          <div>
+            <h2 className="text-lg font-semibold text-slate-800">{t('shopSettings')}</h2>
+            <p className="text-xs text-slate-500">Appears on your A4 / A5 printed invoices and delivery challans</p>
+          </div>
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            <div>
+              <label className="block text-xs font-medium text-slate-600 mb-1">{t('shopNameEn')}</label>
+              <input
+                type="text"
+                value={settings.shop_name_en || ''}
+                onChange={(e) => setSettings({ ...settings, shop_name_en: e.target.value })}
+                className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-600 mb-1">{t('shopNameBn')}</label>
+              <input
+                type="text"
+                value={settings.shop_name_bn || ''}
+                onChange={(e) => setSettings({ ...settings, shop_name_bn: e.target.value })}
+                className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-600 mb-1">{t('shopAddress')}</label>
+              <input
+                type="text"
+                value={settings.shop_address || ''}
+                onChange={(e) => setSettings({ ...settings, shop_address: e.target.value })}
+                className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-600 mb-1">{t('shopPhone')}</label>
+              <input
+                type="text"
+                value={settings.shop_phone || ''}
+                onChange={(e) => setSettings({ ...settings, shop_phone: e.target.value })}
+                className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-600 mb-1">{t('printPaperSize')}</label>
+              <select
+                value={settings.print_paper_size || 'A4'}
+                onChange={(e) => setSettings({ ...settings, print_paper_size: e.target.value })}
+                className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm"
+              >
+                <option value="A4">A4 (Full Page)</option>
+                <option value="A5">A5 (Half Page)</option>
+              </select>
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-600 mb-1">{t('printHeaderNote')}</label>
+              <input
+                type="text"
+                placeholder="e.g. Wholesale & Retail Lighting"
+                value={settings.print_header_note || ''}
+                onChange={(e) => setSettings({ ...settings, print_header_note: e.target.value })}
+                className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm"
+              />
+            </div>
+            <div className="md:col-span-2">
+              <label className="block text-xs font-medium text-slate-600 mb-1">{t('printFooterNote')}</label>
+              <input
+                type="text"
+                placeholder="e.g. Thank you for your business!"
+                value={settings.print_footer_note || ''}
+                onChange={(e) => setSettings({ ...settings, print_footer_note: e.target.value })}
+                className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm"
+              />
+            </div>
+          </div>
+          <div className="flex items-center gap-3">
+            <button
+              type="submit"
+              className="px-4 py-2 rounded-lg bg-amber-500 hover:bg-amber-600 text-slate-950 font-semibold text-sm"
+            >
+              {t('saveSettings')}
+            </button>
+            <button
+              type="button"
+              onClick={async () => {
+                const data = await api<Record<string, unknown>>('/api/settings/backup');
+                const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+                const url = URL.createObjectURL(blob);
+                const a = document.createElement('a');
+                a.href = url;
+                a.download = `ijma_bms_backup_${new Date().toISOString().slice(0, 10)}.json`;
+                a.click();
+                URL.revokeObjectURL(url);
+              }}
+              className="px-4 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 text-white font-semibold text-sm"
+            >
+              Download Full DB Backup (.json)
+            </button>
+            <label className="px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-semibold text-sm cursor-pointer">
+              Restore DB Backup (.json)
+              <input
+                type="file"
+                accept=".json"
+                className="hidden"
+                onChange={async (e) => {
+                  const file = e.target.files?.[0];
+                  e.target.value = '';
+                  if (!file) return;
+                  if (!confirm('Restore database from this backup file? Current data will be replaced.')) return;
+                  setRestoring(true);
+                  setRestoreMsg('');
+                  try {
+                    const text = await file.text();
+                    const json = JSON.parse(text);
+                    const res = await api<{ restored_rows: number }>('/api/settings/restore', {
+                      method: 'POST',
+                      body: JSON.stringify({ tables: json.tables }),
+                    });
+                    setRestoreMsg(`Database restored successfully! (${res.restored_rows} rows restored)`);
+                    loadAll();
+                  } catch (err) {
+                    alert(err instanceof Error ? err.message : 'Restore failed');
+                  } finally {
+                    setRestoring(false);
+                  }
+                }}
+              />
+            </label>
+            {saved && <span className="text-sm text-emerald-600 font-medium">{t('saved')}</span>}
+          </div>
+        </form>
+      )}
+
+      {/* 2. Pricing & Memo Numbering */}
+      {tab === 'pricing' && (
+        <form onSubmit={saveShopSettings} className="bg-white rounded-xl border border-slate-200 p-6 space-y-5">
+          <div>
+            <h2 className="text-lg font-semibold text-slate-800">Pricing & Auto Memo Numbering</h2>
+            <p className="text-xs text-slate-500">Configure default profit margin for purchases and sales memo number series</p>
+          </div>
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            <div>
+              <label className="block text-xs font-medium text-slate-600 mb-1">Default Minimum Margin (%)</label>
+              <input
+                type="number"
+                step="0.5"
+                value={settings.default_margin_pct || '10'}
+                onChange={(e) => setSettings({ ...settings, default_margin_pct: e.target.value })}
+                className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm"
+              />
+              <p className="text-[11px] text-slate-400 mt-1">
+                Auto-calculates Selling Price in Purchases: Landed Cost × (1 + Margin%)
+              </p>
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-600 mb-1">Sales Memo Series Prefix</label>
+              <input
+                type="number"
+                value={settings.memo_series_prefix || '1'}
+                onChange={(e) => setSettings({ ...settings, memo_series_prefix: e.target.value })}
+                className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm"
+              />
+              <p className="text-[11px] text-slate-400 mt-1">
+                1 → 101, 102, 103… | 2 → 201, 202, 203…
+              </p>
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-600 mb-1">Goj per Coil (Cable)</label>
+              <input
+                type="number"
+                step="any"
+                value={settings.cable_goj_per_coil || '108'}
+                onChange={(e) => setSettings({ ...settings, cable_goj_per_coil: e.target.value })}
+                className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm"
+              />
+              <div className="flex items-center justify-between mt-1">
+                <p className="text-[11px] text-slate-400">
+                  1 Coil = 100m = 109.3613 Goj (enter any value, e.g. 107 or 108)
+                </p>
+                <button
+                  type="button"
+                  onClick={() => setSettings({ ...settings, cable_goj_per_coil: '109.3613' })}
+                  className="text-[11px] font-medium text-blue-600 hover:underline"
+                >
+                  Use Exact (109.3613)
+                </button>
+              </div>
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-600 mb-1">Flexiload Commission (৳ per 1,000)</label>
+              <input
+                type="number"
+                step="0.01"
+                value={settings.flexiload_comm_per_1000 ?? '30'}
+                onChange={(e) => setSettings({ ...settings, flexiload_comm_per_1000: e.target.value })}
+                className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-600 mb-1">Recharge Card Commission (৳ per 1,000)</label>
+              <input
+                type="number"
+                step="0.01"
+                value={settings.card_comm_per_1000 ?? '25'}
+                onChange={(e) => setSettings({ ...settings, card_comm_per_1000: e.target.value })}
+                className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-600 mb-1">bKash / Nagad / Rocket Comm (৳ per 1,000)</label>
+              <input
+                type="number"
+                step="0.01"
+                value={settings.mfs_comm_per_1000 ?? '0'}
+                onChange={(e) => setSettings({ ...settings, mfs_comm_per_1000: e.target.value })}
+                className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm"
+              />
+            </div>
+          </div>
+          <div className="flex items-center gap-3">
+            <button
+              type="submit"
+              className="px-4 py-2 rounded-lg bg-amber-500 hover:bg-amber-600 text-slate-950 font-semibold text-sm"
+            >
+              {t('saveSettings')}
+            </button>
+            <button
+              type="button"
+              onClick={async () => {
+                const data = await api<Record<string, unknown>>('/api/settings/backup');
+                const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+                const url = URL.createObjectURL(blob);
+                const a = document.createElement('a');
+                a.href = url;
+                a.download = `ijma_bms_backup_${new Date().toISOString().slice(0, 10)}.json`;
+                a.click();
+                URL.revokeObjectURL(url);
+              }}
+              className="px-4 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 text-white font-semibold text-sm"
+            >
+              Download Full DB Backup (.json)
+            </button>
+            <label className="px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-semibold text-sm cursor-pointer">
+              Restore DB Backup (.json)
+              <input
+                type="file"
+                accept=".json"
+                className="hidden"
+                onChange={async (e) => {
+                  const file = e.target.files?.[0];
+                  e.target.value = '';
+                  if (!file) return;
+                  if (!confirm('Restore database from this backup file? Current data will be replaced.')) return;
+                  setRestoring(true);
+                  setRestoreMsg('');
+                  try {
+                    const text = await file.text();
+                    const json = JSON.parse(text);
+                    const res = await api<{ restored_rows: number }>('/api/settings/restore', {
+                      method: 'POST',
+                      body: JSON.stringify({ tables: json.tables }),
+                    });
+                    setRestoreMsg(`Database restored successfully! (${res.restored_rows} rows restored)`);
+                    loadAll();
+                  } catch (err) {
+                    alert(err instanceof Error ? err.message : 'Restore failed');
+                  } finally {
+                    setRestoring(false);
+                  }
+                }}
+              />
+            </label>
+            {saved && <span className="text-sm text-emerald-600 font-medium">{t('saved')}</span>}
+          </div>
+        </form>
+      )}
+
+      {/* 3. Payment Accounts */}
+      {tab === 'accounts' && (
+        <div className="bg-white rounded-xl border border-slate-200 p-6 space-y-5">
+          <div>
+            <h2 className="text-lg font-semibold text-slate-800">{t('accounts')}</h2>
+            <p className="text-xs text-slate-500">Cash, Bank, bKash, Nagad, Rocket, and Mobile Flexiload (GP, BL, Airtel)</p>
+          </div>
+          <div className="divide-y divide-slate-100">
+            {accounts.map((acc) =>
+              editingAcc?.id === acc.id ? (
+                <form
+                  key={acc.id}
+                  onSubmit={async (e) => {
+                    e.preventDefault();
+                    await api(`/api/settings/accounts/${acc.id}`, {
+                      method: 'PATCH',
+                      body: JSON.stringify({
+                        name: editingAcc.name,
+                        opening_balance: Number(editingAcc.opening_balance || 0),
+                        opening_date: editingAcc.opening_date || new Date().toISOString().slice(0, 10),
+                      }),
+                    });
+                    setEditingAcc(null);
+                    loadAll();
+                  }}
+                  className="py-2.5 flex flex-wrap items-center gap-2"
+                >
+                  <input
+                    type="text"
+                    required
+                    value={editingAcc.name}
+                    onChange={(e) => setEditingAcc({ ...editingAcc, name: e.target.value })}
+                    className="px-2.5 py-1 rounded border border-slate-300 text-sm"
+                  />
+                  <input
+                    type="number"
+                    step="0.01"
+                    required
+                    value={editingAcc.opening_balance}
+                    onChange={(e) => setEditingAcc({ ...editingAcc, opening_balance: Number(e.target.value) })}
+                    className="w-32 px-2.5 py-1 rounded border border-slate-300 text-sm"
+                  />
+                  <input
+                    type="date"
+                    value={editingAcc.opening_date || new Date().toISOString().slice(0, 10)}
+                    onChange={(e) => setEditingAcc({ ...editingAcc, opening_date: e.target.value })}
+                    className="px-2.5 py-1 rounded border border-slate-300 text-sm"
+                  />
+                  <button type="submit" className="px-3 py-1 rounded bg-slate-900 text-white text-xs font-medium">Save</button>
+                  <button type="button" onClick={() => setEditingAcc(null)} className="px-2 py-1 text-xs text-slate-600">Cancel</button>
+                </form>
+              ) : (
+                <div key={acc.id} className="py-2.5 flex items-center justify-between text-sm">
+                  <div>
+                    <span className="font-medium text-slate-800">{acc.name}</span>
+                    <span className="ml-2 px-2 py-0.5 rounded bg-slate-100 text-slate-600 text-xs uppercase">
+                      {acc.type}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-3">
+                    {acc.opening_date && <span className="text-xs text-slate-400">as of {acc.opening_date}</span>}
+                    <span className="font-semibold text-slate-700">৳ {Number(acc.opening_balance || 0).toFixed(2)}</span>
+                    <button
+                      type="button"
+                      onClick={() => setEditingAcc({ ...acc })}
+                      className="px-2.5 py-1 rounded border border-slate-200 text-xs font-medium text-slate-600 hover:bg-slate-50"
+                    >
+                      Edit
+                    </button>
+                  </div>
+                </div>
+              )
+            )}
+          </div>
+          <form onSubmit={addAccount} className="grid grid-cols-1 sm:grid-cols-4 gap-3 pt-2 items-end">
+            <div>
+              <label className="block text-xs font-medium text-slate-600 mb-1">{t('accountName')} *</label>
+              <input
+                type="text"
+                required
+                placeholder="e.g. bKash Personal, GP Flexiload"
+                value={newAcc.name}
+                onChange={(e) => setNewAcc({ ...newAcc, name: e.target.value })}
+                className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-600 mb-1">{t('accountType')} *</label>
+              <select
+                value={newAcc.type}
+                onChange={(e) => setNewAcc({ ...newAcc, type: e.target.value as 'bank' })}
+                className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm"
+              >
+                <option value="cash">Cash</option>
+                <option value="bank">Bank</option>
+                <option value="mfs">MFS / Flexiload</option>
+              </select>
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-600 mb-1">{t('openingBalance')} (৳)</label>
+              <input
+                type="number"
+                value={newAcc.opening_balance}
+                onChange={(e) => setNewAcc({ ...newAcc, opening_balance: e.target.value })}
+                className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm"
+              />
+            </div>
+            <button
+              type="submit"
+              className="px-4 py-2 rounded-lg bg-slate-900 text-white text-sm font-medium hover:bg-slate-800"
+            >
+              {t('addAccount')}
+            </button>
+          </form>
+        </div>
+      )}
+
+      {/* 4. Discount Groups & Brands */}
+      {tab === 'catalog' && (
+        <div className="space-y-6">
+          <div className="bg-white rounded-xl border border-slate-200 p-6 space-y-4">
+            <div>
+              <h2 className="text-lg font-semibold text-slate-800">Discount Groups (Auto %)</h2>
+              <p className="text-xs text-slate-500">Assign Basic %, Spec 1 %, and Spec 2 % per product group</p>
+            </div>
+            <div className="divide-y divide-slate-100">
+              {groups.map((g) =>
+                editingGroup?.id === g.id ? (
+                  <form key={g.id} onSubmit={saveGroupEdit} className="py-3 grid grid-cols-1 sm:grid-cols-5 gap-2 items-end">
+                    <div>
+                      <label className="block text-xs font-medium text-slate-600 mb-1">Group Name</label>
+                      <input
+                        type="text"
+                        required
+                        value={editingGroup.name}
+                        onChange={(e) => setEditingGroup({ ...editingGroup, name: e.target.value })}
+                        className="w-full px-2.5 py-1.5 rounded border border-slate-300 text-sm"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-slate-600 mb-1">Basic %</label>
+                      <input
+                        type="number"
+                        step="0.1"
+                        required
+                        value={editingGroup.percent}
+                        onChange={(e) => setEditingGroup({ ...editingGroup, percent: Number(e.target.value) })}
+                        className="w-full px-2.5 py-1.5 rounded border border-slate-300 text-sm"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-slate-600 mb-1">Spec 1 %</label>
+                      <input
+                        type="number"
+                        step="0.1"
+                        value={editingGroup.spec1_pct ?? 0}
+                        onChange={(e) => setEditingGroup({ ...editingGroup, spec1_pct: Number(e.target.value) })}
+                        className="w-full px-2.5 py-1.5 rounded border border-slate-300 text-sm"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-slate-600 mb-1">Spec 2 %</label>
+                      <input
+                        type="number"
+                        step="0.1"
+                        value={editingGroup.spec2_pct ?? 0}
+                        onChange={(e) => setEditingGroup({ ...editingGroup, spec2_pct: Number(e.target.value) })}
+                        className="w-full px-2.5 py-1.5 rounded border border-slate-300 text-sm"
+                      />
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <button type="submit" className="px-3 py-1.5 rounded bg-slate-900 text-white text-xs font-medium">
+                        Save
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setEditingGroup(null)}
+                        className="px-2 py-1.5 text-xs text-slate-600"
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  </form>
+                ) : (
+                  <div key={g.id} className="py-2.5 flex items-center justify-between text-sm">
+                    <span className="font-medium text-slate-800">{g.name}</span>
+                    <div className="flex items-center gap-2">
+                      <span className="px-2 py-0.5 rounded bg-emerald-50 text-emerald-700 font-semibold text-xs">
+                        Basic {g.percent}%
+                      </span>
+                      {(g.spec1_pct ?? 0) > 0 && (
+                        <span className="px-2 py-0.5 rounded bg-blue-50 text-blue-700 font-semibold text-xs">
+                          Spec 1: {g.spec1_pct}%
+                        </span>
+                      )}
+                      {(g.spec2_pct ?? 0) > 0 && (
+                        <span className="px-2 py-0.5 rounded bg-purple-50 text-purple-700 font-semibold text-xs">
+                          Spec 2: {g.spec2_pct}%
+                        </span>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => setEditingGroup(g)}
+                        className="px-2.5 py-1 rounded border border-slate-200 text-xs font-medium text-slate-600 hover:bg-slate-50"
+                      >
+                        Edit
+                      </button>
+                    </div>
+                  </div>
+                )
+              )}
+            </div>
+            <form onSubmit={addGroup} className="grid grid-cols-1 sm:grid-cols-5 gap-3 pt-2 items-end">
+              <div>
+                <label className="block text-xs font-medium text-slate-600 mb-1">Group Name *</label>
+                <input
+                  type="text"
+                  required
+                  placeholder="e.g. GLS Bulb"
+                  value={newGroup.name}
+                  onChange={(e) => setNewGroup({ ...newGroup, name: e.target.value })}
+                  className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-600 mb-1">Basic % *</label>
+                <input
+                  type="number"
+                  step="0.1"
+                  required
+                  value={newGroup.percent}
+                  onChange={(e) => setNewGroup({ ...newGroup, percent: e.target.value })}
+                  className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-600 mb-1">Spec 1 %</label>
+                <input
+                  type="number"
+                  step="0.1"
+                  value={newGroup.spec1_pct}
+                  onChange={(e) => setNewGroup({ ...newGroup, spec1_pct: e.target.value })}
+                  className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-600 mb-1">Spec 2 %</label>
+                <input
+                  type="number"
+                  step="0.1"
+                  value={newGroup.spec2_pct}
+                  onChange={(e) => setNewGroup({ ...newGroup, spec2_pct: e.target.value })}
+                  className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm"
+                />
+              </div>
+              <button
+                type="submit"
+                className="px-4 py-2 rounded-lg bg-slate-900 text-white text-sm font-medium hover:bg-slate-800"
+              >
+                Add Group
+              </button>
+            </form>
+          </div>
+
+          <div className="bg-white rounded-xl border border-slate-200 p-6 space-y-4">
+            <h2 className="text-lg font-semibold text-slate-800">Product Companies / Brands</h2>
+            <div className="divide-y divide-slate-100">
+              {brands.map((b) =>
+                editingBrand?.id === b.id ? (
+                  <form key={b.id} onSubmit={saveBrandEdit} className="py-2 flex items-center gap-2">
+                    <input
+                      type="text"
+                      required
+                      value={editingBrand.name_en}
+                      onChange={(e) => setEditingBrand({ ...editingBrand, name_en: e.target.value })}
+                      className="flex-1 max-w-xs px-2.5 py-1 rounded border border-slate-300 text-sm"
+                    />
+                    <button type="submit" className="px-3 py-1 rounded bg-slate-900 text-white text-xs font-medium">
+                      Save
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setEditingBrand(null)}
+                      className="px-2 py-1 text-xs text-slate-600"
+                    >
+                      Cancel
+                    </button>
+                  </form>
+                ) : (
+                  <div key={b.id} className="py-2 flex items-center justify-between text-sm">
+                    <span className="font-medium text-slate-800">{b.name_en}</span>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setEditingBrand(b)}
+                        className="px-2.5 py-1 rounded border border-slate-200 text-xs font-medium text-slate-600 hover:bg-slate-50"
+                      >
+                        Edit
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => deleteBrand(b)}
+                        className="px-2.5 py-1 rounded border border-red-200 text-xs font-medium text-red-600 hover:bg-red-50"
+                      >
+                        Remove
+                      </button>
+                    </div>
+                  </div>
+                )
+              )}
+            </div>
+            <form onSubmit={addBrand} className="flex gap-3 pt-2 max-w-md items-end">
+              <div className="flex-1">
+                <label className="block text-xs font-medium text-slate-600 mb-1">Company / Brand Name *</label>
+                <input
+                  type="text"
+                  required
+                  placeholder="e.g. Bright/SSG, Walton"
+                  value={newBrand}
+                  onChange={(e) => setNewBrand(e.target.value)}
+                  className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm"
+                />
+              </div>
+              <button
+                type="submit"
+                className="px-4 py-2 rounded-lg bg-slate-900 text-white text-sm font-medium hover:bg-slate-800"
+              >
+                Add Company
+              </button>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* 5. Users & Roles */}
+      {tab === 'users' && (
+        <div className="bg-white rounded-xl border border-slate-200 p-6 space-y-5">
+          <div>
+            <h2 className="text-lg font-semibold text-slate-800">{t('users')}</h2>
+            <p className="text-xs text-slate-500">Admin (full access) · Sales (orders & collections, no cost/profit) · Accounts (cash, expenses, due)</p>
+          </div>
+          <div className="divide-y divide-slate-100">
+            {users.map((u) => (
+              <div key={u.id} className="py-2.5 flex items-center justify-between text-sm">
+                <div>
+                  <span className="font-medium text-slate-800">{u.name}</span>
+                  <span className="ml-2 text-slate-500">@{u.username}</span>
+                </div>
+                <span className="px-2 py-0.5 rounded bg-amber-50 text-amber-700 text-xs font-medium capitalize">
+                  {u.role}
+                </span>
+              </div>
+            ))}
+          </div>
+          <form onSubmit={addUser} className="grid grid-cols-1 sm:grid-cols-5 gap-3 pt-2 items-end">
+            <div>
+              <label className="block text-xs font-medium text-slate-600 mb-1">{t('name')} *</label>
+              <input
+                type="text"
+                required
+                value={newUser.name}
+                onChange={(e) => setNewUser({ ...newUser, name: e.target.value })}
+                className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-600 mb-1">{t('username')} *</label>
+              <input
+                type="text"
+                required
+                value={newUser.username}
+                onChange={(e) => setNewUser({ ...newUser, username: e.target.value })}
+                className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-600 mb-1">{t('password')} *</label>
+              <input
+                type="password"
+                required
+                value={newUser.password}
+                onChange={(e) => setNewUser({ ...newUser, password: e.target.value })}
+                className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-600 mb-1">{t('role')} *</label>
+              <select
+                value={newUser.role}
+                onChange={(e) =>
+                  setNewUser({ ...newUser, role: e.target.value as 'admin' | 'sales' | 'accounts' })
+                }
+                className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm"
+              >
+                <option value="sales">Sales</option>
+                <option value="accounts">Accounts</option>
+                <option value="admin">Admin</option>
+              </select>
+            </div>
+            <button
+              type="submit"
+              className="px-4 py-2 rounded-lg bg-slate-900 text-white text-sm font-medium hover:bg-slate-800"
+            >
+              {t('addUser')}
+            </button>
+          </form>
+        </div>
+      )}
+
+      {restoreMsg && (
+        <div className="fixed bottom-4 right-4 bg-emerald-600 text-white px-5 py-3 rounded-xl shadow-lg text-sm font-medium z-50 flex items-center gap-3">
+          <span>✓ {restoreMsg}</span>
+          <button type="button" onClick={() => setRestoreMsg('')} className="text-emerald-100 hover:text-white">✕</button>
+        </div>
+      )}
+
+      {restoring && (
+        <div className="fixed inset-0 bg-black/60 z-50 flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl shadow-2xl p-6 max-w-sm w-full text-center space-y-3">
+            <div className="w-10 h-10 border-4 border-slate-900 border-t-transparent rounded-full animate-spin mx-auto" />
+            <div className="font-semibold text-slate-900">Restoring Database...</div>
+            <div className="text-xs text-slate-500">Please wait and do not close or refresh this page.</div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

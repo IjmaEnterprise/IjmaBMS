@@ -1,0 +1,2 @@
+ALTER TABLE discount_groups ADD COLUMN spec1_pct REAL NOT NULL DEFAULT 0;
+ALTER TABLE discount_groups ADD COLUMN spec2_pct REAL NOT NULL DEFAULT 0;

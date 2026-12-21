@@ -1,0 +1,59 @@
+import { Hono } from 'hono';
+import bcrypt from 'bcryptjs';
+import { authMiddleware, requireRole } from '../middleware/auth';
+import type { AppVariables, Env, Role } from '../types';
+
+const users = new Hono<{ Bindings: Env; Variables: AppVariables }>();
+
+users.use('*', authMiddleware, requireRole('admin'));
+
+users.get('/', async (c) => {
+  const { results } = await c.env.DB.prepare(
+    'SELECT id, name, username, role, lang, is_active, created_at FROM users ORDER BY id ASC'
+  ).all();
+  return c.json({ users: results });
+});
+
+users.post('/', async (c) => {
+  const { name, username, password, role } = await c.req.json<{
+    name: string;
+    username: string;
+    password: string;
+    role: Role;
+  }>();
+
+  if (!name || !username || !password || !['admin', 'sales', 'accounts'].includes(role)) {
+    return c.json({ error: 'Name, username, password, and valid role are required' }, 400);
+  }
+
+  const hash = await bcrypt.hash(password, 10);
+  try {
+    const res = await c.env.DB.prepare(
+      'INSERT INTO users (name, username, password_hash, role) VALUES (?, ?, ?, ?)'
+    )
+      .bind(name.trim(), username.trim().toLowerCase(), hash, role)
+      .run();
+    return c.json({ id: res.meta.last_row_id }, 201);
+  } catch {
+    return c.json({ error: 'Username already exists' }, 409);
+  }
+});
+
+users.patch('/:id', async (c) => {
+  const id = Number(c.req.param('id'));
+  const { role, is_active } = await c.req.json<{ role?: Role; is_active?: number }>();
+
+  if (role && !['admin', 'sales', 'accounts'].includes(role)) {
+    return c.json({ error: 'Invalid role' }, 400);
+  }
+
+  await c.env.DB.prepare(
+    'UPDATE users SET role = COALESCE(?, role), is_active = COALESCE(?, is_active) WHERE id = ?'
+  )
+    .bind(role ?? null, is_active ?? null, id)
+    .run();
+
+  return c.json({ ok: true });
+});
+
+export default users;
