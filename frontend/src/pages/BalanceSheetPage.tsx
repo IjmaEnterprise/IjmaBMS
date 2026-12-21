@@ -1,7 +1,50 @@
 import { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { Landmark, Trash2, Printer, Edit2, Truck, ArrowRight } from 'lucide-react';
+import { Landmark, Trash2, Printer, Edit2, Truck, ArrowRight, Calculator } from 'lucide-react';
 import { api } from '../api';
+
+interface CashBreakdown {
+  capital_in: number;
+  sales_cash_in: number;
+  customer_due_in: number;
+  purchase_return_in: number;
+  mobile_cash_in: number;
+  card_cash_in: number;
+  purchases_paid_out: number;
+  supplier_due_out: number;
+  operating_expenses_out: number;
+  fixed_assets_out: number;
+  security_deposit_out: number;
+  owner_drawings_out: number;
+  sale_return_out: number;
+  mobile_cash_out: number;
+  card_cash_out: number;
+  reconciliation_adj: number;
+  total_in: number;
+  total_out: number;
+  net_cash: number;
+}
+
+interface CashSummary {
+  date: string;
+  opening_cash: number;
+  closing_cash: number;
+  day_net_cash: number;
+  opening_mfs: number;
+  closing_mfs: number;
+  opening_total_liquid: number;
+  closing_total_liquid: number;
+  accounts: Array<{
+    id: number;
+    name: string;
+    type: string;
+    opening_balance: number;
+    day_change: number;
+    closing_balance: number;
+  }>;
+  opening_breakdown: CashBreakdown;
+  closing_breakdown: CashBreakdown;
+}
 
 interface SupplierPayRow {
   id: number;
@@ -30,6 +73,8 @@ interface CapitalRow {
 interface BalanceSheet {
   assets: {
     cash_and_mfs: number;
+    cash_and_bank?: number;
+    mfs_wallets?: number;
     stock_value: number;
     customer_due: number;
     fixed_assets: number;
@@ -67,6 +112,9 @@ export default function BalanceSheetPage() {
   const [editingCap, setEditingCap] = useState<CapitalRow | null>(null);
   const [supFilter, setSupFilter] = useState<'all' | 'due' | 'paid'>('all');
   const [supSearch, setSupSearch] = useState('');
+  const [cashDate, setCashDate] = useState(new Date().toISOString().slice(0, 10));
+  const [cashSummary, setCashSummary] = useState<CashSummary | null>(null);
+  const [cashViewMode, setCashViewMode] = useState<'opening' | 'closing'>('closing');
 
   const [form, setForm] = useState({
     date: new Date().toISOString().slice(0, 10),
@@ -75,6 +123,11 @@ export default function BalanceSheetPage() {
     account_id: '1',
     note: '',
   });
+
+  const loadCashSummary = async (d = cashDate) => {
+    const res = await api<CashSummary>(`/api/accounting/cash-summary?date=${d}`);
+    setCashSummary(res);
+  };
 
   const loadAll = async () => {
     const [capRes, bsRes, accRes] = await Promise.all([
@@ -86,11 +139,22 @@ export default function BalanceSheetPage() {
     setCapTotal(capRes.total || 0);
     setBs(bsRes);
     setAccounts(accRes.accounts || []);
+    loadCashSummary(cashDate);
   };
 
   useEffect(() => {
     loadAll();
   }, []);
+
+  useEffect(() => {
+    loadCashSummary(cashDate);
+  }, [cashDate]);
+
+  const setCashDateDaysAgo = (daysAgo: number) => {
+    const dt = new Date();
+    dt.setDate(dt.getDate() - daysAgo);
+    setCashDate(dt.toISOString().slice(0, 10));
+  };
 
   const handleAddCapital = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -224,8 +288,15 @@ export default function BalanceSheetPage() {
               </thead>
               <tbody className="divide-y divide-slate-200">
                 <tr>
-                  <td className="px-4 py-2.5 border-r border-slate-200 text-slate-700">Cash &amp; MFS Balances</td>
-                  <td className="px-4 py-2.5 border-r border-slate-300 text-right font-semibold">৳ {bs.assets.cash_and_mfs.toLocaleString()}</td>
+                  <td className="px-4 py-2.5 border-r border-slate-200 text-slate-700">
+                    Cash &amp; MFS Balances
+                    {bs.assets.cash_and_bank !== undefined && (
+                      <div className="text-[11px] text-slate-400">
+                        Cash/Bank: ৳ {bs.assets.cash_and_bank.toLocaleString()} · MFS/SIM: ৳ {(bs.assets.mfs_wallets || 0).toLocaleString()}
+                      </div>
+                    )}
+                  </td>
+                  <td className={`px-4 py-2.5 border-r border-slate-300 text-right font-semibold ${bs.assets.cash_and_mfs < 0 ? 'text-rose-600' : ''}`}>৳ {bs.assets.cash_and_mfs.toLocaleString()}</td>
                   <td className="px-4 py-2.5 border-r border-slate-200 text-slate-700">Supplier Due (Payable)</td>
                   <td className="px-4 py-2.5 text-right font-semibold text-rose-600">৳ {bs.liabilities_equity.supplier_due.toLocaleString()}</td>
                 </tr>
@@ -266,6 +337,117 @@ export default function BalanceSheetPage() {
           </div>
         </div>
       )}
+
+      {/* Cash in Hand Formula & Historical Date Checker */}
+      {cashSummary && (() => {
+        const bd = cashViewMode === 'opening' ? cashSummary.opening_breakdown : cashSummary.closing_breakdown;
+        const headingLabel = cashViewMode === 'opening' ? `Opening Cash on ${cashSummary.date} (Before ${cashSummary.date})` : `Closing Cash on ${cashSummary.date} (Up to ${cashSummary.date})`;
+        return (
+          <div className="bg-white rounded-xl border border-slate-200 p-5 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="text-sm font-bold text-slate-900 uppercase flex items-center gap-2">
+                  <Calculator className="w-4 h-4 text-emerald-600" />
+                  Cash in Hand Calculator (Forward Ledger by Date)
+                </h2>
+                <p className="text-xs text-slate-500">
+                  Check exact Opening &amp; Closing Cash on any date — calculated forward from Capital &amp; Fund Sources
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5 print:hidden">
+                <button type="button" onClick={() => setCashDateDaysAgo(0)} className="px-2.5 py-1 rounded-lg border border-slate-200 text-xs font-medium hover:bg-slate-50">Today</button>
+                <button type="button" onClick={() => setCashDateDaysAgo(1)} className="px-2.5 py-1 rounded-lg border border-slate-200 text-xs font-medium hover:bg-slate-50">Yesterday</button>
+                <button type="button" onClick={() => setCashDateDaysAgo(10)} className="px-2.5 py-1 rounded-lg border border-slate-200 text-xs font-medium hover:bg-slate-50">10 Days Ago</button>
+                <button type="button" onClick={() => setCashDate(new Date().toISOString().slice(0, 8) + '01')} className="px-2.5 py-1 rounded-lg border border-slate-200 text-xs font-medium hover:bg-slate-50">1st of Month</button>
+                <input
+                  type="date"
+                  value={cashDate}
+                  onChange={(e) => setCashDate(e.target.value)}
+                  className="px-2.5 py-1 rounded-lg border border-slate-300 text-xs font-medium text-slate-700"
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-4 gap-3 text-sm">
+              <div className="rounded-lg bg-blue-50 border border-blue-200 p-3.5">
+                <div className="text-xs text-blue-700">Opening Cash ({cashSummary.date})</div>
+                <div className={`text-lg font-bold mt-0.5 tabular-nums ${cashSummary.opening_cash < 0 ? 'text-rose-700' : 'text-blue-900'}`}>
+                  ৳ {cashSummary.opening_cash.toLocaleString(undefined, { minimumFractionDigits: 2 })}
+                </div>
+                <div className="text-[11px] text-blue-600 mt-0.5">All cash flows strictly before {cashSummary.date}</div>
+              </div>
+              <div className="rounded-lg bg-slate-50 border border-slate-200 p-3.5">
+                <div className="text-xs text-slate-600">Net Change on {cashSummary.date}</div>
+                <div className={`text-lg font-bold mt-0.5 tabular-nums ${cashSummary.day_net_cash >= 0 ? 'text-emerald-700' : 'text-rose-600'}`}>
+                  {cashSummary.day_net_cash >= 0 ? '+' : '−'}৳ {Math.abs(cashSummary.day_net_cash).toLocaleString(undefined, { minimumFractionDigits: 2 })}
+                </div>
+                <div className="text-[11px] text-slate-500 mt-0.5">Receipts minus payments on this day</div>
+              </div>
+              <div className="rounded-lg bg-slate-900 text-white p-3.5">
+                <div className="text-xs text-slate-300">Closing Cash ({cashSummary.date})</div>
+                <div className={`text-lg font-bold mt-0.5 tabular-nums ${cashSummary.closing_cash < 0 ? 'text-rose-300' : 'text-emerald-300'}`}>
+                  ৳ {cashSummary.closing_cash.toLocaleString(undefined, { minimumFractionDigits: 2 })}
+                </div>
+                <div className="text-[11px] text-slate-400 mt-0.5">Opening + Day Change</div>
+              </div>
+              <div className="rounded-lg bg-emerald-50 border border-emerald-200 p-3.5">
+                <div className="text-xs text-emerald-700">MFS / SIM Wallets ({cashSummary.date})</div>
+                <div className="text-lg font-bold text-emerald-900 mt-0.5 tabular-nums">
+                  ৳ {cashSummary.closing_mfs.toLocaleString(undefined, { minimumFractionDigits: 2 })}
+                </div>
+                <div className="text-[11px] text-emerald-600 mt-0.5">Total Liquid: ৳ {cashSummary.closing_total_liquid.toLocaleString(undefined, { minimumFractionDigits: 2 })}</div>
+              </div>
+            </div>
+
+            <div className="flex items-center justify-between gap-2 pt-1">
+              <div className="text-xs font-semibold text-slate-700">{headingLabel} — Formula Proof</div>
+              <div className="flex gap-1 print:hidden">
+                <button
+                  type="button"
+                  onClick={() => setCashViewMode('opening')}
+                  className={`px-2.5 py-1 rounded text-xs font-medium border ${cashViewMode === 'opening' ? 'bg-slate-900 text-white border-slate-900' : 'bg-white text-slate-600 border-slate-200'}`}
+                >
+                  Opening Formula
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setCashViewMode('closing')}
+                  className={`px-2.5 py-1 rounded text-xs font-medium border ${cashViewMode === 'closing' ? 'bg-slate-900 text-white border-slate-900' : 'bg-white text-slate-600 border-slate-200'}`}
+                >
+                  Closing Formula
+                </button>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
+              <div className="rounded-lg border border-emerald-200 bg-emerald-50/40 p-3.5 space-y-1.5">
+                <div className="font-bold text-emerald-900 uppercase border-b border-emerald-200 pb-1 flex justify-between">
+                  <span>Cash In (+)</span>
+                  <span className="tabular-nums">+৳ {bd.total_in.toLocaleString(undefined, { minimumFractionDigits: 2 })}</span>
+                </div>
+                <div className="flex justify-between"><span>Capital &amp; Fund Sources</span><b className="tabular-nums">৳ {bd.capital_in.toLocaleString(undefined, { minimumFractionDigits: 2 })}</b></div>
+                <div className="flex justify-between"><span>Sales Cash Received</span><b className="tabular-nums">৳ {bd.sales_cash_in.toLocaleString(undefined, { minimumFractionDigits: 2 })}</b></div>
+                <div className="flex justify-between"><span>Customer Due Received</span><b className="tabular-nums">৳ {bd.customer_due_in.toLocaleString(undefined, { minimumFractionDigits: 2 })}</b></div>
+                <div className="flex justify-between"><span>Purchase Return (Cash Refund)</span><b className="tabular-nums">৳ {bd.purchase_return_in.toLocaleString(undefined, { minimumFractionDigits: 2 })}</b></div>
+                <div className="flex justify-between"><span>Mobile Recharge / Bill Pay / Card Cash In</span><b className="tabular-nums">৳ {(bd.mobile_cash_in + bd.card_cash_in).toLocaleString(undefined, { minimumFractionDigits: 2 })}</b></div>
+              </div>
+
+              <div className="rounded-lg border border-rose-200 bg-rose-50/40 p-3.5 space-y-1.5">
+                <div className="font-bold text-rose-900 uppercase border-b border-rose-200 pb-1 flex justify-between">
+                  <span>Cash Out (−)</span>
+                  <span className="tabular-nums">−৳ {bd.total_out.toLocaleString(undefined, { minimumFractionDigits: 2 })}</span>
+                </div>
+                <div className="flex justify-between"><span>Product Purchases Paid</span><b className="tabular-nums">৳ {bd.purchases_paid_out.toLocaleString(undefined, { minimumFractionDigits: 2 })}</b></div>
+                <div className="flex justify-between"><span>Supplier Due Paid</span><b className="tabular-nums">৳ {bd.supplier_due_out.toLocaleString(undefined, { minimumFractionDigits: 2 })}</b></div>
+                <div className="flex justify-between"><span>Operating Expenses (Costing)</span><b className="tabular-nums">৳ {bd.operating_expenses_out.toLocaleString(undefined, { minimumFractionDigits: 2 })}</b></div>
+                <div className="flex justify-between"><span>Fixed Assets + Security Deposit</span><b className="tabular-nums">৳ {(bd.fixed_assets_out + bd.security_deposit_out).toLocaleString(undefined, { minimumFractionDigits: 2 })}</b></div>
+                <div className="flex justify-between"><span>Owner Drawings + Sale Return Refunds</span><b className="tabular-nums">৳ {(bd.owner_drawings_out + bd.sale_return_out).toLocaleString(undefined, { minimumFractionDigits: 2 })}</b></div>
+                <div className="flex justify-between"><span>Mobile SIM/bKash Loads &amp; Cash-Out</span><b className="tabular-nums">৳ {(bd.mobile_cash_out + bd.card_cash_out).toLocaleString(undefined, { minimumFractionDigits: 2 })}</b></div>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
 
       {/* Fund Utilization Summary */}
       {bs && (

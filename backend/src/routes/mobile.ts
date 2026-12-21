@@ -1,6 +1,7 @@
 import { Hono } from 'hono';
 import type { AppVariables, Env } from '../types';
 import { authMiddleware, requireRole } from '../middleware/auth';
+import { syncAccountBalances } from '../lib/cashflow';
 
 const mobile = new Hono<{ Bindings: Env; Variables: AppVariables }>();
 mobile.use('*', authMiddleware);
@@ -12,6 +13,7 @@ mobile.get('/', async (c) => {
   const { date, from, to, account_id, sub_type, status } = c.req.query();
   const today = date || new Date().toISOString().slice(0, 10);
 
+  await syncAccountBalances(c.env.DB);
   const { results: accounts } = await c.env.DB.prepare('SELECT * FROM accounts ORDER BY id ASC').all();
 
   const where: string[] = [];

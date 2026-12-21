@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { Link } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { Store, Percent, Wallet, Users, Tag, ShieldCheck, Lock, Unlock, RefreshCw } from 'lucide-react';
 import { api } from '../api';
@@ -106,7 +107,6 @@ export default function SettingsPage() {
       body: JSON.stringify({
         name: newAcc.name,
         type: newAcc.type,
-        opening_balance: Number(newAcc.opening_balance),
       }),
     });
     setNewAcc({ name: '', type: 'bank', opening_balance: '0' });
@@ -506,9 +506,21 @@ export default function SettingsPage() {
       {/* 3. Payment Accounts */}
       {tab === 'accounts' && (
         <div className="bg-white rounded-xl border border-slate-200 p-6 space-y-5">
-          <div>
-            <h2 className="text-lg font-semibold text-slate-800">{t('accounts')}</h2>
-            <p className="text-xs text-slate-500">Cash, Bank, bKash, Nagad, Rocket, and Mobile Flexiload (GP, BL, Airtel)</p>
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div>
+              <h2 className="text-lg font-semibold text-slate-800">{t('accounts')}</h2>
+              <p className="text-xs text-slate-500">Cash, Bank, bKash, Nagad, Rocket, and Mobile Flexiload (GP, BL, Airtel)</p>
+            </div>
+            <Link
+              to="/balance-sheet"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold"
+            >
+              + Add Capital / Opening Funds →
+            </Link>
+          </div>
+          <div className="rounded-lg bg-blue-50 border border-blue-200 px-4 py-2.5 text-xs text-blue-800">
+            <strong>Auto-Calculated Balances (Accounting Mode):</strong> Account balances are computed automatically from your{' '}
+            <b>Capital &amp; Fund Sources</b> and daily transactions (Sales, Purchases, Expenses, Due Payments, Returns &amp; Mobile Services). Manual balance entry is disabled so your Balance Sheet and historical opening balances never drift.
           </div>
           <div className="divide-y divide-slate-100">
             {accounts.map((acc) =>
@@ -521,8 +533,6 @@ export default function SettingsPage() {
                       method: 'PATCH',
                       body: JSON.stringify({
                         name: editingAcc.name,
-                        opening_balance: Number(editingAcc.opening_balance || 0),
-                        opening_date: editingAcc.opening_date || new Date().toISOString().slice(0, 10),
                       }),
                     });
                     setEditingAcc(null);
@@ -537,21 +547,10 @@ export default function SettingsPage() {
                     onChange={(e) => setEditingAcc({ ...editingAcc, name: e.target.value })}
                     className="px-2.5 py-1 rounded border border-slate-300 text-sm"
                   />
-                  <input
-                    type="number"
-                    step="0.01"
-                    required
-                    value={editingAcc.opening_balance}
-                    onChange={(e) => setEditingAcc({ ...editingAcc, opening_balance: Number(e.target.value) })}
-                    className="w-32 px-2.5 py-1 rounded border border-slate-300 text-sm"
-                  />
-                  <input
-                    type="date"
-                    value={editingAcc.opening_date || new Date().toISOString().slice(0, 10)}
-                    onChange={(e) => setEditingAcc({ ...editingAcc, opening_date: e.target.value })}
-                    className="px-2.5 py-1 rounded border border-slate-300 text-sm"
-                  />
-                  <button type="submit" className="px-3 py-1 rounded bg-slate-900 text-white text-xs font-medium">Save</button>
+                  <span className="text-xs text-slate-500">
+                    Calculated Balance: <b className="text-slate-800">৳ {Number(acc.opening_balance || 0).toFixed(2)}</b>
+                  </span>
+                  <button type="submit" className="px-3 py-1 rounded bg-slate-900 text-white text-xs font-medium">Save Name</button>
                   <button type="button" onClick={() => setEditingAcc(null)} className="px-2 py-1 text-xs text-slate-600">Cancel</button>
                 </form>
               ) : (
@@ -563,21 +562,23 @@ export default function SettingsPage() {
                     </span>
                   </div>
                   <div className="flex items-center gap-3">
-                    {acc.opening_date && <span className="text-xs text-slate-400">as of {acc.opening_date}</span>}
-                    <span className="font-semibold text-slate-700">৳ {Number(acc.opening_balance || 0).toFixed(2)}</span>
+                    <span className="text-[11px] text-slate-400">Auto</span>
+                    <span className={`font-semibold tabular-nums ${Number(acc.opening_balance || 0) < 0 ? 'text-rose-600' : 'text-slate-700'}`}>
+                      ৳ {Number(acc.opening_balance || 0).toLocaleString(undefined, { minimumFractionDigits: 2 })}
+                    </span>
                     <button
                       type="button"
                       onClick={() => setEditingAcc({ ...acc })}
                       className="px-2.5 py-1 rounded border border-slate-200 text-xs font-medium text-slate-600 hover:bg-slate-50"
                     >
-                      Edit
+                      Rename
                     </button>
                   </div>
                 </div>
               )
             )}
           </div>
-          <form onSubmit={addAccount} className="grid grid-cols-1 sm:grid-cols-4 gap-3 pt-2 items-end">
+          <form onSubmit={addAccount} className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-2 items-end">
             <div>
               <label className="block text-xs font-medium text-slate-600 mb-1">{t('accountName')} *</label>
               <input
@@ -600,15 +601,6 @@ export default function SettingsPage() {
                 <option value="bank">Bank</option>
                 <option value="mfs">MFS / Flexiload</option>
               </select>
-            </div>
-            <div>
-              <label className="block text-xs font-medium text-slate-600 mb-1">{t('openingBalance')} (৳)</label>
-              <input
-                type="number"
-                value={newAcc.opening_balance}
-                onChange={(e) => setNewAcc({ ...newAcc, opening_balance: e.target.value })}
-                className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm"
-              />
             </div>
             <button
               type="submit"

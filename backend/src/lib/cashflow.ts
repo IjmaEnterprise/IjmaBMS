@@ -1,86 +1,411 @@
 const round2 = (n: number) => Math.round((Number(n || 0) + Number.EPSILON) * 100) / 100;
 
+export interface AccountInfo {
+  id: number;
+  name: string;
+  type: string;
+  is_active: number;
+  opening_date?: string | null;
+}
+
+export interface CashBreakdown {
+  capital_in: number;
+  sales_cash_in: number;
+  customer_due_in: number;
+  purchase_return_in: number;
+  mobile_cash_in: number;
+  card_cash_in: number;
+  purchases_paid_out: number;
+  supplier_due_out: number;
+  operating_expenses_out: number;
+  fixed_assets_out: number;
+  security_deposit_out: number;
+  owner_drawings_out: number;
+  sale_return_out: number;
+  mobile_cash_out: number;
+  card_cash_out: number;
+  reconciliation_adj: number;
+  total_in: number;
+  total_out: number;
+  net_cash: number;
+}
+
+export interface ForwardLedgerResult {
+  balances: Record<number, number>;
+  accounts: Array<AccountInfo & { balance: number }>;
+  cash_and_bank_total: number;
+  mfs_total: number;
+  all_liquid_total: number;
+  cash_breakdown: CashBreakdown;
+}
+
+export interface LedgerEvents {
+  accounts: AccountInfo[];
+  capital: Array<{ account_id: number; amount: number }>;
+  sales: Array<{ account_id: number; amount: number }>;
+  purchases: Array<{ account_id: number; amount: number }>;
+  expenses: Array<{ account_id: number; accounting_type: string; amount: number }>;
+  party_payments: Array<{ account_id: number; party_type: string; amount: number }>;
+  returns: Array<{ account_id: number; return_type: string; amount: number }>;
+  mobile: Array<{
+    tx_type: string;
+    sub_type: string;
+    account_id: number;
+    source_account_id: number;
+    amount: number;
+    commission: number;
+    cash_amount: number;
+  }>;
+  cards: Array<{ account_id: number; tx_type: string; paid_amount: number }>;
+  transfers: Array<{ account_id: number; direction: string; amount: number }>;
+  reconciliations: Array<{ account_id: number; difference: number }>;
+}
+
+const isCashOrBank = (type: string) => type === 'cash' || type === 'bank';
+
 /**
- * Computes the net cash flow strictly AFTER a given date (`date > afterDate`)
- * using the exact same inclusion rules as T-Account Cash Book and Day-Book,
- * so historical closing balances can be reconstructed accurately by working
- * backwards from the live current balances in `accounts.opening_balance`.
+ * Pure deterministic Forward Cash Ledger calculation starting from ৳ 0.00 on Day 0.
+ * Every Taka enters through Capital/Fund Sources and real dated cash transactions,
+ * guaranteeing Assets = Liabilities + Equity and exact historical opening/closing balances.
  */
-export async function getNetCashFlowAfterDate(db: D1Database, afterDate: string): Promise<number> {
-  const [salesRow, purRow, expRow, capRow, payRow, retRow, mobRow, cardRow] = await Promise.all([
+export function calculateForwardLedger(events: LedgerEvents): ForwardLedgerResult {
+  const accMap = new Map<number, AccountInfo>();
+  const balMap = new Map<number, number>();
+  for (const a of events.accounts) {
+    accMap.set(a.id, a);
+    balMap.set(a.id, 0);
+  }
+  const addBal = (accId: number | null | undefined, delta: number) => {
+    const id = accId && accMap.has(accId) ? accId : 1;
+    balMap.set(id, (balMap.get(id) ?? 0) + Number(delta || 0));
+  };
+  const isCashBankAcc = (accId: number | null | undefined) => {
+    const id = accId && accMap.has(accId) ? accId : 1;
+    const acc = accMap.get(id);
+    return acc ? isCashOrBank(acc.type) : true;
+  };
+
+  const b: CashBreakdown = {
+    capital_in: 0,
+    sales_cash_in: 0,
+    customer_due_in: 0,
+    purchase_return_in: 0,
+    mobile_cash_in: 0,
+    card_cash_in: 0,
+    purchases_paid_out: 0,
+    supplier_due_out: 0,
+    operating_expenses_out: 0,
+    fixed_assets_out: 0,
+    security_deposit_out: 0,
+    owner_drawings_out: 0,
+    sale_return_out: 0,
+    mobile_cash_out: 0,
+    card_cash_out: 0,
+    reconciliation_adj: 0,
+    total_in: 0,
+    total_out: 0,
+    net_cash: 0,
+  };
+
+  for (const r of events.capital) {
+    const amt = Number(r.amount || 0);
+    addBal(r.account_id, amt);
+    if (isCashBankAcc(r.account_id)) b.capital_in += amt;
+  }
+
+  for (const r of events.sales) {
+    const amt = Number(r.amount || 0);
+    addBal(r.account_id, amt);
+    if (isCashBankAcc(r.account_id)) b.sales_cash_in += amt;
+  }
+
+  for (const r of events.purchases) {
+    const amt = Number(r.amount || 0);
+    addBal(r.account_id, -amt);
+    if (isCashBankAcc(r.account_id)) b.purchases_paid_out += amt;
+  }
+
+  for (const r of events.expenses) {
+    const amt = Number(r.amount || 0);
+    if (r.accounting_type === 'owner_capital') {
+      addBal(r.account_id, amt);
+      if (isCashBankAcc(r.account_id)) b.capital_in += amt;
+    } else {
+      addBal(r.account_id, -amt);
+      if (isCashBankAcc(r.account_id)) {
+        if (r.accounting_type === 'fixed_asset') b.fixed_assets_out += amt;
+        else if (r.accounting_type === 'security_deposit') b.security_deposit_out += amt;
+        else if (r.accounting_type === 'owner_drawing') b.owner_drawings_out += amt;
+        else b.operating_expenses_out += amt;
+      }
+    }
+  }
+
+  for (const r of events.party_payments) {
+    const amt = Number(r.amount || 0);
+    if (r.party_type === 'customer') {
+      addBal(r.account_id, amt);
+      if (isCashBankAcc(r.account_id)) b.customer_due_in += amt;
+    } else {
+      addBal(r.account_id, -amt);
+      if (isCashBankAcc(r.account_id)) b.supplier_due_out += amt;
+    }
+  }
+
+  for (const r of events.returns) {
+    const amt = Number(r.amount || 0);
+    if (r.return_type === 'purchase_return') {
+      addBal(r.account_id, amt);
+      if (isCashBankAcc(r.account_id)) b.purchase_return_in += amt;
+    } else {
+      addBal(r.account_id, -amt);
+      if (isCashBankAcc(r.account_id)) b.sale_return_out += amt;
+    }
+  }
+
+  for (const r of events.mobile) {
+    const walletId = r.account_id;
+    const cashId = r.source_account_id || 1;
+    const amt = Number(r.amount || 0);
+    const comm = Number(r.commission || 0);
+    const cashAmt = Number(r.cash_amount || 0);
+
+    if (r.tx_type === 'transfer' || r.sub_type === 'transfer') {
+      // Fee (if any) is already logged in expenses; only move principal amount
+      addBal(cashId, -amt);
+      addBal(walletId, amt);
+      if (isCashBankAcc(cashId) && !isCashBankAcc(walletId)) b.mobile_cash_out += amt;
+      else if (!isCashBankAcc(cashId) && isCashBankAcc(walletId)) b.mobile_cash_in += amt;
+    } else if (r.tx_type === 'load') {
+      addBal(cashId, -cashAmt);
+      addBal(walletId, amt);
+      if (isCashBankAcc(cashId)) b.mobile_cash_out += cashAmt;
+    } else if (r.tx_type === 'sale') {
+      if (r.sub_type === 'cash_out') {
+        addBal(cashId, -cashAmt);
+        addBal(walletId, amt + comm);
+        if (isCashBankAcc(cashId)) b.mobile_cash_out += cashAmt;
+      } else {
+        addBal(cashId, cashAmt);
+        addBal(walletId, -amt);
+        if (isCashBankAcc(cashId)) b.mobile_cash_in += cashAmt;
+      }
+    }
+  }
+
+  for (const r of events.cards) {
+    const amt = Number(r.paid_amount || 0);
+    if (r.tx_type === 'sell') {
+      addBal(r.account_id, amt);
+      if (isCashBankAcc(r.account_id)) b.card_cash_in += amt;
+    } else {
+      addBal(r.account_id, -amt);
+      if (isCashBankAcc(r.account_id)) b.card_cash_out += amt;
+    }
+  }
+
+  for (const r of events.transfers) {
+    const amt = Number(r.amount || 0);
+    if (r.direction === 'in') addBal(r.account_id, amt);
+    else addBal(r.account_id, -amt);
+  }
+
+  for (const r of events.reconciliations) {
+    const diff = Number(r.difference || 0);
+    addBal(r.account_id, diff);
+    if (isCashBankAcc(r.account_id)) b.reconciliation_adj += diff;
+  }
+
+  const balances: Record<number, number> = {};
+  const accountsOut: Array<AccountInfo & { balance: number }> = [];
+  let cashBankTotal = 0;
+  let mfsTotal = 0;
+
+  for (const a of events.accounts) {
+    const bal = round2(balMap.get(a.id) ?? 0);
+    balances[a.id] = bal;
+    accountsOut.push({ ...a, balance: bal });
+    if (a.is_active) {
+      if (isCashOrBank(a.type)) cashBankTotal += bal;
+      else mfsTotal += bal;
+    }
+  }
+
+  b.capital_in = round2(b.capital_in);
+  b.sales_cash_in = round2(b.sales_cash_in);
+  b.customer_due_in = round2(b.customer_due_in);
+  b.purchase_return_in = round2(b.purchase_return_in);
+  b.mobile_cash_in = round2(b.mobile_cash_in);
+  b.card_cash_in = round2(b.card_cash_in);
+  b.purchases_paid_out = round2(b.purchases_paid_out);
+  b.supplier_due_out = round2(b.supplier_due_out);
+  b.operating_expenses_out = round2(b.operating_expenses_out);
+  b.fixed_assets_out = round2(b.fixed_assets_out);
+  b.security_deposit_out = round2(b.security_deposit_out);
+  b.owner_drawings_out = round2(b.owner_drawings_out);
+  b.sale_return_out = round2(b.sale_return_out);
+  b.mobile_cash_out = round2(b.mobile_cash_out);
+  b.card_cash_out = round2(b.card_cash_out);
+  b.reconciliation_adj = round2(b.reconciliation_adj);
+
+  b.total_in = round2(
+    b.capital_in + b.sales_cash_in + b.customer_due_in + b.purchase_return_in + b.mobile_cash_in + b.card_cash_in
+  );
+  b.total_out = round2(
+    b.purchases_paid_out +
+      b.supplier_due_out +
+      b.operating_expenses_out +
+      b.fixed_assets_out +
+      b.security_deposit_out +
+      b.owner_drawings_out +
+      b.sale_return_out +
+      b.mobile_cash_out +
+      b.card_cash_out
+  );
+  b.net_cash = round2(cashBankTotal);
+
+  return {
+    balances,
+    accounts: accountsOut,
+    cash_and_bank_total: round2(cashBankTotal),
+    mfs_total: round2(mfsTotal),
+    all_liquid_total: round2(cashBankTotal + mfsTotal),
+    cash_breakdown: b,
+  };
+}
+
+/**
+ * Loads all cash-affecting events from D1 up to `upToDate` (inclusive) OR strictly before `beforeDate` (exclusive),
+ * or across all time if neither date filter is provided.
+ */
+export async function computeForwardCashLedger(
+  db: D1Database,
+  opts?: { upToDate?: string; beforeDate?: string }
+): Promise<ForwardLedgerResult> {
+  const cmp = opts?.beforeDate ? '<' : opts?.upToDate ? '<=' : null;
+  const boundDate = opts?.beforeDate ?? opts?.upToDate ?? null;
+  const dateFilter = (col: string) => (cmp ? ` AND ${col} ${cmp} ?` : '');
+  const whereDate = (col: string) => (cmp ? ` WHERE ${col} ${cmp} ?` : '');
+  const bindOpt = boundDate ? [boundDate] : [];
+
+  const [
+    accountsRes,
+    capRes,
+    salesRes,
+    purRes,
+    expRes,
+    payRes,
+    retRes,
+    mobRes,
+    cardRes,
+    trRes,
+    recRes,
+  ] = await Promise.all([
     db
-      .prepare('SELECT COALESCE(SUM(paid_amount), 0) as t FROM sales WHERE date > ? AND paid_amount > 0')
-      .bind(afterDate)
-      .first<{ t: number }>(),
+      .prepare('SELECT id, name, type, is_active, opening_date FROM accounts ORDER BY id ASC')
+      .all<AccountInfo>(),
     db
-      .prepare('SELECT COALESCE(SUM(paid_amount), 0) as t FROM purchases WHERE date > ? AND paid_amount > 0')
-      .bind(afterDate)
-      .first<{ t: number }>(),
+      .prepare(`SELECT COALESCE(account_id, 1) as account_id, amount FROM capital_entries${whereDate('date')}`)
+      .bind(...bindOpt)
+      .all<{ account_id: number; amount: number }>()
+      .catch(() => ({ results: [] as Array<{ account_id: number; amount: number }> })),
+    db
+      .prepare(`SELECT COALESCE(account_id, 1) as account_id, paid_amount as amount FROM sales WHERE paid_amount > 0${dateFilter('date')}`)
+      .bind(...bindOpt)
+      .all<{ account_id: number; amount: number }>(),
+    db
+      .prepare(`SELECT COALESCE(account_id, 1) as account_id, paid_amount as amount FROM purchases WHERE paid_amount > 0${dateFilter('date')}`)
+      .bind(...bindOpt)
+      .all<{ account_id: number; amount: number }>(),
+    db
+      .prepare(`SELECT COALESCE(account_id, 1) as account_id, COALESCE(accounting_type, 'operating_expense') as accounting_type, amount FROM expenses${whereDate('date')}`)
+      .bind(...bindOpt)
+      .all<{ account_id: number; accounting_type: string; amount: number }>(),
     db
       .prepare(
-        "SELECT COALESCE(SUM(CASE WHEN accounting_type = 'owner_capital' THEN amount ELSE -amount END), 0) as t FROM expenses WHERE date > ?"
-      )
-      .bind(afterDate)
-      .first<{ t: number }>(),
-    db
-      .prepare('SELECT COALESCE(SUM(amount), 0) as t FROM capital_entries WHERE date > ?')
-      .bind(afterDate)
-      .first<{ t: number }>()
-      .catch(() => ({ t: 0 })),
-    db
-      .prepare(
-        `SELECT COALESCE(SUM(CASE WHEN party_type = 'customer' THEN amount ELSE -amount END), 0) as t
+        `SELECT COALESCE(account_id, 1) as account_id, party_type, amount
          FROM party_payments
-         WHERE substr(COALESCE(NULLIF(paid_at, ''), created_at), 1, 10) > ?
-           AND payment_type != 'cash_paid'
-           AND COALESCE(memo_type, '') != 'return'`
+         WHERE payment_type != 'cash_paid'
+           AND COALESCE(memo_type, '') != 'return'${dateFilter("substr(COALESCE(NULLIF(paid_at, ''), created_at), 1, 10)")}`
       )
-      .bind(afterDate)
-      .first<{ t: number }>(),
+      .bind(...bindOpt)
+      .all<{ account_id: number; party_type: string; amount: number }>(),
+    db
+      .prepare(`SELECT COALESCE(account_id, 1) as account_id, return_type, total_amount as amount FROM returns WHERE refund_method = 'cash_refund'${dateFilter('date')}`)
+      .bind(...bindOpt)
+      .all<{ account_id: number; return_type: string; amount: number }>()
+      .catch(() => ({ results: [] as Array<{ account_id: number; return_type: string; amount: number }> })),
     db
       .prepare(
-        `SELECT COALESCE(SUM(CASE WHEN return_type = 'purchase_return' THEN total_amount ELSE -total_amount END), 0) as t
-         FROM returns
-         WHERE date > ? AND refund_method = 'cash_refund'`
-      )
-      .bind(afterDate)
-      .first<{ t: number }>()
-      .catch(() => ({ t: 0 })),
-    db
-      .prepare(
-        `SELECT COALESCE(SUM(
-           CASE
-             WHEN sub_type = 'cash_out' THEN -cash_amount
-             WHEN tx_type = 'sale' THEN cash_amount
-             WHEN tx_type = 'load' THEN -cash_amount
-             ELSE 0
-           END
-         ), 0) as t
+        `SELECT tx_type, COALESCE(sub_type, '') as sub_type, COALESCE(account_id, 1) as account_id, COALESCE(source_account_id, 1) as source_account_id, amount, COALESCE(commission, 0) as commission, COALESCE(cash_amount, 0) as cash_amount
          FROM mobile_transactions
-         WHERE date > ? AND status = 'completed' AND cash_amount > 0`
+         WHERE status = 'completed'
+           AND COALESCE(sub_type, '') != 'reversal'${dateFilter('date')}`
       )
-      .bind(afterDate)
-      .first<{ t: number }>()
-      .catch(() => ({ t: 0 })),
+      .bind(...bindOpt)
+      .all<{
+        tx_type: string;
+        sub_type: string;
+        account_id: number;
+        source_account_id: number;
+        amount: number;
+        commission: number;
+        cash_amount: number;
+      }>()
+      .catch(() => ({
+        results: [] as Array<{
+          tx_type: string;
+          sub_type: string;
+          account_id: number;
+          source_account_id: number;
+          amount: number;
+          commission: number;
+          cash_amount: number;
+        }>,
+      })),
     db
-      .prepare(
-        `SELECT COALESCE(SUM(CASE WHEN tx_type = 'sell' THEN paid_amount ELSE -paid_amount END), 0) as t
-         FROM card_transactions
-         WHERE date > ? AND paid_amount > 0`
-      )
-      .bind(afterDate)
-      .first<{ t: number }>()
-      .catch(() => ({ t: 0 })),
+      .prepare(`SELECT COALESCE(account_id, 1) as account_id, tx_type, paid_amount FROM card_transactions WHERE paid_amount > 0${dateFilter('date')}`)
+      .bind(...bindOpt)
+      .all<{ account_id: number; tx_type: string; paid_amount: number }>()
+      .catch(() => ({ results: [] as Array<{ account_id: number; tx_type: string; paid_amount: number }> })),
+    db
+      .prepare(`SELECT COALESCE(account_id, 1) as account_id, direction, amount FROM account_transactions WHERE category = 'transfer'${dateFilter('date')}`)
+      .bind(...bindOpt)
+      .all<{ account_id: number; direction: string; amount: number }>()
+      .catch(() => ({ results: [] as Array<{ account_id: number; direction: string; amount: number }> })),
+    db
+      .prepare(`SELECT COALESCE(account_id, 1) as account_id, difference FROM account_reconciliations${whereDate('date')}`)
+      .bind(...bindOpt)
+      .all<{ account_id: number; difference: number }>()
+      .catch(() => ({ results: [] as Array<{ account_id: number; difference: number }> })),
   ]);
 
-  return round2(
-    Number(salesRow?.t || 0) -
-      Number(purRow?.t || 0) +
-      Number(expRow?.t || 0) +
-      Number(capRow?.t || 0) +
-      Number(payRow?.t || 0) +
-      Number(retRow?.t || 0) +
-      Number(mobRow?.t || 0) +
-      Number(cardRow?.t || 0)
+  return calculateForwardLedger({
+    accounts: accountsRes.results,
+    capital: capRes.results,
+    sales: salesRes.results,
+    purchases: purRes.results,
+    expenses: expRes.results,
+    party_payments: payRes.results,
+    returns: retRes.results,
+    mobile: mobRes.results,
+    cards: cardRes.results,
+    transfers: trRes.results,
+    reconciliations: recRes.results,
+  });
+}
+
+/**
+ * Syncs `accounts.opening_balance` in D1 to match the deterministic Forward Cash Ledger
+ * so all live wallet checks and queries remain 100% consistent.
+ */
+export async function syncAccountBalances(db: D1Database): Promise<ForwardLedgerResult> {
+  const ledger = await computeForwardCashLedger(db);
+  const stmts = ledger.accounts.map((a) =>
+    db.prepare('UPDATE accounts SET opening_balance = ? WHERE id = ?').bind(a.balance, a.id)
   );
+  if (stmts.length > 0) {
+    await db.batch(stmts);
+  }
+  return ledger;
 }

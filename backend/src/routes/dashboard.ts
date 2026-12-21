@@ -1,7 +1,7 @@
 import { Hono } from 'hono';
 import { authMiddleware, requireRole } from '../middleware/auth';
 import { getGojPerCoil, toDisplaySaleItem } from '../lib/units';
-import { getNetCashFlowAfterDate } from '../lib/cashflow';
+import { computeForwardCashLedger, syncAccountBalances } from '../lib/cashflow';
 import type { AppVariables, Env } from '../types';
 
 const dashboard = new Hono<{ Bindings: Env; Variables: AppVariables }>();
@@ -31,12 +31,9 @@ dashboard.get('/', async (c) => {
      ), 0) as total FROM suppliers s`
   ).first<{ total: number }>();
 
-  // accounts.opening_balance is maintained as the live running balance on every sale, purchase, expense, payment, and mobile tx
-  const cashBal = await c.env.DB.prepare(
-    "SELECT COALESCE(SUM(opening_balance), 0) as total FROM accounts WHERE type IN ('cash', 'bank') AND is_active = 1"
-  ).first<{ total: number }>();
-
-  const currentCash = Number(cashBal?.total ?? 0);
+  // Deterministic Forward Cash Ledger (from Capital & Fund Sources + all real cash transactions)
+  const cashLedger = await syncAccountBalances(c.env.DB);
+  const currentCash = cashLedger.cash_and_bank_total;
 
   const { results: supplierDues } = await c.env.DB.prepare(
     `SELECT s.id, s.name,
@@ -63,6 +60,8 @@ dashboard.get('/', async (c) => {
     customer_due: +Number(custDue?.total ?? 0).toFixed(2),
     supplier_due: +Number(supDue?.total ?? 0).toFixed(2),
     current_cash: +currentCash.toFixed(2),
+    mfs_balance: cashLedger.mfs_total,
+    cash_breakdown: cashLedger.cash_breakdown,
     supplier_dues: supplierDues,
   });
 });
@@ -72,9 +71,10 @@ dashboard.get('/daybook', requireRole('admin', 'accounts'), async (c) => {
   const from = c.req.query('from') || new Date().toISOString().slice(0, 10);
   const to = c.req.query('to') || new Date().toISOString().slice(0, 10);
 
-  const { results: accounts } = await c.env.DB.prepare(
-    'SELECT id, name, type, opening_balance FROM accounts WHERE is_active = 1 ORDER BY id ASC'
-  ).all<{ id: number; name: string; type: string; opening_balance: number }>();
+  const liveLedger = await syncAccountBalances(c.env.DB);
+  const accounts = liveLedger.accounts
+    .filter((a) => a.is_active)
+    .map((a) => ({ id: a.id, name: a.name, type: a.type, opening_balance: a.balance }));
 
   const { results: salesRows } = await c.env.DB.prepare(
     'SELECT id, memo_no, customer_name, date, net_total as final_payable, paid_amount, total_profit FROM sales WHERE date >= ? AND date <= ?'
@@ -106,7 +106,7 @@ dashboard.get('/daybook', requireRole('admin', 'accounts'), async (c) => {
   ).bind(from, to).all<{ id: number; date: string; return_type: string; party_name: string; product_name: string; total_amount: number }>().catch(() => ({ results: [] as Array<{ id: number; date: string; return_type: string; party_name: string; product_name: string; total_amount: number }> }));
 
   const { results: mobRows } = await c.env.DB.prepare(
-    "SELECT id, date, tx_type, sub_type, account_name, amount, commission, profit_amount, cash_amount, note FROM mobile_transactions WHERE date >= ? AND date <= ? AND status = 'completed' AND cash_amount > 0"
+    "SELECT id, date, tx_type, sub_type, account_name, amount, commission, profit_amount, cash_amount, note FROM mobile_transactions WHERE date >= ? AND date <= ? AND status = 'completed' AND COALESCE(sub_type, '') != 'reversal' AND cash_amount > 0"
   ).bind(from, to).all<{ id: number; date: string; tx_type: string; sub_type: string; account_name: string; amount: number; commission: number; profit_amount: number; cash_amount: number; note: string }>();
 
   const { results: cardRows } = await c.env.DB.prepare(
@@ -257,10 +257,11 @@ dashboard.get('/daybook', requireRole('admin', 'accounts'), async (c) => {
     totals.mfs_out +
     returnCashOut;
   const netCashFlow = totalCashIn - totalCashOut;
-  const currentTotalBalance = accounts.reduce((s, a) => s + Number(a.opening_balance || 0), 0);
-  const postPeriodNetFlow = await getNetCashFlowAfterDate(c.env.DB, to);
-  const closingBalance = currentTotalBalance - postPeriodNetFlow;
-  const openingBalance = closingBalance - netCashFlow;
+  // Forward calculation from Day 0 (Capital + all prior cash inflows - outflows strictly before `from`)
+  const openingLedger = await computeForwardCashLedger(c.env.DB, { beforeDate: from });
+  const closingLedger = await computeForwardCashLedger(c.env.DB, { upToDate: to });
+  const openingBalance = openingLedger.cash_and_bank_total;
+  const closingBalance = closingLedger.cash_and_bank_total;
 
   const entries = [
     ...salesRows.map((r) => ({ id: r.id, date: r.date, type: 'Sale', ref_no: r.memo_no, details: r.customer_name || 'Walk-in', total: r.final_payable, cash_flow: r.paid_amount, route: '/sales' })),

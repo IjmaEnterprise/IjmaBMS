@@ -1,6 +1,7 @@
 import { Hono } from 'hono';
 import { authMiddleware, requireRole } from '../middleware/auth';
 import { recalculateAllInventory } from '../lib/inventory';
+import { syncAccountBalances } from '../lib/cashflow';
 import { logAudit } from '../lib/audit';
 import type { AppVariables, Env } from '../types';
 
@@ -44,6 +45,7 @@ settings.put('/', requireRole('admin'), async (c) => {
 });
 
 settings.get('/accounts', async (c) => {
+  await syncAccountBalances(c.env.DB);
   const { results } = await c.env.DB.prepare(
     'SELECT id, name, type, opening_balance, opening_date, is_active FROM accounts ORDER BY id ASC'
   ).all();
@@ -51,20 +53,20 @@ settings.get('/accounts', async (c) => {
 });
 
 settings.post('/accounts', requireRole('admin'), async (c) => {
-  const { name, type, opening_balance } = await c.req.json<{
+  const { name, type } = await c.req.json<{
     name: string;
     type: 'cash' | 'bank' | 'mfs' | 'sim' | 'flexiload';
-    opening_balance?: number;
   }>();
 
   if (!name || !['cash', 'bank', 'mfs', 'sim', 'flexiload'].includes(type)) {
     return c.json({ error: 'Valid name and type (cash, bank, mfs, sim, flexiload) are required' }, 400);
   }
 
+  // Accounts always start at 0 — opening/capital funds must enter via Capital & Fund Sources for balanced accounting
   const res = await c.env.DB.prepare(
-    'INSERT INTO accounts (name, type, opening_balance) VALUES (?, ?, ?)'
+    'INSERT INTO accounts (name, type, opening_balance) VALUES (?, ?, 0)'
   )
-    .bind(name.trim(), type, Number(opening_balance ?? 0))
+    .bind(name.trim(), type)
     .run();
 
   return c.json({ id: res.meta.last_row_id }, 201);
@@ -72,18 +74,14 @@ settings.post('/accounts', requireRole('admin'), async (c) => {
 
 settings.patch('/accounts/:id', requireRole('admin'), async (c) => {
   const id = Number(c.req.param('id'));
-  const { name, opening_balance, opening_date } = await c.req.json<{ name?: string; opening_balance?: number; opening_date?: string }>();
+  const { name } = await c.req.json<{ name?: string }>();
   if (name !== undefined && !name.trim()) return c.json({ error: 'Name required' }, 400);
-  await c.env.DB.prepare(
-    'UPDATE accounts SET name = COALESCE(?, name), opening_balance = COALESCE(?, opening_balance), opening_date = COALESCE(?, opening_date) WHERE id = ?'
-  )
-    .bind(
-      name !== undefined ? name.trim() : null,
-      opening_balance !== undefined ? Number(opening_balance) : null,
-      opening_date !== undefined ? opening_date : null,
-      id
-    )
-    .run();
+  if (name !== undefined) {
+    await c.env.DB.prepare('UPDATE accounts SET name = ? WHERE id = ?')
+      .bind(name.trim(), id)
+      .run();
+  }
+  await syncAccountBalances(c.env.DB);
   return c.json({ ok: true });
 });
 

@@ -2,7 +2,7 @@ import { Hono } from 'hono';
 import { authMiddleware, requireRole } from '../middleware/auth';
 import { postJournalEntry, reverseJournalEntry, toPaisa } from '../lib/journal';
 import { getGojPerCoil, parseReturnUnitTag, toDisplaySaleItem } from '../lib/units';
-import { getNetCashFlowAfterDate } from '../lib/cashflow';
+import { computeForwardCashLedger } from '../lib/cashflow';
 import type { AppVariables, Env } from '../types';
 
 const accounting = new Hono<{ Bindings: Env; Variables: AppVariables }>();
@@ -247,6 +247,45 @@ accounting.post('/opening-lock', requireRole('admin'), async (c) => {
   return c.json({ ok: true, id }, 201);
 });
 
+// Forward Cash Summary & Historical Date Opening/Closing Checker
+accounting.get('/cash-summary', async (c) => {
+  const today = new Date().toISOString().slice(0, 10);
+  const date = c.req.query('date') || today;
+  const [openingLedger, closingLedger] = await Promise.all([
+    computeForwardCashLedger(c.env.DB, { beforeDate: date }),
+    computeForwardCashLedger(c.env.DB, { upToDate: date }),
+  ]);
+
+  const accounts = closingLedger.accounts
+    .filter((a) => a.is_active)
+    .map((a) => {
+      const openBal = openingLedger.balances[a.id] ?? 0;
+      const closeBal = a.balance;
+      return {
+        id: a.id,
+        name: a.name,
+        type: a.type,
+        opening_balance: openBal,
+        day_change: +(closeBal - openBal).toFixed(2),
+        closing_balance: closeBal,
+      };
+    });
+
+  return c.json({
+    date,
+    opening_cash: openingLedger.cash_and_bank_total,
+    closing_cash: closingLedger.cash_and_bank_total,
+    day_net_cash: +(closingLedger.cash_and_bank_total - openingLedger.cash_and_bank_total).toFixed(2),
+    opening_mfs: openingLedger.mfs_total,
+    closing_mfs: closingLedger.mfs_total,
+    opening_total_liquid: openingLedger.all_liquid_total,
+    closing_total_liquid: closingLedger.all_liquid_total,
+    accounts,
+    opening_breakdown: openingLedger.cash_breakdown,
+    closing_breakdown: closingLedger.cash_breakdown,
+  });
+});
+
 // T-Account Cash & Wallet Book (Dr. Left = Receipts, Cr. Right = Payments)
 accounting.get('/t-ledger', async (c) => {
   try {
@@ -254,51 +293,54 @@ accounting.get('/t-ledger', async (c) => {
   const from = c.req.query('from') || today.slice(0, 8) + '01';
   const to = c.req.query('to') || today;
 
-  // accounts.opening_balance is the live running balance across all active Cash, Bank & MFS accounts.
-  // Work backwards from live balance: closing(to) = live - netCashFlow(date > to), opening(from) = closing(to) - netPeriodFlow(from..to).
-  const accRow = await c.env.DB.prepare(
-    'SELECT COALESCE(SUM(opening_balance), 0) as total FROM accounts WHERE is_active = 1'
-  ).first<{ total: number }>();
-  const currentTotalBalance = Number(accRow?.total ?? 0);
-  const postPeriodNetFlow = await getNetCashFlowAfterDate(c.env.DB, to);
+  // Deterministic Forward Cash & Bank opening balance strictly before `from` (from Capital + all prior transactions)
+  const openingLedger = await computeForwardCashLedger(c.env.DB, { beforeDate: from });
+  const cashBankIds = new Set(
+    openingLedger.accounts.filter((a) => a.is_active && (a.type === 'cash' || a.type === 'bank')).map((a) => a.id)
+  );
+  const isCashBank = (accId: number | null | undefined) => cashBankIds.has(Number(accId || 1));
 
-  const { results: salesRows } = await c.env.DB.prepare('SELECT id, date, memo_no, customer_name, paid_amount FROM sales WHERE date >= ? AND date <= ? AND paid_amount > 0 ORDER BY date ASC').bind(from, to).all<{ id: number; date: string; memo_no: string; customer_name: string; paid_amount: number }>();
-  const { results: purRows } = await c.env.DB.prepare('SELECT id, date, memo_no, supplier_name, paid_amount FROM purchases WHERE date >= ? AND date <= ? AND paid_amount > 0 ORDER BY date ASC').bind(from, to).all<{ id: number; date: string; memo_no: string; supplier_name: string; paid_amount: number }>();
-  const { results: expRows } = await c.env.DB.prepare('SELECT id, date, category, amount, accounting_type, note FROM expenses WHERE date >= ? AND date <= ? ORDER BY date ASC').bind(from, to).all<{ id: number; date: string; category: string; amount: number; accounting_type: string; note: string }>();
-  const { results: capRows } = await c.env.DB.prepare('SELECT id, date, source, amount, note FROM capital_entries WHERE date >= ? AND date <= ? ORDER BY date ASC').bind(from, to).all<{ id: number; date: string; source: string; amount: number; note: string }>().catch(() => ({ results: [] as Array<{ id: number; date: string; source: string; amount: number; note: string }> }));
+  const { results: salesRows } = await c.env.DB.prepare('SELECT id, date, memo_no, customer_name, paid_amount, COALESCE(account_id, 1) as account_id FROM sales WHERE date >= ? AND date <= ? AND paid_amount > 0 ORDER BY date ASC').bind(from, to).all<{ id: number; date: string; memo_no: string; customer_name: string; paid_amount: number; account_id: number }>();
+  const { results: purRows } = await c.env.DB.prepare('SELECT id, date, memo_no, supplier_name, paid_amount, COALESCE(account_id, 1) as account_id FROM purchases WHERE date >= ? AND date <= ? AND paid_amount > 0 ORDER BY date ASC').bind(from, to).all<{ id: number; date: string; memo_no: string; supplier_name: string; paid_amount: number; account_id: number }>();
+  const { results: expRows } = await c.env.DB.prepare('SELECT id, date, category, amount, accounting_type, note, COALESCE(account_id, 1) as account_id FROM expenses WHERE date >= ? AND date <= ? ORDER BY date ASC').bind(from, to).all<{ id: number; date: string; category: string; amount: number; accounting_type: string; note: string; account_id: number }>();
+  const { results: capRows } = await c.env.DB.prepare('SELECT id, date, source, amount, note, COALESCE(account_id, 1) as account_id FROM capital_entries WHERE date >= ? AND date <= ? ORDER BY date ASC').bind(from, to).all<{ id: number; date: string; source: string; amount: number; note: string; account_id: number }>().catch(() => ({ results: [] as Array<{ id: number; date: string; source: string; amount: number; note: string; account_id: number }> }));
   const { results: payRows } = await c.env.DB.prepare(
-    `SELECT id, substr(COALESCE(NULLIF(paid_at, ''), created_at), 1, 10) as date, party_type, amount, payment_type, memo_no, note
+    `SELECT id, substr(COALESCE(NULLIF(paid_at, ''), created_at), 1, 10) as date, party_type, amount, payment_type, memo_no, note, COALESCE(account_id, 1) as account_id
      FROM party_payments
      WHERE substr(COALESCE(NULLIF(paid_at, ''), created_at), 1, 10) >= ?
        AND substr(COALESCE(NULLIF(paid_at, ''), created_at), 1, 10) <= ?
        AND payment_type != 'cash_paid'
        AND COALESCE(memo_type, '') != 'return'
      ORDER BY id ASC`
-  ).bind(from, to).all<{ id: number; date: string; party_type: string; amount: number; payment_type: string; memo_no: string | null; note: string }>();
+  ).bind(from, to).all<{ id: number; date: string; party_type: string; amount: number; payment_type: string; memo_no: string | null; note: string; account_id: number }>();
   const { results: retRows } = await c.env.DB.prepare(
-    "SELECT id, date, return_type, party_name, product_name, total_amount FROM returns WHERE date >= ? AND date <= ? AND refund_method = 'cash_refund' ORDER BY date ASC"
-  ).bind(from, to).all<{ id: number; date: string; return_type: string; party_name: string; product_name: string; total_amount: number }>().catch(() => ({ results: [] as Array<{ id: number; date: string; return_type: string; party_name: string; product_name: string; total_amount: number }> }));
-  const { results: mobRows } = await c.env.DB.prepare("SELECT id, date, tx_type, sub_type, account_name, cash_amount, note FROM mobile_transactions WHERE date >= ? AND date <= ? AND status = 'completed' AND cash_amount > 0 ORDER BY date ASC").bind(from, to).all<{ id: number; date: string; tx_type: string; sub_type: string; account_name: string; cash_amount: number; note: string }>();
-  const { results: cardRows } = await c.env.DB.prepare("SELECT ct.id, ct.date, ct.tx_type, ct.paid_amount, rc.operator, rc.name as card_name FROM card_transactions ct LEFT JOIN recharge_cards rc ON rc.id = ct.card_id WHERE ct.date >= ? AND ct.date <= ? AND ct.paid_amount > 0 ORDER BY ct.date ASC").bind(from, to).all<{ id: number; date: string; tx_type: string; paid_amount: number; operator: string; card_name: string }>();
+    "SELECT id, date, return_type, party_name, product_name, total_amount, COALESCE(account_id, 1) as account_id FROM returns WHERE date >= ? AND date <= ? AND refund_method = 'cash_refund' ORDER BY date ASC"
+  ).bind(from, to).all<{ id: number; date: string; return_type: string; party_name: string; product_name: string; total_amount: number; account_id: number }>().catch(() => ({ results: [] as Array<{ id: number; date: string; return_type: string; party_name: string; product_name: string; total_amount: number; account_id: number }> }));
+  const { results: mobRows } = await c.env.DB.prepare("SELECT id, date, tx_type, sub_type, account_name, COALESCE(account_id, 1) as account_id, COALESCE(source_account_id, 1) as source_account_id, amount, cash_amount, note FROM mobile_transactions WHERE date >= ? AND date <= ? AND status = 'completed' AND COALESCE(sub_type, '') != 'reversal' AND cash_amount > 0 ORDER BY date ASC").bind(from, to).all<{ id: number; date: string; tx_type: string; sub_type: string; account_name: string; account_id: number; source_account_id: number; amount: number; cash_amount: number; note: string }>();
+  const { results: cardRows } = await c.env.DB.prepare("SELECT ct.id, ct.date, ct.tx_type, ct.paid_amount, COALESCE(ct.account_id, 1) as account_id, rc.operator, rc.name as card_name FROM card_transactions ct LEFT JOIN recharge_cards rc ON rc.id = ct.card_id WHERE ct.date >= ? AND ct.date <= ? AND ct.paid_amount > 0 ORDER BY ct.date ASC").bind(from, to).all<{ id: number; date: string; tx_type: string; paid_amount: number; account_id: number; operator: string; card_name: string }>();
+  const { results: recRows } = await c.env.DB.prepare("SELECT id, date, COALESCE(account_id, 1) as account_id, difference, reason FROM account_reconciliations WHERE date >= ? AND date <= ? ORDER BY date ASC").bind(from, to).all<{ id: number; date: string; account_id: number; difference: number; reason: string }>().catch(() => ({ results: [] as Array<{ id: number; date: string; account_id: number; difference: number; reason: string }> }));
 
   const periodDr: Array<{ date: string; voucher: string; particulars: string; amount: number }> = [];
   const periodCr: Array<{ date: string; voucher: string; particulars: string; amount: number }> = [];
 
-  for (const r of salesRows) periodDr.push({ date: r.date, voucher: r.memo_no, particulars: `Cash Sale (${r.customer_name || 'Walk-in'})`, amount: r.paid_amount });
-  for (const r of capRows) periodDr.push({ date: r.date, voucher: `CAP-${r.id}`, particulars: `Capital: ${r.source}${r.note ? ` - ${r.note}` : ''}`, amount: r.amount });
+  for (const r of salesRows) if (isCashBank(r.account_id)) periodDr.push({ date: r.date, voucher: r.memo_no, particulars: `Cash Sale (${r.customer_name || 'Walk-in'})`, amount: r.paid_amount });
+  for (const r of capRows) if (isCashBank(r.account_id)) periodDr.push({ date: r.date, voucher: `CAP-${r.id}`, particulars: `Capital: ${r.source}${r.note ? ` - ${r.note}` : ''}`, amount: r.amount });
   for (const r of payRows) {
+    if (!isCashBank(r.account_id)) continue;
     if (r.party_type === 'customer') {
       periodDr.push({ date: r.date, voucher: r.memo_no || r.payment_type || `REC-${r.id}`, particulars: `Customer Due Received${r.note ? ` - ${r.note}` : ''}`, amount: r.amount });
     } else {
       periodCr.push({ date: r.date, voucher: r.memo_no || r.payment_type || `PAY-${r.id}`, particulars: `Supplier Due Paid${r.note ? ` - ${r.note}` : ''}`, amount: r.amount });
     }
   }
-  for (const r of purRows) periodCr.push({ date: r.date, voucher: r.memo_no, particulars: `Purchase Paid (${r.supplier_name || 'Supplier'})`, amount: r.paid_amount });
+  for (const r of purRows) if (isCashBank(r.account_id)) periodCr.push({ date: r.date, voucher: r.memo_no, particulars: `Purchase Paid (${r.supplier_name || 'Supplier'})`, amount: r.paid_amount });
   for (const r of expRows) {
+    if (!isCashBank(r.account_id)) continue;
     if (r.accounting_type === 'owner_capital') periodDr.push({ date: r.date, voucher: `CAP-${r.id}`, particulars: `Capital: ${r.category}`, amount: r.amount });
     else periodCr.push({ date: r.date, voucher: `EXP-${r.id}`, particulars: `${r.category}${r.note ? ` - ${r.note}` : ''}`, amount: r.amount });
   }
   for (const r of retRows) {
+    if (!isCashBank(r.account_id)) continue;
     if (r.return_type === 'purchase_return') {
       periodDr.push({ date: r.date, voucher: `RET-${r.id}`, particulars: `Purchase Return Refund (${r.product_name})`, amount: r.total_amount });
     } else {
@@ -306,21 +348,34 @@ accounting.get('/t-ledger', async (c) => {
     }
   }
   for (const r of mobRows) {
+    if (r.tx_type === 'transfer' || r.sub_type === 'transfer') {
+      if (isCashBank(r.source_account_id) && !isCashBank(r.account_id)) {
+        periodCr.push({ date: r.date, voucher: `TRF-${r.id}`, particulars: `Transfer Out (${r.account_name})`, amount: r.amount });
+      } else if (!isCashBank(r.source_account_id) && isCashBank(r.account_id)) {
+        periodDr.push({ date: r.date, voucher: `TRF-${r.id}`, particulars: `Transfer In (${r.account_name})`, amount: r.amount });
+      }
+      continue;
+    }
+    if (!isCashBank(r.source_account_id)) continue;
     if (r.sub_type === 'cash_out') periodCr.push({ date: r.date, voucher: `MFS-${r.id}`, particulars: `MFS Cash-Out (${r.account_name})`, amount: r.cash_amount });
     else if (r.tx_type === 'sale') periodDr.push({ date: r.date, voucher: `MFS-${r.id}`, particulars: `${r.sub_type || 'MFS'} (${r.account_name})`, amount: r.cash_amount });
     else if (r.tx_type === 'load') periodCr.push({ date: r.date, voucher: `LOAD-${r.id}`, particulars: `Wallet Load (${r.account_name})`, amount: r.cash_amount });
   }
   for (const r of cardRows) {
+    if (!isCashBank(r.account_id)) continue;
     if (r.tx_type === 'sell') periodDr.push({ date: r.date, voucher: `CRD-${r.id}`, particulars: `Card Sale (${r.operator} ${r.card_name})`, amount: r.paid_amount });
     else periodCr.push({ date: r.date, voucher: `CRD-${r.id}`, particulars: `Card Buy (${r.operator} ${r.card_name})`, amount: r.paid_amount });
   }
+  for (const r of recRows) {
+    if (!isCashBank(r.account_id) || r.difference === 0) continue;
+    if (r.difference > 0) periodDr.push({ date: r.date, voucher: `ADJ-${r.id}`, particulars: `Cash Adjustment: ${r.reason}`, amount: r.difference });
+    else periodCr.push({ date: r.date, voucher: `ADJ-${r.id}`, particulars: `Cash Adjustment: ${r.reason}`, amount: Math.abs(r.difference) });
+  }
 
+  const openingBal = openingLedger.cash_and_bank_total;
   const periodDrSum = periodDr.reduce((s, x) => s + Number(x.amount || 0), 0);
   const periodCrSum = periodCr.reduce((s, x) => s + Number(x.amount || 0), 0);
-  const periodNetFlow = periodDrSum - periodCrSum;
-
-  const closingBal = +(currentTotalBalance - postPeriodNetFlow).toFixed(2);
-  const openingBal = +(closingBal - periodNetFlow).toFixed(2);
+  const closingBal = +(openingBal + periodDrSum - periodCrSum).toFixed(2);
 
   const dr: Array<{ date: string; voucher: string; particulars: string; amount: number }> = [];
   const cr: Array<{ date: string; voucher: string; particulars: string; amount: number }> = [];

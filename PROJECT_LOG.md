@@ -141,3 +141,22 @@
   - Cross-screen reconciliation assertions on live DB: Dashboard, Balance Sheet (`Cash & MFS`), T-Account Cash Book (`Dec 20` & `Dec 21` & month), and Day-Book (`Dec 1–20` & `Dec 1–21`) all matched with `0.00` discrepancy and `is_balanced: true`.
 - **Next Steps:**
   - Pull on Home PC (`git pull --rebase origin main`) and deploy `backend` & `frontend` to Cloudflare Workers when ready.
+
+---
+
+## 2026-12-21 — Forward Cash Ledger Engine (Capital-Based, Zero Manual Override, Historical Date Checker)
+- **Accounting Architecture Upgrade:**
+  - Replaced mutable running-counter cash balances with a single deterministic **Forward Cash Ledger Engine** (`backend/src/lib/cashflow.ts` — `calculateForwardLedger`, `computeForwardCashLedger`, `syncAccountBalances`).
+  - Every account starts at `৳ 0.00` on Day 0 — all starting/opening money enters exclusively through **Capital & Fund Sources** (`/balance-sheet`), keeping `Assets = Liabilities + Equity` auditable and eliminating balance drift on edits/deletes.
+  - **Formula (for any date `D`)**:
+    `Cash(D) = Capital In + Sales Cash Received + Customer Due Received + Purchase Return Cash Refunds + Mobile/Card Cash In − Purchases Paid − Supplier Due Paid − Operating Expenses − Fixed Assets − Security Deposit − Owner Drawings − Sale Return Cash Refunds − Mobile SIM Loads/Cash-Out − Card Purchases ± Reconciliation Adjustments`.
+  - **Disabled manual balance entry in Settings → Payment Accounts** (`backend/src/routes/settings.ts` & `frontend/src/pages/SettingsPage.tsx`): accounts always display read-only auto-calculated balances, allow renaming/adding (starting at `0`), and provide a direct link to `+ Add Capital / Opening Funds →` (`/balance-sheet`).
+  - Wired Forward Cash Ledger across `dashboard.ts` (`GET /`, `GET /daybook`), `accounting.ts` (`GET /t-ledger`, new `GET /cash-summary?date=YYYY-MM-DD`), `expenses.ts` (`GET /balance-sheet`), `settings.ts` (`GET /accounts`), and `mobile.ts` (`GET /`).
+  - Added interactive **Cash in Hand Calculator (Forward Ledger by Date)** on `frontend/src/pages/BalanceSheetPage.tsx` with quick buttons (`Today`, `Yesterday`, `10 Days Ago`, `1st of Month`, custom date picker), showing exact Opening Cash, Day Change, Closing Cash, MFS Wallets, and full Opening/Closing Formula Proof.
+- **Verification:**
+  - Unit tests (`test_cashflow.ts`, `test_units.ts`, `test_inventory.ts`, `test_journal.ts`): **All passed**.
+  - `backend` (`tsc --noEmit`) & `frontend` (`tsc -b && vite build`): **0 errors**.
+  - Live multi-date verification: Checked Today (`2026-12-21`), 10 Days Ago (`2026-12-11`: Opening `+৳101,456.16`, Closing `+৳101,596.16`), and Dec 1 across Dashboard, Balance Sheet, Cash Summary, T-Account Cash Book, and Day-Book — **0.00 discrepancy** across all views, manual Settings balance override blocked, and MFS wallets (`bKash 45`, `GP 429`, `BL 1,245`) matched exactly.
+- **Next Steps:**
+  - Enter any remaining real capital/investor/owner funds in **Capital & Balance Sheet** so calculated Cash in Hand matches your physical cash drawer.
+  - Pull on Home PC (`git pull --rebase origin main`) and deploy `backend` & `frontend` to Cloudflare Workers when ready.

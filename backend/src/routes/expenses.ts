@@ -1,6 +1,7 @@
 import { Hono } from 'hono';
 import type { AppVariables, Env } from '../types';
 import { authMiddleware, requireRole } from '../middleware/auth';
+import { syncAccountBalances } from '../lib/cashflow';
 
 const expenses = new Hono<{ Bindings: Env; Variables: AppVariables }>();
 expenses.use('*', authMiddleware, requireRole('admin', 'accounts'));
@@ -458,7 +459,7 @@ expenses.put('/capital/:id', async (c) => {
 
 // --- Complete Balance Sheet ---
 expenses.get('/balance-sheet', async (c) => {
-  const accRow = await c.env.DB.prepare('SELECT COALESCE(SUM(opening_balance), 0) as total FROM accounts WHERE is_active = 1').first<{ total: number }>();
+  const cashLedger = await syncAccountBalances(c.env.DB);
   const stockRow = await c.env.DB.prepare('SELECT COALESCE(SUM(MAX(0, stock_qty) * COALESCE(NULLIF(cost_wac, 0), last_purchase_cost, 0)), 0) as total FROM variants').first<{ total: number }>();
   const custDueRow = await c.env.DB.prepare(
     `SELECT COALESCE(SUM(
@@ -570,8 +571,8 @@ expenses.get('/balance-sheet', async (c) => {
   const expMap: Record<string, number> = {};
   for (const r of expRows) expMap[r.accounting_type] = Number(r.total || 0);
 
-  // accounts.opening_balance is maintained as the live running balance across all Cash, Bank, MFS, and SIM accounts
-  const cashAndMfs = Number(accRow?.total || 0);
+  // Forward-computed liquid cash & MFS balances (from Capital & Fund Sources + all dated cash transactions)
+  const cashAndMfs = cashLedger.all_liquid_total;
   const stockValue = Number(stockRow?.total || 0);
   const customerDue = Number(custDueRow?.total || 0);
   const fixedAssets = expMap['fixed_asset'] || 0;
@@ -587,6 +588,8 @@ expenses.get('/balance-sheet', async (c) => {
   return c.json({
     assets: {
       cash_and_mfs: +cashAndMfs.toFixed(2),
+      cash_and_bank: cashLedger.cash_and_bank_total,
+      mfs_wallets: cashLedger.mfs_total,
       stock_value: +stockValue.toFixed(2),
       customer_due: +customerDue.toFixed(2),
       fixed_assets: +fixedAssets.toFixed(2),
