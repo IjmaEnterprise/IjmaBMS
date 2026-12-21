@@ -132,8 +132,25 @@ const BACKUP_TABLES_INSERT_ORDER = [
 ];
 
 settings.get('/backup', requireRole('admin'), async (c) => {
+  const excluded = new Set(['users', 'audit_log', 'audit_logs', 'd1_migrations']);
+  const ordered = [...BACKUP_TABLES_INSERT_ORDER];
+
+  // Auto-discover any extra tables so future schema additions are never missed in backups
+  try {
+    const { results: discovered } = await c.env.DB.prepare(
+      "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_cf_%' ORDER BY name ASC"
+    ).all<{ name: string }>();
+    for (const row of discovered) {
+      if (!excluded.has(row.name) && !ordered.includes(row.name)) {
+        ordered.push(row.name);
+      }
+    }
+  } catch {
+    // Fallback to known table list
+  }
+
   const tables: Record<string, unknown[]> = {};
-  for (const tbl of BACKUP_TABLES_INSERT_ORDER) {
+  for (const tbl of ordered) {
     try {
       const { results } = await c.env.DB.prepare(`SELECT * FROM ${tbl}`).all();
       tables[tbl] = results;
@@ -145,6 +162,7 @@ settings.get('/backup', requireRole('admin'), async (c) => {
   return c.json({
     exported_at: new Date().toISOString(),
     database: 'ijma_bms_db',
+    table_count: ordered.length,
     tables,
   });
 });
@@ -156,7 +174,13 @@ settings.post('/restore', requireRole('admin'), async (c) => {
     return c.json({ error: 'Invalid backup file' }, 400);
   }
 
-  const insertOrder = BACKUP_TABLES_INSERT_ORDER;
+  const insertOrder = [...BACKUP_TABLES_INSERT_ORDER];
+  const excludedRestore = new Set(['users', 'audit_log', 'audit_logs', 'd1_migrations']);
+  for (const key of Object.keys(body.tables)) {
+    if (/^[a-zA-Z0-9_]+$/.test(key) && !excludedRestore.has(key) && !insertOrder.includes(key)) {
+      insertOrder.push(key);
+    }
+  }
   const deleteOrder = [...insertOrder].reverse();
 
   const totalInputRows = insertOrder.reduce((sum, tbl) => {
@@ -175,6 +199,10 @@ settings.post('/restore', requireRole('admin'), async (c) => {
     : (userRows[0]?.id ?? null);
 
   for (const tbl of deleteOrder) {
+    // Preserve seeded reference tables (like chart_of_accounts) when restoring an older backup that omits them
+    if (tbl === 'chart_of_accounts' && !Array.isArray(body.tables[tbl])) {
+      continue;
+    }
     try {
       await c.env.DB.prepare(`DELETE FROM ${tbl}`).run();
     } catch {
