@@ -3,6 +3,7 @@ import { authMiddleware, requireRole } from '../middleware/auth';
 import { recalculateVariants } from '../lib/inventory';
 import { assertPeriodOpen } from '../lib/journal';
 import { logAudit } from '../lib/audit';
+import { computeAllPartyMemosLedger, getMemoLedgerSnapshot, recalculatePartyLedger } from '../lib/partyLedger';
 import type { AppVariables, Env } from '../types';
 
 const purchases = new Hono<{ Bindings: Env; Variables: AppVariables }>();
@@ -14,8 +15,29 @@ purchases.get('/', requireRole('admin', 'accounts'), async (c) => {
      FROM purchases p
      LEFT JOIN suppliers s ON s.id = p.supplier_id
      ORDER BY p.id DESC LIMIT 100`
-  ).all();
-  return c.json({ items: results });
+  ).all<Record<string, unknown>>();
+  const ledgerByMemoId = await computeAllPartyMemosLedger(c.env.DB, 'supplier');
+  const items = results.map((r) => {
+    const id = Number(r.id);
+    const snap = r.supplier_id ? ledgerByMemoId.get(id) : undefined;
+    if (snap) {
+      return {
+        ...r,
+        previous_balance: snap.previous_balance,
+        total_payable: snap.total_balance,
+        closing_balance: snap.closing_balance,
+      };
+    }
+    const bill = Number(r.final_payable || 0);
+    const paid = Number(r.paid_amount || 0);
+    return {
+      ...r,
+      previous_balance: 0,
+      total_payable: +bill.toFixed(2),
+      closing_balance: +(bill - paid).toFixed(2),
+    };
+  });
+  return c.json({ items });
 });
 
 purchases.get('/:id', requireRole('admin', 'accounts'), async (c) => {
@@ -27,9 +49,24 @@ purchases.get('/:id', requireRole('admin', 'accounts'), async (c) => {
      WHERE p.id = ?`
   )
     .bind(id)
-    .first();
+    .first<Record<string, unknown>>();
 
   if (!purchase) return c.json({ error: 'Not found' }, 404);
+
+  if (purchase.supplier_id) {
+    const snap = await getMemoLedgerSnapshot(c.env.DB, 'supplier', Number(purchase.supplier_id), id);
+    if (snap) {
+      purchase.previous_balance = snap.previous_balance;
+      purchase.total_payable = snap.total_balance;
+      purchase.closing_balance = snap.closing_balance;
+    }
+  } else {
+    const bill = Number(purchase.final_payable || 0);
+    const paid = Number(purchase.paid_amount || 0);
+    purchase.previous_balance = 0;
+    purchase.total_payable = +bill.toFixed(2);
+    purchase.closing_balance = +(bill - paid).toFixed(2);
+  }
 
   const { results: items } = await c.env.DB.prepare(
     `SELECT pi.*, v.name_en as variant_en, pr.name_en as product_en, v.unit
@@ -191,13 +228,9 @@ purchases.post('/', requireRole('admin', 'accounts'), async (c) => {
     computedLines.map((l) => l.variant_id)
   );
 
-  if (body.supplier_id && dueAmount !== 0) {
-    await c.env.DB.prepare(
-      'UPDATE suppliers SET current_due = current_due + ? WHERE id = ?'
-    )
-      .bind(dueAmount, body.supplier_id)
-      .run();
-  }
+  const partyRecalc = body.supplier_id
+    ? await recalculatePartyLedger(c.env.DB, 'supplier', [body.supplier_id], purchaseId)
+    : { affected_later_memos_count: 0 };
 
   if (paidAmount > 0 && body.account_id) {
     await c.env.DB.prepare('UPDATE accounts SET opening_balance = ROUND(opening_balance - ?, 2) WHERE id = ?')
@@ -243,6 +276,7 @@ purchases.post('/', requireRole('admin', 'accounts'), async (c) => {
         affected_sales_count: recalc.affected_sales_count,
         profit_delta: recalc.profit_delta,
       },
+      party_recalc: partyRecalc,
     },
     201
   );
@@ -308,12 +342,6 @@ purchases.put('/:id', requireRole('admin', 'accounts'), async (c) => {
   await c.env.DB.prepare("DELETE FROM account_transactions WHERE ref_type = 'purchase' AND ref_id = ?").bind(id).run();
   await c.env.DB.prepare("DELETE FROM party_payments WHERE memo_type = 'purchase' AND memo_id = ? AND payment_type = 'cash_paid'").bind(id).run();
   await c.env.DB.prepare('DELETE FROM purchase_items WHERE purchase_id = ?').bind(id).run();
-
-  if (old.supplier_id && old.due_amount !== 0) {
-    await c.env.DB.prepare('UPDATE suppliers SET current_due = ROUND(current_due - ?, 2) WHERE id = ?')
-      .bind(old.due_amount, old.supplier_id)
-      .run();
-  }
 
   // Reverse old payment on old account so editing a paid purchase never double-deducts cash/bank
   if (Number(old.paid_amount || 0) > 0 && old.account_id) {
@@ -411,11 +439,12 @@ purchases.put('/:id', requireRole('admin', 'accounts'), async (c) => {
   ];
   const recalc = await recalculateVariants(c.env.DB, affectedVariantIds);
 
-  if (body.supplier_id && dueAmount !== 0) {
-    await c.env.DB.prepare('UPDATE suppliers SET current_due = current_due + ? WHERE id = ?')
-      .bind(dueAmount, body.supplier_id)
-      .run();
-  }
+  const partyRecalc = await recalculatePartyLedger(
+    c.env.DB,
+    'supplier',
+    [old.supplier_id, body.supplier_id],
+    id
+  );
 
   if (paidAmount > 0 && body.account_id) {
     await c.env.DB.prepare('UPDATE accounts SET opening_balance = ROUND(opening_balance - ?, 2) WHERE id = ?')
@@ -465,6 +494,7 @@ purchases.put('/:id', requireRole('admin', 'accounts'), async (c) => {
       affected_sales_count: recalc.affected_sales_count,
       profit_delta: recalc.profit_delta,
     },
+    party_recalc: partyRecalc,
   });
   } catch (err) {
     return c.json({ error: err instanceof Error ? err.message : String(err) }, 500);

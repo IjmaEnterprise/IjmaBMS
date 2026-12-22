@@ -160,3 +160,21 @@
 - **Next Steps:**
   - Enter any remaining real capital/investor/owner funds in **Capital & Balance Sheet** so calculated Cash in Hand matches your physical cash drawer.
   - Pull on Home PC (`git pull --rebase origin main`) and deploy `backend` & `frontend` to Cloudflare Workers when ready.
+
+---
+
+## 2026-12-22 — Dynamic Chronological Previous Due & Party Ledger Engine (Sales & Purchases)
+- **Root Causes Fixed:**
+  - **Purchase Memo Edit (`PurchasesPage.tsx`):** Replaced `Math.max(0, sup.current_due - p.due_amount)` (which wrongly included future purchase memos and clamped Advances to `0`) with exact chronological `previous_balance` from `GET /api/purchases/:id` and live `GET /api/parties/previous-due`.
+  - **Sales Memo Edit/View (`SalesPage.tsx`, `sales.ts`):** Stopped returning stale Day-1 `sales.previous_balance` on `GET /api/sales/:id` and stopped polluting older memos with future memos on `PUT /api/sales/:id`. Also included `opening_due` and standalone `party_payments` in `GET /api/sales` history running balances.
+- **Changes Made:**
+  - Created `backend/src/lib/partyLedger.ts` (`computePartyLedger`, `computePreviousDueAtPosition`, `getPreviousDueForMemo`, `getMemoLedgerSnapshot`, `computeAllPartyMemosLedger`, `recalculatePartyLedger`) ordered deterministically by `(date ASC, id ASC)` with timestamp tie-breaking for same-day payments, full Advance (negative due) support, and zero DB schema changes.
+  - Added unit test suite `backend/test_party_ledger.ts` covering multi-memo chains, same-day memos, standalone payments/returns between memos, negative advances, and date changes during edit.
+  - Added `GET /api/parties/previous-due?type=customer|supplier&party_id=X&date=YYYY-MM-DD&exclude_id=Y` in `backend/src/routes/parties.ts` and wired `recalculatePartyLedger` across `sales.ts`, `purchases.ts`, `parties.ts`, and `returns.ts`.
+  - Updated `frontend/src/pages/SalesPage.tsx` and `frontend/src/pages/PurchasesPage.tsx` to dynamically refresh `Previous Due` whenever Customer/Supplier, Date, or Edit target changes, render Advances cleanly without clamping, display dynamic `Prev Due` & `Closing Due` in View modals, and show cascade feedback when editing an older memo updates subsequent memos.
+- **Verification:**
+  - All 5 backend unit test suites (`test_party_ledger`, `test_cashflow`, `test_units`, `test_inventory`, `test_journal`): **All passed**.
+  - `backend` (`tsc --noEmit`) & `frontend` (`tsc -b && vite build`): **0 errors**.
+  - Live multi-memo verification on real DB: Confirmed Hanzala SSG Lighting (3 purchase memos → `0 → 34,132.28 → 34,545.28`) and Mamun Mama (same-day Memos `#137` & `#138` → `0 → 43,491.23 → 67,555.23`) match `GET /:id`, `GET /`, `GET /api/parties/previous-due`, and party `current_due` with `0.00` discrepancy.
+- **Next Steps:**
+  - Pull on Home PC (`git pull --rebase origin main`) and deploy `backend` & `frontend` to Cloudflare Workers when ready.

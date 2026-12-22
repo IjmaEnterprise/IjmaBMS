@@ -107,7 +107,7 @@ export default function PurchasesPage() {
   const [histPage, setHistPage] = useState(1);
   const [histPerPage, setHistPerPage] = useState(10);
   const [viewMemo, setViewMemo] = useState<{
-    purchase: PurchaseRow & { subtotal: number; group_discount_total: number; net_amount: number; extra_deduction_1_label: string; extra_deduction_1_amount: number; extra_deduction_2_label: string; extra_deduction_2_amount: number; notes: string };
+    purchase: PurchaseRow & { subtotal: number; group_discount_total: number; net_amount: number; extra_deduction_1_label: string; extra_deduction_1_amount: number; extra_deduction_2_label: string; extra_deduction_2_amount: number; previous_balance?: number; total_payable?: number; closing_balance?: number; notes: string };
     items: Array<{ id: number; product_en: string; variant_en: string; unit: string; qty: number; unit_price: number; discount_pct: number; net_value: number; exact_unit_cost: number }>;
   } | null>(null);
 
@@ -126,13 +126,35 @@ export default function PurchasesPage() {
     load();
   }, []);
 
+  // Dynamically fetch chronological Previous Due whenever Supplier, Purchase Date, or Edit target changes
+  useEffect(() => {
+    if (!supplierId) {
+      setPreviousDue(0);
+      return;
+    }
+    let cancelled = false;
+    const qs = new URLSearchParams({
+      type: 'supplier',
+      party_id: supplierId,
+      date: date || new Date().toISOString().slice(0, 10),
+    });
+    if (editingId) qs.set('exclude_id', String(editingId));
+    api<{ previous_due: number }>(`/api/parties/previous-due?${qs.toString()}`)
+      .then((res) => {
+        if (!cancelled) setPreviousDue(Number(res.previous_due || 0));
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [supplierId, date, editingId]);
+
   const handleSupplierChange = (id: string) => {
     setSupplierId(id);
     const s = suppliers.find((x) => x.id === Number(id));
     if (s) {
       setPhone(s.phone || '');
       setAddress(s.address || '');
-      setPreviousDue(s.current_due || 0);
     } else {
       setPreviousDue(0);
     }
@@ -214,6 +236,7 @@ export default function PurchasesPage() {
         transport_cost: number;
         paid_amount: number;
         due_amount?: number;
+        previous_balance?: number;
         account_id: number | null;
         notes: string;
       };
@@ -234,7 +257,7 @@ export default function PurchasesPage() {
     const sup = suppliers.find((s) => s.id === Number(p.supplier_id));
     setPhone(sup?.phone || '');
     setAddress(sup?.address || '');
-    setPreviousDue(sup ? Math.max(0, Number(sup.current_due || 0) - Number(p.due_amount || 0)) : 0);
+    setPreviousDue(Number(p.previous_balance ?? 0));
     setExtraDiscount(String(p.extra_deduction_1_amount || 0));
     setMemoDiscPct(p.extra_deduction_2_label ? String(p.extra_deduction_2_label).replace('%', '') : '0');
     setTransportCost(String(p.transport_cost || 0));
@@ -282,6 +305,7 @@ export default function PurchasesPage() {
       const res = await api<{
         memo_no: string;
         recalc?: { affected_sales_count?: number; profit_delta?: number };
+        party_recalc?: { affected_later_memos_count?: number };
       }>(url, {
       method,
       body: JSON.stringify({
@@ -322,7 +346,10 @@ export default function PurchasesPage() {
         affected > 0
           ? ` (${affected} related sale${affected > 1 ? 's' : ''} recalculated, Profit Δ: ${delta >= 0 ? '+' : ''}৳${delta.toFixed(2)})`
           : '';
-      setSavedMsg(`${editingId ? 'Updated' : 'Saved'} Purchase #${res.memo_no} & synced FIFO cost${recalcNote}`);
+      const laterMemos = res.party_recalc?.affected_later_memos_count || 0;
+      const supCascade =
+        laterMemos > 0 ? ` · ${laterMemos} later supplier memo${laterMemos > 1 ? 's' : ''} synced` : '';
+      setSavedMsg(`${editingId ? 'Updated' : 'Saved'} Purchase #${res.memo_no} & synced FIFO cost${recalcNote}${supCascade}`);
       setTimeout(() => setSavedMsg(''), 5000);
       clearAll();
       load();
@@ -608,9 +635,11 @@ export default function PurchasesPage() {
             <span className="font-bold">৳ {subtotal.toFixed(2)}</span>
           </div>
 
-          <div className="flex justify-between items-center p-2.5 rounded-lg bg-amber-50 text-amber-800 text-sm">
-            <span>Previous Due</span>
-            <span className="font-bold">৳ {previousDue.toFixed(2)}</span>
+          <div className={`flex justify-between items-center p-2.5 rounded-lg text-sm ${previousDue < 0 ? 'bg-emerald-50 text-emerald-800' : 'bg-amber-50 text-amber-800'}`}>
+            <span>{previousDue < 0 ? 'Previous Advance' : 'Previous Due'}</span>
+            <span className="font-bold">
+              {previousDue < 0 ? `−৳ ${Math.abs(previousDue).toFixed(2)}` : `৳ ${previousDue.toFixed(2)}`}
+            </span>
           </div>
 
           <div className="flex justify-between items-center p-2.5 rounded-lg bg-emerald-50 text-emerald-800 text-sm gap-2">
@@ -663,8 +692,10 @@ export default function PurchasesPage() {
           </div>
 
           <div className="flex justify-between items-center p-2.5 rounded-lg bg-blue-50 text-blue-900 text-sm">
-            <span className="font-semibold">Due Amount</span>
-            <span className="font-bold">৳ {dueAmount.toFixed(2)}</span>
+            <span className="font-semibold">{dueAmount < 0 ? 'Advance Balance' : 'Due Amount'}</span>
+            <span className={`font-bold ${dueAmount < 0 ? 'text-emerald-700' : ''}`}>
+              {dueAmount < 0 ? `Adv ৳ ${Math.abs(dueAmount).toFixed(2)}` : `৳ ${dueAmount.toFixed(2)}`}
+            </span>
           </div>
 
           <div>
@@ -923,11 +954,22 @@ export default function PurchasesPage() {
                 </tbody>
               </table>
             </div>
-            <div className="bg-slate-50 rounded-lg p-3 grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
+            <div className="bg-slate-50 rounded-lg p-3 grid grid-cols-2 sm:grid-cols-5 gap-2 text-xs">
               <div>Subtotal: <span className="font-semibold">৳ {viewMemo.purchase.subtotal.toFixed(2)}</span></div>
               <div>Final Payable: <span className="font-bold text-slate-900">৳ {viewMemo.purchase.final_payable.toFixed(2)}</span></div>
+              <div>
+                {Number(viewMemo.purchase.previous_balance || 0) < 0 ? 'Prev Advance: ' : 'Prev Due: '}
+                <span className={`font-semibold ${Number(viewMemo.purchase.previous_balance || 0) < 0 ? 'text-emerald-600' : 'text-amber-700'}`}>
+                  ৳ {Math.abs(Number(viewMemo.purchase.previous_balance || 0)).toFixed(2)}
+                </span>
+              </div>
               <div>Paid: <span className="font-semibold text-emerald-600">৳ {viewMemo.purchase.paid_amount.toFixed(2)}</span></div>
-              <div>Due: <span className="font-semibold text-rose-600">৳ {viewMemo.purchase.due_amount.toFixed(2)}</span></div>
+              <div>
+                {Number(viewMemo.purchase.closing_balance ?? viewMemo.purchase.due_amount) < 0 ? 'Advance: ' : 'Closing Due: '}
+                <span className={`font-semibold ${Number(viewMemo.purchase.closing_balance ?? viewMemo.purchase.due_amount) < 0 ? 'text-emerald-600' : 'text-rose-600'}`}>
+                  ৳ {Math.abs(Number(viewMemo.purchase.closing_balance ?? viewMemo.purchase.due_amount)).toFixed(2)}
+                </span>
+              </div>
             </div>
           </div>
         </div>

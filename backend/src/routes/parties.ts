@@ -1,10 +1,35 @@
 import { Hono } from 'hono';
 import { authMiddleware, requireRole } from '../middleware/auth';
 import { assertPeriodOpen } from '../lib/journal';
+import { getPreviousDueForMemo, recalculatePartyLedger } from '../lib/partyLedger';
 import type { AppVariables, Env } from '../types';
 
 const parties = new Hono<{ Bindings: Env; Variables: AppVariables }>();
 parties.use('*', authMiddleware);
+
+// Dynamic chronological Previous Due lookup for Sales & Purchase forms (New & Edit)
+parties.get('/previous-due', async (c) => {
+  const type = c.req.query('type');
+  const partyId = Number(c.req.query('party_id') || 0);
+  const date = (c.req.query('date') || new Date().toISOString().slice(0, 10)).slice(0, 10);
+  const excludeIdRaw = c.req.query('exclude_id');
+  const excludeMemoId = excludeIdRaw ? Number(excludeIdRaw) : null;
+
+  if (type !== 'customer' && type !== 'supplier') {
+    return c.json({ error: 'type must be customer or supplier' }, 400);
+  }
+  if (!partyId) {
+    return c.json({ previous_due: 0, current_due: 0, date });
+  }
+
+  const res = await getPreviousDueForMemo(c.env.DB, {
+    partyType: type,
+    partyId,
+    date,
+    excludeMemoId,
+  });
+  return c.json({ ...res, date });
+});
 
 // --- Customers (Retailers) ---
 parties.get('/customers', async (c) => {
@@ -264,24 +289,13 @@ parties.post('/:type/:id/payments', requireRole('admin', 'accounts', 'sales'), a
     .run();
 
   if (type === 'supplier') {
-    await c.env.DB.prepare('UPDATE suppliers SET current_due = ROUND(current_due - ?, 2) WHERE id = ?').bind(amount, id).run();
-    // Do NOT mutate purchases.paid_amount (would double-count with party_payments in current_due & cash flow)
-    if (body.memo_id && body.memo_type === 'purchase') {
-      await c.env.DB.prepare('UPDATE purchases SET due_amount = ROUND(MAX(0, due_amount - ?), 2) WHERE id = ?')
-        .bind(amount, body.memo_id)
-        .run();
-    }
     await c.env.DB.prepare('UPDATE accounts SET opening_balance = ROUND(opening_balance - ?, 2) WHERE id = ?').bind(amount, accountId).run();
   } else {
-    await c.env.DB.prepare('UPDATE customers SET current_due = ROUND(current_due - ?, 2) WHERE id = ?').bind(amount, id).run();
-    // Do NOT mutate sales.paid_amount (would double-count); update closing_balance safely (sales has no due_amount column)
-    if (body.memo_id && body.memo_type === 'sale') {
-      await c.env.DB.prepare('UPDATE sales SET closing_balance = ROUND(MAX(0, closing_balance - ?), 2) WHERE id = ?')
-        .bind(amount, body.memo_id)
-        .run();
-    }
     await c.env.DB.prepare('UPDATE accounts SET opening_balance = ROUND(opening_balance + ?, 2) WHERE id = ?').bind(amount, accountId).run();
   }
+
+  // Chronologically replay this party's ledger so all subsequent memos and current_due stay 100% synced
+  await recalculatePartyLedger(c.env.DB, type, [id]);
 
   return c.json({ id: res.meta.last_row_id }, 201);
 });

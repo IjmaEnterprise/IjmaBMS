@@ -4,6 +4,7 @@ import { authMiddleware } from '../middleware/auth';
 import { recalculateVariants } from '../lib/inventory';
 import { assertPeriodOpen } from '../lib/journal';
 import { getGojPerCoil, parseReturnUnitTag, resolveLinePricing, toDisplaySaleItem } from '../lib/units';
+import { recalculatePartyLedger } from '../lib/partyLedger';
 
 const returns = new Hono<{ Bindings: Env; Variables: AppVariables }>();
 returns.use('*', authMiddleware);
@@ -142,6 +143,13 @@ returns.post('/', async (c) => {
   }
 
   await recalculateVariants(c.env.DB, [variantId]);
+  if (refundMethod === 'due_adjust' && partyId) {
+    await recalculatePartyLedger(
+      c.env.DB,
+      returnType === 'sale_return' ? 'customer' : 'supplier',
+      [partyId]
+    );
+  }
 
   return c.json({ id: returnId }, 201);
 });

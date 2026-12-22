@@ -4,6 +4,7 @@ import { recalculateVariants } from '../lib/inventory';
 import { assertPeriodOpen } from '../lib/journal';
 import { logAudit } from '../lib/audit';
 import { getGojPerCoil, resolveLinePricing, toDisplaySaleItem } from '../lib/units';
+import { computeAllPartyMemosLedger, getMemoLedgerSnapshot, getPreviousDueForMemo, recalculatePartyLedger } from '../lib/partyLedger';
 import type { AppVariables, Env } from '../types';
 
 const sales = new Hono<{ Bindings: Env; Variables: AppVariables }>();
@@ -37,28 +38,27 @@ sales.get('/', async (c) => {
      ORDER BY s.id DESC LIMIT 100`
   ).all<Record<string, unknown>>();
 
-  const { results: balRows } = await c.env.DB.prepare(
-    `SELECT id, customer_id, net_total, paid_amount
-     FROM sales
-     WHERE customer_id IS NOT NULL
-     ORDER BY date ASC, id ASC`
-  ).all<{ id: number; customer_id: number; net_total: number; paid_amount: number }>();
-
-  const runningByCustomer = new Map<number, number>();
-  const dynamicClosingById = new Map<number, number>();
-  for (const b of balRows) {
-    const prev = runningByCustomer.get(b.customer_id) ?? 0;
-    const next = +(prev + Number(b.net_total || 0) - Number(b.paid_amount || 0)).toFixed(2);
-    runningByCustomer.set(b.customer_id, next);
-    dynamicClosingById.set(b.id, next);
-  }
+  const ledgerByMemoId = await computeAllPartyMemosLedger(c.env.DB, 'customer');
 
   const enriched = results.map((r) => {
     const id = Number(r.id);
-    const closing_balance = r.customer_id
-      ? (dynamicClosingById.get(id) ?? Number(r.closing_balance || 0))
-      : +(Number(r.net_total || 0) - Number(r.paid_amount || 0)).toFixed(2);
-    return { ...r, closing_balance };
+    const snap = r.customer_id ? ledgerByMemoId.get(id) : undefined;
+    if (snap) {
+      return {
+        ...r,
+        previous_balance: snap.previous_balance,
+        total_receivable: snap.total_balance,
+        closing_balance: snap.closing_balance,
+      };
+    }
+    const net = Number(r.net_total || 0);
+    const paid = Number(r.paid_amount || 0);
+    return {
+      ...r,
+      previous_balance: 0,
+      total_receivable: +net.toFixed(2),
+      closing_balance: +(net - paid).toFixed(2),
+    };
   });
 
   const items =
@@ -155,10 +155,12 @@ sales.post('/', requireRole('admin', 'sales', 'accounts'), async (c) => {
 
   let previousBalance = 0;
   if (body.customer_id) {
-    const cust = await c.env.DB.prepare('SELECT current_due FROM customers WHERE id = ?')
-      .bind(body.customer_id)
-      .first<{ current_due: number }>();
-    previousBalance = cust?.current_due ?? 0;
+    const prevInfo = await getPreviousDueForMemo(c.env.DB, {
+      partyType: 'customer',
+      partyId: Number(body.customer_id),
+      date,
+    });
+    previousBalance = prevInfo.previous_due;
   }
 
   const totalReceivable = Number((netTotal + previousBalance).toFixed(2));
@@ -249,11 +251,9 @@ sales.post('/', requireRole('admin', 'sales', 'accounts'), async (c) => {
     .bind(saleId)
     .run();
 
-  if (body.customer_id) {
-    await c.env.DB.prepare('UPDATE customers SET current_due = ? WHERE id = ?')
-      .bind(closingBalance, body.customer_id)
-      .run();
-  }
+  const partyRecalc = body.customer_id
+    ? await recalculatePartyLedger(c.env.DB, 'customer', [body.customer_id], saleId)
+    : { affected_later_memos_count: 0 };
 
   if (paidAmount > 0 && body.account_id) {
     await c.env.DB.prepare('UPDATE accounts SET opening_balance = ROUND(opening_balance + ?, 2) WHERE id = ?')
@@ -294,10 +294,12 @@ sales.post('/', requireRole('admin', 'sales', 'accounts'), async (c) => {
       id: saleId,
       memo_no: memoNo,
       net_total: netTotal,
+      previous_balance: previousBalance,
       closing_balance: closingBalance,
       recalc: {
         estimated_sales_count: recalc.estimated_sales_count,
       },
+      party_recalc: partyRecalc,
     },
     201
   );
@@ -305,8 +307,22 @@ sales.post('/', requireRole('admin', 'sales', 'accounts'), async (c) => {
 
 sales.get('/:id', async (c) => {
   const id = Number(c.req.param('id'));
-  const sale = await c.env.DB.prepare('SELECT * FROM sales WHERE id = ?').bind(id).first();
+  const sale = await c.env.DB.prepare('SELECT * FROM sales WHERE id = ?').bind(id).first<Record<string, unknown>>();
   if (!sale) return c.json({ error: 'Not found' }, 404);
+  if (sale.customer_id) {
+    const snap = await getMemoLedgerSnapshot(c.env.DB, 'customer', Number(sale.customer_id), id);
+    if (snap) {
+      sale.previous_balance = snap.previous_balance;
+      sale.total_receivable = snap.total_balance;
+      sale.closing_balance = snap.closing_balance;
+    }
+  } else {
+    const net = Number(sale.net_total || 0);
+    const paid = Number(sale.paid_amount || 0);
+    sale.previous_balance = 0;
+    sale.total_receivable = +net.toFixed(2);
+    sale.closing_balance = +(net - paid).toFixed(2);
+  }
   const gojPerCoil = await getGojPerCoil(c.env.DB);
   const { results: rawItems } = await c.env.DB.prepare(
     `SELECT si.*, v.name_en as variant_en, p.name_en as product_en, v.unit
@@ -400,13 +416,6 @@ sales.put('/:id', requireRole('admin', 'sales', 'accounts'), async (c) => {
   await c.env.DB.prepare("DELETE FROM party_payments WHERE memo_type = 'sale' AND memo_id = ? AND payment_type = 'cash_paid'").bind(id).run();
   await c.env.DB.prepare('DELETE FROM sale_items WHERE sale_id = ?').bind(id).run();
 
-  if (old.customer_id) {
-    const netDelta = old.net_total - old.paid_amount;
-    await c.env.DB.prepare('UPDATE customers SET current_due = ROUND(current_due - ?, 2) WHERE id = ?')
-      .bind(netDelta, old.customer_id)
-      .run();
-  }
-
   // Reverse old receipt on old account so editing a paid sale never double-adds cash/bank
   if (Number(old.paid_amount || 0) > 0 && old.account_id) {
     await c.env.DB.prepare('UPDATE accounts SET opening_balance = ROUND(opening_balance - ?, 2) WHERE id = ?')
@@ -461,10 +470,13 @@ sales.put('/:id', requireRole('admin', 'sales', 'accounts'), async (c) => {
 
   let previousBalance = 0;
   if (body.customer_id) {
-    const cust = await c.env.DB.prepare('SELECT current_due FROM customers WHERE id = ?')
-      .bind(body.customer_id)
-      .first<{ current_due: number }>();
-    previousBalance = cust?.current_due ?? 0;
+    const prevInfo = await getPreviousDueForMemo(c.env.DB, {
+      partyType: 'customer',
+      partyId: Number(body.customer_id),
+      date,
+      excludeMemoId: id,
+    });
+    previousBalance = prevInfo.previous_due;
   }
 
   const totalReceivable = Number((netTotal + previousBalance).toFixed(2));
@@ -518,11 +530,12 @@ sales.put('/:id', requireRole('admin', 'sales', 'accounts'), async (c) => {
     .bind(id)
     .run();
 
-  if (body.customer_id) {
-    await c.env.DB.prepare('UPDATE customers SET current_due = ? WHERE id = ?')
-      .bind(closingBalance, body.customer_id)
-      .run();
-  }
+  const partyRecalc = await recalculatePartyLedger(
+    c.env.DB,
+    'customer',
+    [old.customer_id, body.customer_id],
+    id
+  );
 
   if (paidAmount > 0 && body.account_id) {
     await c.env.DB.prepare('UPDATE accounts SET opening_balance = ROUND(opening_balance + ?, 2) WHERE id = ?')
@@ -568,11 +581,13 @@ sales.put('/:id', requireRole('admin', 'sales', 'accounts'), async (c) => {
     id,
     memo_no: memoNo,
     net_total: netTotal,
+    previous_balance: previousBalance,
     closing_balance: closingBalance,
     recalc: {
       affected_sales_count: recalc.affected_sales_count,
       profit_delta: recalc.profit_delta,
     },
+    party_recalc: partyRecalc,
   });
 });
 

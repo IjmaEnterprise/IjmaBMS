@@ -83,7 +83,7 @@ export default function SalesPage() {
   const [gojPerCoil, setGojPerCoil] = useState(108);
   const [editingId, setEditingId] = useState<number | null>(null);
   const [viewSale, setViewSale] = useState<{
-    sale: SaleRow & { subtotal?: number; less_commission?: number; delivery_cost?: number; notes?: string };
+    sale: SaleRow & { subtotal?: number; less_commission?: number; delivery_cost?: number; previous_balance?: number; total_receivable?: number; notes?: string };
     items: {
       product_en: string;
       variant_en: string;
@@ -131,6 +131,29 @@ export default function SalesPage() {
     load();
   }, []);
 
+  // Dynamically fetch chronological Previous Due whenever Customer, Sale Date, or Edit target changes
+  useEffect(() => {
+    if (!customerId) {
+      setPreviousDue(0);
+      return;
+    }
+    let cancelled = false;
+    const qs = new URLSearchParams({
+      type: 'customer',
+      party_id: customerId,
+      date: date || new Date().toISOString().slice(0, 10),
+    });
+    if (editingId) qs.set('exclude_id', String(editingId));
+    api<{ previous_due: number }>(`/api/parties/previous-due?${qs.toString()}`)
+      .then((res) => {
+        if (!cancelled) setPreviousDue(Number(res.previous_due || 0));
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [customerId, date, editingId]);
+
   const getUnitFactor = (u?: string) => (u === 'Goj' ? gojPerCoil : u === 'Meter' ? 100 : 1);
 
   const handleCustomerChange = (id: string) => {
@@ -140,7 +163,6 @@ export default function SalesPage() {
       setCustomerName(c.name);
       setPhone(c.phone || '');
       setAddress(c.address || '');
-      setPreviousDue(c.current_due || 0);
     } else {
       setPreviousDue(0);
     }
@@ -323,6 +345,7 @@ export default function SalesPage() {
       const res = await api<{
         memo_no: string;
         recalc?: { affected_sales_count?: number; profit_delta?: number; estimated_sales_count?: number };
+        party_recalc?: { affected_later_memos_count?: number };
       }>(url, {
         method,
         body: JSON.stringify({
@@ -360,7 +383,10 @@ export default function SalesPage() {
         res.recalc?.estimated_sales_count
           ? ' (Note: sold before purchase — cost estimated until purchase is entered)'
           : '';
-      setSavedMsg(`${editingId ? 'Updated' : 'Saved'} Memo #${res.memo_no} using historical FIFO cost!${estNote}`);
+      const laterMemos = res.party_recalc?.affected_later_memos_count || 0;
+      const cascadeNote =
+        laterMemos > 0 ? ` (${laterMemos} later customer memo${laterMemos > 1 ? 's' : ''} updated)` : '';
+      setSavedMsg(`${editingId ? 'Updated' : 'Saved'} Memo #${res.memo_no} using historical FIFO cost!${cascadeNote}${estNote}`);
       setTimeout(() => setSavedMsg(''), 5000);
       clearAll();
       load();
@@ -718,9 +744,11 @@ export default function SalesPage() {
             <span>Sub Total</span>
             <span className="font-bold">৳ {subtotal.toFixed(2)}</span>    </div>
 
-          <div className="flex justify-between items-center p-2.5 rounded-lg bg-amber-50 text-amber-800 text-sm">
-            <span>Previous Due</span>
-            <span className="font-bold">৳ {previousDue.toFixed(2)}</span>    </div>
+          <div className={`flex justify-between items-center p-2.5 rounded-lg text-sm ${previousDue < 0 ? 'bg-emerald-50 text-emerald-800' : 'bg-amber-50 text-amber-800'}`}>
+            <span>{previousDue < 0 ? 'Previous Advance' : 'Previous Due'}</span>
+            <span className="font-bold">
+              {previousDue < 0 ? `−৳ ${Math.abs(previousDue).toFixed(2)}` : `৳ ${previousDue.toFixed(2)}`}
+            </span>    </div>
 
           <div className="flex justify-between items-center p-2.5 rounded-lg bg-purple-50 text-purple-800 text-sm">
             <span>Delivery / Load</span>
@@ -761,8 +789,10 @@ export default function SalesPage() {
             <span className="font-bold">৳ {totalAmount.toFixed(2)}</span>    </div>
 
           <div className="flex justify-between items-center p-2.5 rounded-lg bg-blue-50 text-blue-900 text-sm">
-            <span className="font-semibold">Due Amount</span>
-            <span className="font-bold">৳ {dueAmount.toFixed(2)}</span>    </div>
+            <span className="font-semibold">{dueAmount < 0 ? 'Advance Balance' : 'Due Amount'}</span>
+            <span className={`font-bold ${dueAmount < 0 ? 'text-emerald-700' : ''}`}>
+              {dueAmount < 0 ? `Adv ৳ ${Math.abs(dueAmount).toFixed(2)}` : `৳ ${dueAmount.toFixed(2)}`}
+            </span>    </div>
 
           {showProfit && (
             <div className="flex justify-between items-center p-2.5 rounded-lg bg-emerald-100 text-emerald-900 text-sm print:hidden">
@@ -1031,8 +1061,19 @@ export default function SalesPage() {
             </table>
             <div className="flex flex-wrap justify-between gap-2 text-sm bg-slate-50 p-3 rounded-lg">
               <div>Net Total: <b>৳ {Number(viewSale.sale.net_total).toFixed(2)}</b></div>
+              <div>
+                {Number(viewSale.sale.previous_balance || 0) < 0 ? 'Prev Advance: ' : 'Prev Due: '}
+                <b className={Number(viewSale.sale.previous_balance || 0) < 0 ? 'text-emerald-600' : 'text-amber-700'}>
+                  ৳ {Math.abs(Number(viewSale.sale.previous_balance || 0)).toFixed(2)}
+                </b>
+              </div>
               <div>Paid: <b className="text-emerald-600">৳ {Number(viewSale.sale.paid_amount).toFixed(2)}</b></div>
-              <div>Due: <b className="text-rose-600">৳ {Number(viewSale.sale.closing_balance).toFixed(2)}</b></div>
+              <div>
+                {Number(viewSale.sale.closing_balance) < 0 ? 'Advance: ' : 'Closing Due: '}
+                <b className={Number(viewSale.sale.closing_balance) < 0 ? 'text-emerald-600' : 'text-rose-600'}>
+                  ৳ {Math.abs(Number(viewSale.sale.closing_balance)).toFixed(2)}
+                </b>
+              </div>
             </div>
           </div>
         </div>
