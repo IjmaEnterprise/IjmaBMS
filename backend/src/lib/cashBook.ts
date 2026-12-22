@@ -1,0 +1,734 @@
+import type { ForwardLedgerResult } from './cashflow';
+
+const round2 = (n: number) => Math.round((Number(n || 0) + Number.EPSILON) * 100) / 100;
+
+export interface CashBookEntry {
+  id: string;
+  date: string;
+  category: string;
+  sub_category?: string;
+  ref: string;
+  particulars: string;
+  account_id: number;
+  account_name: string;
+  amount: number;
+  route: string;
+}
+
+export interface CreditDueEntry {
+  id: string;
+  date: string;
+  ref: string;
+  party: string;
+  bill: number;
+  paid: number;
+  due: number; // positive = new due added; negative = credit note (return due_adjust)
+  is_return_credit?: boolean;
+  route: string;
+}
+
+export interface CashBookDay {
+  date: string;
+  opening_cash: number;
+  cash_in: CashBookEntry[];
+  cash_out: CashBookEntry[];
+  total_in: number;
+  total_out: number;
+  closing_cash: number;
+  is_balanced: boolean;
+  due_sales: CreditDueEntry[];
+  due_purchases: CreditDueEntry[];
+  total_due_sales: number;
+  total_due_purchases: number;
+  in_by_category: Record<string, number>;
+  out_by_category: Record<string, number>;
+}
+
+export interface CashBookResponse {
+  from: string;
+  to: string;
+  account_id: number | null; // null = All Cash & Bank
+  accounts: Array<{ id: number; name: string; type: string; balance: number }>;
+  period_opening_cash: number;
+  period_total_in: number;
+  period_total_out: number;
+  period_closing_cash: number;
+  period_due_sales: number;
+  period_due_purchases: number;
+  in_by_category: Record<string, number>;
+  out_by_category: Record<string, number>;
+  days: CashBookDay[];
+  reconciled_with_forward_ledger: boolean;
+}
+
+export function enumerateDateRange(from: string, to: string, maxDays = 93): string[] {
+  const out: string[] = [];
+  if (!from || !to || from > to) return out;
+  const cur = new Date(`${from}T00:00:00Z`);
+  const end = new Date(`${to}T00:00:00Z`);
+  if (Number.isNaN(cur.getTime()) || Number.isNaN(end.getTime())) return out;
+  while (cur <= end && out.length < maxDays) {
+    out.push(cur.toISOString().slice(0, 10));
+    cur.setUTCDate(cur.getUTCDate() + 1);
+  }
+  return out;
+}
+
+export function buildCashBookDays(opts: {
+  from: string;
+  to: string;
+  initialOpeningCash: number;
+  cashInEntries: CashBookEntry[];
+  cashOutEntries: CashBookEntry[];
+  dueSalesEntries: CreditDueEntry[];
+  duePurchasesEntries: CreditDueEntry[];
+}): {
+  days: CashBookDay[];
+  period_opening_cash: number;
+  period_total_in: number;
+  period_total_out: number;
+  period_closing_cash: number;
+  period_due_sales: number;
+  period_due_purchases: number;
+  in_by_category: Record<string, number>;
+  out_by_category: Record<string, number>;
+} {
+  const dates = enumerateDateRange(opts.from, opts.to);
+  const inByDate = new Map<string, CashBookEntry[]>();
+  const outByDate = new Map<string, CashBookEntry[]>();
+  const dueSByDate = new Map<string, CreditDueEntry[]>();
+  const duePByDate = new Map<string, CreditDueEntry[]>();
+
+  for (const r of opts.cashInEntries) {
+    if (!inByDate.has(r.date)) inByDate.set(r.date, []);
+    inByDate.get(r.date)!.push(r);
+  }
+  for (const r of opts.cashOutEntries) {
+    if (!outByDate.has(r.date)) outByDate.set(r.date, []);
+    outByDate.get(r.date)!.push(r);
+  }
+  for (const r of opts.dueSalesEntries) {
+    if (!dueSByDate.has(r.date)) dueSByDate.set(r.date, []);
+    dueSByDate.get(r.date)!.push(r);
+  }
+  for (const r of opts.duePurchasesEntries) {
+    if (!duePByDate.has(r.date)) duePByDate.set(r.date, []);
+    duePByDate.get(r.date)!.push(r);
+  }
+
+  let running = round2(opts.initialOpeningCash);
+  const periodOpening = running;
+  let periodIn = 0;
+  let periodOut = 0;
+  let periodDueS = 0;
+  let periodDueP = 0;
+  const periodInCats: Record<string, number> = {};
+  const periodOutCats: Record<string, number> = {};
+
+  const days: CashBookDay[] = [];
+
+  for (const date of dates) {
+    const dayIn = inByDate.get(date) || [];
+    const dayOut = outByDate.get(date) || [];
+    const dayDueS = dueSByDate.get(date) || [];
+    const dayDueP = duePByDate.get(date) || [];
+
+    const opening = running;
+    const totalIn = round2(dayIn.reduce((s, r) => s + Number(r.amount || 0), 0));
+    const totalOut = round2(dayOut.reduce((s, r) => s + Number(r.amount || 0), 0));
+    const closing = round2(opening + totalIn - totalOut);
+    const totalDueS = round2(dayDueS.reduce((s, r) => s + Number(r.due || 0), 0));
+    const totalDueP = round2(dayDueP.reduce((s, r) => s + Number(r.due || 0), 0));
+
+    const inCatMap: Record<string, number> = {};
+    for (const r of dayIn) {
+      inCatMap[r.category] = round2((inCatMap[r.category] || 0) + r.amount);
+      periodInCats[r.category] = round2((periodInCats[r.category] || 0) + r.amount);
+    }
+    const outCatMap: Record<string, number> = {};
+    for (const r of dayOut) {
+      outCatMap[r.category] = round2((outCatMap[r.category] || 0) + r.amount);
+      periodOutCats[r.category] = round2((periodOutCats[r.category] || 0) + r.amount);
+    }
+
+    // Double-entry balance check: (OpeningDr + CashIn + ClosingOverdraftDr) === (OpeningOverdraftCr + CashOut + ClosingCr)
+    const drSide = (opening >= 0 ? opening : 0) + totalIn + (closing < 0 ? Math.abs(closing) : 0);
+    const crSide = (opening < 0 ? Math.abs(opening) : 0) + totalOut + (closing >= 0 ? closing : 0);
+
+    days.push({
+      date,
+      opening_cash: opening,
+      cash_in: dayIn,
+      cash_out: dayOut,
+      total_in: totalIn,
+      total_out: totalOut,
+      closing_cash: closing,
+      is_balanced: Math.abs(drSide - crSide) < 0.01,
+      due_sales: dayDueS,
+      due_purchases: dayDueP,
+      total_due_sales: totalDueS,
+      total_due_purchases: totalDueP,
+      in_by_category: inCatMap,
+      out_by_category: outCatMap,
+    });
+
+    periodIn = round2(periodIn + totalIn);
+    periodOut = round2(periodOut + totalOut);
+    periodDueS = round2(periodDueS + totalDueS);
+    periodDueP = round2(periodDueP + totalDueP);
+    running = closing;
+  }
+
+  return {
+    days,
+    period_opening_cash: periodOpening,
+    period_total_in: periodIn,
+    period_total_out: periodOut,
+    period_closing_cash: running,
+    period_due_sales: periodDueS,
+    period_due_purchases: periodDueP,
+    in_by_category: periodInCats,
+    out_by_category: periodOutCats,
+  };
+}
+
+/**
+ * Queries D1 and assembles the complete, CA-accurate Daily Cash & Credit Book
+ * for any date range (`from`..`to`), optionally scoped to a specific Cash/Bank account.
+ */
+export async function getCashBookData(
+  db: D1Database,
+  opts: {
+    from: string;
+    to: string;
+    accountId?: number | null;
+    openingLedger: ForwardLedgerResult;
+    closingLedger: ForwardLedgerResult;
+  }
+): Promise<CashBookResponse> {
+  const from = opts.from;
+  const to = opts.to;
+  const filterAccId = opts.accountId && opts.accountId > 0 ? opts.accountId : null;
+  const { openingLedger, closingLedger } = opts;
+
+  const [salesRes, purRes, expRes, capRes, payRes, retRes, mobRes, cardRes, trRes, recRes] =
+    await Promise.all([
+      db
+        .prepare(
+          `SELECT s.id, s.date, s.memo_no, s.net_total, s.paid_amount,
+                  COALESCE(s.account_id, 1) as account_id,
+                  COALESCE(NULLIF(s.customer_name, ''), c.name, 'Walk-in') as customer_name
+           FROM sales s
+           LEFT JOIN customers c ON c.id = s.customer_id
+           WHERE s.date >= ? AND s.date <= ?
+           ORDER BY s.date ASC, s.id ASC`
+        )
+        .bind(from, to)
+        .all<{ id: number; date: string; memo_no: string; net_total: number; paid_amount: number; account_id: number; customer_name: string }>(),
+      db
+        .prepare(
+          `SELECT p.id, p.date, p.memo_no, p.final_payable, p.paid_amount,
+                  COALESCE(p.account_id, 1) as account_id,
+                  COALESCE(NULLIF(p.supplier_name, ''), s.name, 'Supplier') as supplier_name
+           FROM purchases p
+           LEFT JOIN suppliers s ON s.id = p.supplier_id
+           WHERE p.date >= ? AND p.date <= ?
+           ORDER BY p.date ASC, p.id ASC`
+        )
+        .bind(from, to)
+        .all<{ id: number; date: string; memo_no: string; final_payable: number; paid_amount: number; account_id: number; supplier_name: string }>(),
+      db
+        .prepare(
+          `SELECT id, date, category, COALESCE(accounting_type, 'operating_expense') as accounting_type,
+                  amount, COALESCE(account_id, 1) as account_id, COALESCE(note, '') as note
+           FROM expenses
+           WHERE date >= ? AND date <= ?
+           ORDER BY date ASC, id ASC`
+        )
+        .bind(from, to)
+        .all<{ id: number; date: string; category: string; accounting_type: string; amount: number; account_id: number; note: string }>(),
+      db
+        .prepare(
+          `SELECT id, date, source, amount, COALESCE(account_id, 1) as account_id, COALESCE(note, '') as note
+           FROM capital_entries
+           WHERE date >= ? AND date <= ?
+           ORDER BY date ASC, id ASC`
+        )
+        .bind(from, to)
+        .all<{ id: number; date: string; source: string; amount: number; account_id: number; note: string }>()
+        .catch(() => ({ results: [] as Array<{ id: number; date: string; source: string; amount: number; account_id: number; note: string }> })),
+      db
+        .prepare(
+          `SELECT pp.id,
+                  substr(COALESCE(NULLIF(pp.paid_at, ''), pp.created_at), 1, 10) as date,
+                  pp.party_type, pp.party_id, pp.payment_type, pp.memo_no, pp.amount,
+                  COALESCE(pp.account_id, 1) as account_id, COALESCE(pp.note, '') as note,
+                  CASE WHEN pp.party_type = 'customer' THEN COALESCE(c.name, 'Customer') ELSE COALESCE(s.name, 'Supplier') END as party_name
+           FROM party_payments pp
+           LEFT JOIN customers c ON pp.party_type = 'customer' AND c.id = pp.party_id
+           LEFT JOIN suppliers s ON pp.party_type = 'supplier' AND s.id = pp.party_id
+           WHERE substr(COALESCE(NULLIF(pp.paid_at, ''), pp.created_at), 1, 10) >= ?
+             AND substr(COALESCE(NULLIF(pp.paid_at, ''), pp.created_at), 1, 10) <= ?
+             AND pp.payment_type != 'cash_paid'
+             AND COALESCE(pp.memo_type, '') != 'return'
+           ORDER BY date ASC, pp.id ASC`
+        )
+        .bind(from, to)
+        .all<{ id: number; date: string; party_type: string; party_id: number; payment_type: string; memo_no: string | null; amount: number; account_id: number; note: string; party_name: string }>(),
+      db
+        .prepare(
+          `SELECT id, date, return_type, COALESCE(party_name, '') as party_name,
+                  product_name, total_amount, refund_method, COALESCE(account_id, 1) as account_id
+           FROM returns
+           WHERE date >= ? AND date <= ?
+           ORDER BY date ASC, id ASC`
+        )
+        .bind(from, to)
+        .all<{ id: number; date: string; return_type: string; party_name: string; product_name: string; total_amount: number; refund_method: string; account_id: number }>()
+        .catch(() => ({ results: [] as Array<{ id: number; date: string; return_type: string; party_name: string; product_name: string; total_amount: number; refund_method: string; account_id: number }> })),
+      db
+        .prepare(
+          `SELECT id, date, tx_type, COALESCE(sub_type, '') as sub_type, account_name,
+                  COALESCE(account_id, 1) as account_id, COALESCE(source_account_id, 1) as source_account_id,
+                  amount, COALESCE(commission, 0) as commission, COALESCE(cash_amount, 0) as cash_amount, COALESCE(note, '') as note
+           FROM mobile_transactions
+           WHERE date >= ? AND date <= ?
+             AND status = 'completed'
+             AND COALESCE(sub_type, '') != 'reversal'
+           ORDER BY date ASC, id ASC`
+        )
+        .bind(from, to)
+        .all<{ id: number; date: string; tx_type: string; sub_type: string; account_name: string; account_id: number; source_account_id: number; amount: number; commission: number; cash_amount: number; note: string }>()
+        .catch(() => ({ results: [] as Array<{ id: number; date: string; tx_type: string; sub_type: string; account_name: string; account_id: number; source_account_id: number; amount: number; commission: number; cash_amount: number; note: string }> })),
+      db
+        .prepare(
+          `SELECT ct.id, ct.date, ct.tx_type, ct.qty, ct.paid_amount,
+                  COALESCE(ct.account_id, 1) as account_id,
+                  COALESCE(rc.operator, '') as operator, COALESCE(rc.name, 'Card') as card_name
+           FROM card_transactions ct
+           LEFT JOIN recharge_cards rc ON rc.id = ct.card_id
+           WHERE ct.date >= ? AND ct.date <= ? AND ct.paid_amount > 0
+           ORDER BY ct.date ASC, ct.id ASC`
+        )
+        .bind(from, to)
+        .all<{ id: number; date: string; tx_type: string; qty: number; paid_amount: number; account_id: number; operator: string; card_name: string }>()
+        .catch(() => ({ results: [] as Array<{ id: number; date: string; tx_type: string; qty: number; paid_amount: number; account_id: number; operator: string; card_name: string }> })),
+      db
+        .prepare(
+          `SELECT id, date, COALESCE(account_id, 1) as account_id, direction, amount, COALESCE(note, '') as note
+           FROM account_transactions
+           WHERE date >= ? AND date <= ? AND category = 'transfer'
+           ORDER BY date ASC, id ASC`
+        )
+        .bind(from, to)
+        .all<{ id: number; date: string; account_id: number; direction: string; amount: number; note: string }>()
+        .catch(() => ({ results: [] as Array<{ id: number; date: string; account_id: number; direction: string; amount: number; note: string }> })),
+      db
+        .prepare(
+          `SELECT id, date, COALESCE(account_id, 1) as account_id, difference, COALESCE(reason, '') as reason
+           FROM account_reconciliations
+           WHERE date >= ? AND date <= ? AND difference != 0
+           ORDER BY date ASC, id ASC`
+        )
+        .bind(from, to)
+        .all<{ id: number; date: string; account_id: number; difference: number; reason: string }>()
+        .catch(() => ({ results: [] as Array<{ id: number; date: string; account_id: number; difference: number; reason: string }> })),
+    ]);
+
+  const accNameMap = new Map<number, string>();
+  const cashBankIds = new Set<number>();
+  for (const a of openingLedger.accounts) {
+    accNameMap.set(a.id, a.name);
+    if (a.is_active && (a.type === 'cash' || a.type === 'bank')) {
+      cashBankIds.add(a.id);
+    }
+  }
+
+  const inScope = (accId: number) => (filterAccId ? accId === filterAccId : cashBankIds.has(accId));
+  const accLabel = (accId: number) => accNameMap.get(accId) || 'Cash in Hand';
+
+  const cashInEntries: CashBookEntry[] = [];
+  const cashOutEntries: CashBookEntry[] = [];
+  const dueSalesEntries: CreditDueEntry[] = [];
+  const duePurchasesEntries: CreditDueEntry[] = [];
+
+  // 1. Capital & Fund Sources
+  for (const r of capRes.results) {
+    if (!inScope(r.account_id) || Number(r.amount) <= 0) continue;
+    cashInEntries.push({
+      id: `cap-${r.id}`,
+      date: r.date,
+      category: 'Capital',
+      ref: `CAP-${r.id}`,
+      particulars: `${r.source}${r.note ? ` — ${r.note}` : ''}`,
+      account_id: r.account_id,
+      account_name: accLabel(r.account_id),
+      amount: round2(r.amount),
+      route: '/balance-sheet',
+    });
+  }
+
+  // 2. Sales (Cash Received + Due Sales Credit)
+  for (const r of salesRes.results) {
+    const net = round2(r.net_total);
+    const paid = round2(r.paid_amount);
+    const unpaid = round2(net - paid);
+    if (paid > 0 && inScope(r.account_id)) {
+      const extraNote = paid > net ? ` (incl. ৳${round2(paid - net)} prev due)` : unpaid > 0 ? ' (partial)' : '';
+      cashInEntries.push({
+        id: `sale-${r.id}`,
+        date: r.date,
+        category: 'Cash Sale',
+        ref: `#${r.memo_no}`,
+        particulars: `${r.customer_name}${extraNote}`,
+        account_id: r.account_id,
+        account_name: accLabel(r.account_id),
+        amount: paid,
+        route: '/sales',
+      });
+    }
+    if (unpaid > 0) {
+      dueSalesEntries.push({
+        id: `dsale-${r.id}`,
+        date: r.date,
+        ref: `#${r.memo_no}`,
+        party: r.customer_name,
+        bill: net,
+        paid,
+        due: unpaid,
+        route: '/sales',
+      });
+    }
+  }
+
+  // 3. Purchases (Cash Paid + Due Purchases Credit)
+  for (const r of purRes.results) {
+    const bill = round2(r.final_payable);
+    const paid = round2(r.paid_amount);
+    const unpaid = round2(bill - paid);
+    if (paid > 0 && inScope(r.account_id)) {
+      const extraNote = paid > bill ? ` (incl. ৳${round2(paid - bill)} prev due)` : unpaid > 0 ? ' (partial)' : '';
+      cashOutEntries.push({
+        id: `pur-${r.id}`,
+        date: r.date,
+        category: 'Purchase Paid',
+        ref: r.memo_no,
+        particulars: `${r.supplier_name}${extraNote}`,
+        account_id: r.account_id,
+        account_name: accLabel(r.account_id),
+        amount: paid,
+        route: '/purchases',
+      });
+    }
+    if (unpaid > 0) {
+      duePurchasesEntries.push({
+        id: `dpur-${r.id}`,
+        date: r.date,
+        ref: r.memo_no,
+        party: r.supplier_name,
+        bill,
+        paid,
+        due: unpaid,
+        route: '/purchases',
+      });
+    }
+  }
+
+  // 4. Expenses, Fixed Assets, Security Deposit, Owner Drawings & Owner Capital
+  for (const r of expRes.results) {
+    if (!inScope(r.account_id) || Number(r.amount) <= 0) continue;
+    const part = `${r.category}${r.note ? ` — ${r.note}` : ''}`;
+    if (r.accounting_type === 'owner_capital') {
+      cashInEntries.push({
+        id: `expcap-${r.id}`,
+        date: r.date,
+        category: 'Capital',
+        sub_category: r.category,
+        ref: `CAP-${r.id}`,
+        particulars: part,
+        account_id: r.account_id,
+        account_name: accLabel(r.account_id),
+        amount: round2(r.amount),
+        route: '/expenses',
+      });
+    } else {
+      const cat =
+        r.accounting_type === 'fixed_asset'
+          ? 'Fixed Asset'
+          : r.accounting_type === 'security_deposit'
+          ? 'Security Deposit'
+          : r.accounting_type === 'owner_drawing'
+          ? 'Owner Drawing'
+          : 'Operating Expense';
+      cashOutEntries.push({
+        id: `exp-${r.id}`,
+        date: r.date,
+        category: cat,
+        sub_category: r.category,
+        ref: `EXP-${r.id}`,
+        particulars: part,
+        account_id: r.account_id,
+        account_name: accLabel(r.account_id),
+        amount: round2(r.amount),
+        route: '/expenses',
+      });
+    }
+  }
+
+  // 5. Standalone Party Due Payments (Customer Due Collected / Supplier Due Paid)
+  for (const r of payRes.results) {
+    if (!inScope(r.account_id) || Number(r.amount) <= 0) continue;
+    if (r.party_type === 'customer') {
+      cashInEntries.push({
+        id: `pay-${r.id}`,
+        date: r.date,
+        category: 'Due Received',
+        ref: r.memo_no || `REC-${r.id}`,
+        particulars: `${r.party_name}${r.note ? ` — ${r.note}` : ''}`,
+        account_id: r.account_id,
+        account_name: accLabel(r.account_id),
+        amount: round2(r.amount),
+        route: '/customers',
+      });
+    } else {
+      cashOutEntries.push({
+        id: `pay-${r.id}`,
+        date: r.date,
+        category: 'Supplier Due',
+        ref: r.memo_no || `PAY-${r.id}`,
+        particulars: `${r.party_name}${r.note ? ` — ${r.note}` : ''}`,
+        account_id: r.account_id,
+        account_name: accLabel(r.account_id),
+        amount: round2(r.amount),
+        route: '/customers',
+      });
+    }
+  }
+
+  // 6. Returns (Cash Refunds -> Cash Book; Due Adjust -> Credit Note in Due Ledger)
+  for (const r of retRes.results) {
+    const amt = round2(r.total_amount);
+    if (amt <= 0) continue;
+    if (r.refund_method === 'cash_refund') {
+      if (!inScope(r.account_id)) continue;
+      if (r.return_type === 'purchase_return') {
+        cashInEntries.push({
+          id: `ret-${r.id}`,
+          date: r.date,
+          category: 'Purchase Return',
+          ref: `RET-${r.id}`,
+          particulars: `${r.party_name ? r.party_name + ': ' : ''}${r.product_name}`,
+          account_id: r.account_id,
+          account_name: accLabel(r.account_id),
+          amount: amt,
+          route: '/returns',
+        });
+      } else {
+        cashOutEntries.push({
+          id: `ret-${r.id}`,
+          date: r.date,
+          category: 'Sale Return',
+          ref: `RET-${r.id}`,
+          particulars: `${r.party_name ? r.party_name + ': ' : ''}${r.product_name}`,
+          account_id: r.account_id,
+          account_name: accLabel(r.account_id),
+          amount: amt,
+          route: '/returns',
+        });
+      }
+    } else {
+      // Non-cash Due Adjust Credit Note
+      const entry: CreditDueEntry = {
+        id: `retc-${r.id}`,
+        date: r.date,
+        ref: `RET-${r.id}`,
+        party: `${r.party_name || 'Return'} (${r.product_name})`,
+        bill: amt,
+        paid: 0,
+        due: -amt,
+        is_return_credit: true,
+        route: '/returns',
+      };
+      if (r.return_type === 'sale_return') dueSalesEntries.push(entry);
+      else duePurchasesEntries.push(entry);
+    }
+  }
+
+  // 7. Mobile Services & Transfers
+  for (const r of mobRes.results) {
+    if (r.tx_type === 'transfer' || r.sub_type === 'transfer') {
+      const fromIn = inScope(r.source_account_id);
+      const toIn = inScope(r.account_id);
+      if (fromIn && !toIn) {
+        cashOutEntries.push({
+          id: `mtrf-${r.id}`,
+          date: r.date,
+          category: 'Wallet Transfer',
+          ref: `TRF-${r.id}`,
+          particulars: `${r.account_name}${r.note ? ` — ${r.note}` : ''}`,
+          account_id: r.source_account_id,
+          account_name: accLabel(r.source_account_id),
+          amount: round2(r.amount),
+          route: '/mobile-services',
+        });
+      } else if (!fromIn && toIn) {
+        cashInEntries.push({
+          id: `mtrf-${r.id}`,
+          date: r.date,
+          category: 'Wallet Transfer',
+          ref: `TRF-${r.id}`,
+          particulars: `${r.account_name}${r.note ? ` — ${r.note}` : ''}`,
+          account_id: r.account_id,
+          account_name: accLabel(r.account_id),
+          amount: round2(r.amount),
+          route: '/mobile-services',
+        });
+      }
+      continue;
+    }
+
+    if (r.cash_amount > 0 && inScope(r.source_account_id)) {
+      if (r.tx_type === 'load') {
+        cashOutEntries.push({
+          id: `mob-${r.id}`,
+          date: r.date,
+          category: 'SIM / Wallet Load',
+          ref: `LOAD-${r.id}`,
+          particulars: `${r.account_name}${r.note ? ` — ${r.note}` : ''}`,
+          account_id: r.source_account_id,
+          account_name: accLabel(r.source_account_id),
+          amount: round2(r.cash_amount),
+          route: '/mobile-services',
+        });
+      } else if (r.tx_type === 'sale') {
+        if (r.sub_type === 'cash_out') {
+          cashOutEntries.push({
+            id: `mob-${r.id}`,
+            date: r.date,
+            category: 'MFS Cash-Out',
+            ref: `MFS-${r.id}`,
+            particulars: `${r.account_name} Cash-Out${r.note ? ` — ${r.note}` : ''}`,
+            account_id: r.source_account_id,
+            account_name: accLabel(r.source_account_id),
+            amount: round2(r.cash_amount),
+            route: '/mobile-services',
+          });
+        } else {
+          const label = r.sub_type === 'bill_pay' ? 'Bill Pay' : r.sub_type === 'cash_in' ? 'Cash-In' : 'Recharge';
+          cashInEntries.push({
+            id: `mob-${r.id}`,
+            date: r.date,
+            category: 'Mobile / MFS',
+            ref: `MFS-${r.id}`,
+            particulars: `${r.account_name} ${label}${r.note ? ` — ${r.note}` : ''}`,
+            account_id: r.source_account_id,
+            account_name: accLabel(r.source_account_id),
+            amount: round2(r.cash_amount),
+            route: '/mobile-services',
+          });
+        }
+      }
+    }
+  }
+
+  // 8. Recharge Card Buy / Sell
+  for (const r of cardRes.results) {
+    if (!inScope(r.account_id)) continue;
+    const label = `${r.operator} ${r.card_name} (${r.qty} pcs)`.trim();
+    if (r.tx_type === 'sell') {
+      cashInEntries.push({
+        id: `crd-${r.id}`,
+        date: r.date,
+        category: 'Card Sale',
+        ref: `CRD-${r.id}`,
+        particulars: label,
+        account_id: r.account_id,
+        account_name: accLabel(r.account_id),
+        amount: round2(r.paid_amount),
+        route: '/mobile-services',
+      });
+    } else {
+      cashOutEntries.push({
+        id: `crd-${r.id}`,
+        date: r.date,
+        category: 'Card Purchase',
+        ref: `CRD-${r.id}`,
+        particulars: label,
+        account_id: r.account_id,
+        account_name: accLabel(r.account_id),
+        amount: round2(r.paid_amount),
+        route: '/mobile-services',
+      });
+    }
+  }
+
+  // 9. Internal Account Transfers (contra)
+  for (const r of trRes.results) {
+    if (!inScope(r.account_id) || Number(r.amount) <= 0) continue;
+    // When viewing "All Cash & Bank", transfers between two Cash/Bank accounts still appear if we check net;
+    // Wait: both 'out' and 'in' appear in account_transactions, so if BOTH are in scope, they cancel out to 0!
+    // Showing them cleanly on both sides preserves exact running math AND shows contra transfers transparently!
+    const entry: CashBookEntry = {
+      id: `trf-${r.id}`,
+      date: r.date,
+      category: 'Account Transfer',
+      ref: `TRF-${r.id}`,
+      particulars: `${accLabel(r.account_id)}${r.note ? ` — ${r.note}` : ''}`,
+      account_id: r.account_id,
+      account_name: accLabel(r.account_id),
+      amount: round2(r.amount),
+      route: '/expenses',
+    };
+    if (r.direction === 'in') cashInEntries.push(entry);
+    else cashOutEntries.push(entry);
+  }
+
+  // 10. Cash Count Reconciliations
+  for (const r of recRes.results) {
+    if (!inScope(r.account_id) || Number(r.difference) === 0) continue;
+    const entry: CashBookEntry = {
+      id: `rec-${r.id}`,
+      date: r.date,
+      category: 'Cash Adjustment',
+      ref: `ADJ-${r.id}`,
+      particulars: r.reason || 'Cash count adjustment',
+      account_id: r.account_id,
+      account_name: accLabel(r.account_id),
+      amount: round2(Math.abs(r.difference)),
+      route: '/mobile-services',
+    };
+    if (r.difference > 0) cashInEntries.push(entry);
+    else cashOutEntries.push(entry);
+  }
+
+  const initialOpening = filterAccId
+    ? round2(openingLedger.balances[filterAccId] ?? 0)
+    : openingLedger.cash_and_bank_total;
+
+  const expectedClosing = filterAccId
+    ? round2(closingLedger.balances[filterAccId] ?? 0)
+    : closingLedger.cash_and_bank_total;
+
+  const built = buildCashBookDays({
+    from,
+    to,
+    initialOpeningCash: initialOpening,
+    cashInEntries,
+    cashOutEntries,
+    dueSalesEntries,
+    duePurchasesEntries,
+  });
+
+  const cashBankAccounts = closingLedger.accounts
+    .filter((a) => a.is_active && (a.type === 'cash' || a.type === 'bank'))
+    .map((a) => ({ id: a.id, name: a.name, type: a.type, balance: a.balance }));
+
+  return {
+    from,
+    to,
+    account_id: filterAccId,
+    accounts: cashBankAccounts,
+    ...built,
+    reconciled_with_forward_ledger: Math.abs(built.period_closing_cash - expectedClosing) < 0.01,
+  };
+}

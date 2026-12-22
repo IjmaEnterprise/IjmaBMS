@@ -198,3 +198,29 @@
 - **Next Steps:**
   - Pull on Home PC (`git pull --rebase origin main`) to keep both PCs synced.
   - Optional security reminder: set a strong production `JWT_SECRET` secret via `npx wrangler secret put JWT_SECRET` in `backend/`.
+
+---
+
+## 2026-12-22 — Daily Cash & Credit Book (`/cash`) — Notebook Flip + Range Register + Live Deploy
+- **37-Table Database Audit:**
+  - Audited all 37 tables in D1 (`ijma_bms_db`) to guarantee complete coverage with zero double-counting: `capital_entries`, `sales`, `purchases`, `expenses` (incl. `staff_payments` & `recurring_bills` already routed into `expenses`), `party_payments` (excluding `cash_paid` & `return`), `returns` (cash refunds vs non-cash `due_adjust` credit notes), `mobile_transactions` (excluding `reversal` pairs), `card_transactions`, `account_transactions` (`transfer`), and `account_reconciliations`.
+  - Handled real-data edge cases: blank `purchases.supplier_name` fallback via `LEFT JOIN suppliers`, overpaid sales/purchase memos (full actual cash in Cash Book with `(incl. ৳X prev due)` note, `0` added to Due), and overdraft double-entry balancing (negative opening/closing flips Dr/Cr so `Total Dr. === Total Cr.` always).
+- **Changes Made:**
+  - Created `backend/src/lib/cashBook.ts` (`enumerateDateRange`, `buildCashBookDays`, `getCashBookData`) & unit test suite `backend/test_cash_book.ts`.
+  - Added `GET /api/accounting/cash-book?from=YYYY-MM-DD&to=YYYY-MM-DD&account_id=...` in `backend/src/routes/accounting.ts`, reconciling every period's closing cash directly against `computeForwardCashLedger`.
+  - Built `frontend/src/pages/CashBookPage.tsx` with:
+    - **Book Flip (Daily Pages)**: Hand-ruled accounting notebook (`Khata Paper` / `Clean White` toggle), 2-page open spread (`Dr. Cash Received / জমা` left, `Cr. Cash Out / খরচ` right), Opening `b/d` & Closing `c/d`, 3D page-turn animation, clickable curled bottom corners, Prev/Next buttons, day bookmark ribbon, and `←` / `→` keyboard navigation.
+    - **Separate Credit / Due Ledger (`বাকি খাতা`)**: Displayed cleanly underneath each day's Cash spread (`Due Sales` left, `Due Purchases` right) so unpaid credit never mixes into physical Cash in Hand.
+    - **Week / Range Summary**: Full week or custom `From → To` register (`Day & Date | Opening | + Cash In | − Cash Out | = Closing | Due Sales | Due Purchases | Open →`) with double-underlined period totals and Period Category Breakdown.
+    - **All Pages (Print)** mode, Account scope selector, Category filter, Search, `All Dates` toggle, and CSV export.
+  - Wired `/cash` route in `frontend/src/App.tsx` and updated sidebar icon to `BookOpen` in `frontend/src/components/Layout.tsx`.
+- **Verification:**
+  - All 6 backend unit test suites (`test_cash_book`, `test_party_ledger`, `test_cashflow`, `test_units`, `test_inventory`, `test_journal`): **All passed**.
+  - `backend` (`tsc --noEmit`) & `frontend` (`tsc -b && vite build`): **0 errors**.
+  - Real-D1 reconciliation verification across 10 combinations (`All Cash & Bank` + every individual active cash/bank account across both full history `2026-11-25..2026-12-21` and 7-day range `2026-12-15..2026-12-21`): **100% reconciled (`0.00` discrepancy with Forward Cash Ledger)**, `is_balanced: true` on all days, unbroken day-to-day closing→opening chain, and exact SQL match on Due Sales (`৳75,754.23`) and Due Purchases (`৳87,193.43`).
+- **Live Production Deployment:**
+  - **Backend (`ijma-bms-api`)**: `https://ijma-bms-api.ijma.workers.dev` (Version ID: `8a6e0910-7103-41ef-86ef-196eeea6e652`, Startup: `1 ms`).
+  - **Frontend (`ijma-bms-web`)**: `https://ijma-bms-web.ijma.workers.dev` (Version ID: `d1104bc4-8466-4c01-90db-8b0d6e64fce9`, bundle `index-XCirZmV_.js`).
+  - Live smoke tests passed: `/api/health` (`200 OK`), `/api/accounting/cash-book` auth guard (`401`), live frontend (`200 OK`).
+- **Next Steps:**
+  - Pull on Home PC (`git pull --rebase origin main`) to stay in sync.

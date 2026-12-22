@@ -15,6 +15,7 @@ import BalanceSheetPage from './pages/BalanceSheetPage';
 import ReportsPage from './pages/ReportsPage';
 import PurchasesPage from './pages/PurchasesPage';
 import SalesPage from './pages/SalesPage';
+import CashBookPage from './pages/CashBookPage';
 
 function Placeholder({ titleKey }: { titleKey: string }) {
   const { t } = useTranslation();
@@ -56,7 +57,7 @@ function AppRoutes() {
         <Route path="/daybook" element={canAccounts ? <DaybookPage /> : <Navigate to="/" replace />} />
         <Route path="/returns" element={<ReturnsPage />} />
         <Route path="/balance-sheet" element={canAccounts ? <BalanceSheetPage /> : <Navigate to="/" replace />} />
-        <Route path="/cash" element={canAccounts ? <Placeholder titleKey="cashBook" /> : <Navigate to="/" replace />} />
+        <Route path="/cash" element={canAccounts ? <CashBookPage /> : <Navigate to="/" replace />} />
         <Route path="/reports" element={canAccounts ? <ReportsPage /> : <Navigate to="/" replace />} />
         <Route
           path="/settings"

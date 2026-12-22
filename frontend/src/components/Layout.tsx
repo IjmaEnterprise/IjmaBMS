@@ -14,6 +14,7 @@ import {
   Menu,
   X,
   Languages,
+  BookOpen,
 } from 'lucide-react';
 import { useAuth } from '../AuthContext';
 
@@ -34,7 +35,7 @@ export default function Layout() {
     { to: '/daybook', label: 'Day-Book', icon: BarChart3, roles: ['admin', 'accounts'] },
     { to: '/returns', label: 'Returns', icon: ShoppingCart, roles: ['admin', 'sales', 'accounts'] },
     { to: '/balance-sheet', label: 'Capital & Balance', icon: BarChart3, roles: ['admin', 'accounts'] },
-    { to: '/cash', label: t('cashBook'), icon: Wallet, roles: ['admin', 'accounts'] },
+    { to: '/cash', label: t('cashBook'), icon: BookOpen, roles: ['admin', 'accounts'] },
     { to: '/reports', label: t('reports'), icon: BarChart3, roles: ['admin', 'accounts'] },
     { to: '/settings', label: t('settings'), icon: Settings, roles: ['admin'] },
   ].filter((item) => user && item.roles.includes(user.role));

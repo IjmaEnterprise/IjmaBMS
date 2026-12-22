@@ -3,6 +3,7 @@ import { authMiddleware, requireRole } from '../middleware/auth';
 import { postJournalEntry, reverseJournalEntry, toPaisa } from '../lib/journal';
 import { getGojPerCoil, parseReturnUnitTag, toDisplaySaleItem } from '../lib/units';
 import { computeForwardCashLedger } from '../lib/cashflow';
+import { getCashBookData } from '../lib/cashBook';
 import type { AppVariables, Env } from '../types';
 
 const accounting = new Hono<{ Bindings: Env; Variables: AppVariables }>();
@@ -245,6 +246,38 @@ accounting.post('/opening-lock', requireRole('admin'), async (c) => {
   });
 
   return c.json({ ok: true, id }, 201);
+});
+
+// Daily Cash & Credit Book (2-Page Notebook Spread + Whole Week / Date Range Register)
+accounting.get('/cash-book', async (c) => {
+  try {
+    const today = new Date().toISOString().slice(0, 10);
+    const defaultFromDate = new Date();
+    defaultFromDate.setDate(defaultFromDate.getDate() - 6);
+    const from = (c.req.query('from') || defaultFromDate.toISOString().slice(0, 10)).slice(0, 10);
+    const to = (c.req.query('to') || today).slice(0, 10);
+    const accountIdRaw = c.req.query('account_id');
+    const accountId = accountIdRaw ? Number(accountIdRaw) : null;
+
+    if (from > to) {
+      return c.json({ error: '`from` date cannot be after `to` date' }, 400);
+    }
+
+    const [openingLedger, closingLedger] = await Promise.all([
+      computeForwardCashLedger(c.env.DB, { beforeDate: from }),
+      computeForwardCashLedger(c.env.DB, { upToDate: to }),
+    ]);
+    const data = await getCashBookData(c.env.DB, {
+      from,
+      to,
+      accountId,
+      openingLedger,
+      closingLedger,
+    });
+    return c.json(data);
+  } catch (err) {
+    return c.json({ error: err instanceof Error ? err.message : String(err) }, 500);
+  }
 });
 
 // Forward Cash Summary & Historical Date Opening/Closing Checker
