@@ -178,3 +178,23 @@
   - Live multi-memo verification on real DB: Confirmed Hanzala SSG Lighting (3 purchase memos → `0 → 34,132.28 → 34,545.28`) and Mamun Mama (same-day Memos `#137` & `#138` → `0 → 43,491.23 → 67,555.23`) match `GET /:id`, `GET /`, `GET /api/parties/previous-due`, and party `current_due` with `0.00` discrepancy.
 - **Next Steps:**
   - Pull on Home PC (`git pull --rebase origin main`) and deploy `backend` & `frontend` to Cloudflare Workers when ready.
+
+---
+
+## 2026-12-22 — Live Production Deployment to Cloudflare Workers
+- **Deployed Versions:**
+  - **Backend (`ijma-bms-api`)**: `https://ijma-bms-api.ijma.workers.dev` (Version ID: `d0500093-8798-46e7-9331-84b74f4006b9`, Startup: `5 ms`, D1: `ijma_bms_db`)
+  - **Frontend (`ijma-bms-web`)**: `https://ijma-bms-web.ijma.workers.dev` (Version ID: `a5b1a1db-b1a8-4fbb-bb88-f7b9dcd8b2bd`, bundle `index-HObY3N5u.js`)
+- **Includes All Recent Verified Updates:**
+  - Chronological FIFO Inventory Engine & Accounting Period Locks
+  - Full-system audit, security/RBAC hardening & backup/restore fixes
+  - Wire/Cable (`Coil` / `Goj` / `Meter`) save, edit, update, returns & summary display fixes
+  - Balance Sheet Supplier Product Payments & Remaining Due breakdown
+  - Forward Cash Ledger Engine (Capital-based, zero manual balance override in Settings, Historical Date Checker)
+  - Dynamic Chronological Previous Due & Party Ledger Engine (Sales & Purchases)
+- **Live Verification:**
+  - Verified remote D1 schema (all 35+ tables present, zero migrations needed).
+  - Smoke-tested live `/api/health` (`200 OK`, security headers active), `/api/parties/previous-due` auth guard (`401`), and live frontend serving fresh bundle `index-HObY3N5u.js` (`200 OK`).
+- **Next Steps:**
+  - Pull on Home PC (`git pull --rebase origin main`) to keep both PCs synced.
+  - Optional security reminder: set a strong production `JWT_SECRET` secret via `npx wrangler secret put JWT_SECRET` in `backend/`.
