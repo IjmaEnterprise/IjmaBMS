@@ -442,7 +442,7 @@ accounting.get('/statements', async (c) => {
   ).bind(from, to).first<{ net_sales: number; gross_profit: number }>();
 
   const mfsAgg = await c.env.DB.prepare(
-    "SELECT COALESCE(SUM(profit_amount), 0) as mfs_profit FROM mobile_transactions WHERE date >= ? AND date <= ? AND status = 'completed'"
+    "SELECT COALESCE(SUM(profit_amount), 0) as mfs_profit FROM mobile_transactions WHERE date >= ? AND date <= ? AND status = 'completed' AND COALESCE(sub_type, '') != 'reversal'"
   ).bind(from, to).first<{ mfs_profit: number }>();
 
   const cardAgg = await c.env.DB.prepare(

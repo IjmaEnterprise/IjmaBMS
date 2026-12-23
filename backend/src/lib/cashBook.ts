@@ -27,6 +27,38 @@ export interface CreditDueEntry {
   route: string;
 }
 
+export interface DayProfitSummary {
+  sales_revenue: number;
+  sales_count: number;
+  cogs: number;
+  sale_return_revenue: number;
+  sale_return_profit: number;
+  product_gross_profit: number;
+  mfs_profit: number;
+  card_profit: number;
+  total_gross_profit: number;
+  operating_expenses: number;
+  net_profit: number;
+}
+
+export interface PeriodProfitSummary extends DayProfitSummary {
+  net_sales_revenue: number;
+  gross_margin_pct: number;
+  net_margin_pct: number;
+  operating_expenses_by_category: Record<string, number>;
+  excluded_fixed_assets: number;
+  excluded_security_deposits: number;
+  excluded_owner_drawings: number;
+}
+
+export interface ProfitEventInput {
+  sales?: Array<{ date: string; net_total: number; total_profit: number }>;
+  sale_returns?: Array<{ date: string; total_amount: number; qty: number; unit_cost: number }>;
+  mfs?: Array<{ date: string; profit_amount: number }>;
+  cards?: Array<{ date: string; profit_amount: number }>;
+  expenses?: Array<{ date: string; category: string; accounting_type: string; amount: number }>;
+}
+
 export interface CashBookDay {
   date: string;
   opening_cash: number;
@@ -42,6 +74,7 @@ export interface CashBookDay {
   total_due_purchases: number;
   in_by_category: Record<string, number>;
   out_by_category: Record<string, number>;
+  profit: DayProfitSummary;
 }
 
 export interface CashBookResponse {
@@ -57,11 +90,12 @@ export interface CashBookResponse {
   period_due_purchases: number;
   in_by_category: Record<string, number>;
   out_by_category: Record<string, number>;
+  period_profit: PeriodProfitSummary;
   days: CashBookDay[];
   reconciled_with_forward_ledger: boolean;
 }
 
-export function enumerateDateRange(from: string, to: string, maxDays = 93): string[] {
+export function enumerateDateRange(from: string, to: string, maxDays = 366): string[] {
   const out: string[] = [];
   if (!from || !to || from > to) return out;
   const cur = new Date(`${from}T00:00:00Z`);
@@ -82,6 +116,7 @@ export function buildCashBookDays(opts: {
   cashOutEntries: CashBookEntry[];
   dueSalesEntries: CreditDueEntry[];
   duePurchasesEntries: CreditDueEntry[];
+  profitEvents?: ProfitEventInput;
 }): {
   days: CashBookDay[];
   period_opening_cash: number;
@@ -92,12 +127,22 @@ export function buildCashBookDays(opts: {
   period_due_purchases: number;
   in_by_category: Record<string, number>;
   out_by_category: Record<string, number>;
+  period_profit: PeriodProfitSummary;
 } {
   const dates = enumerateDateRange(opts.from, opts.to);
   const inByDate = new Map<string, CashBookEntry[]>();
   const outByDate = new Map<string, CashBookEntry[]>();
   const dueSByDate = new Map<string, CreditDueEntry[]>();
   const duePByDate = new Map<string, CreditDueEntry[]>();
+  const profitSalesByDate = new Map<string, Array<{ net_total: number; total_profit: number }>>();
+  const profitRetByDate = new Map<string, Array<{ total_amount: number; qty: number; unit_cost: number }>>();
+  const profitMfsByDate = new Map<string, number>();
+  const profitCardByDate = new Map<string, number>();
+  const profitOpexByDate = new Map<string, number>();
+  const opexByCategory: Record<string, number> = {};
+  let excludedFixedAssets = 0;
+  let excludedSecurityDeposits = 0;
+  let excludedOwnerDrawings = 0;
 
   for (const r of opts.cashInEntries) {
     if (!inByDate.has(r.date)) inByDate.set(r.date, []);
@@ -116,6 +161,41 @@ export function buildCashBookDays(opts: {
     duePByDate.get(r.date)!.push(r);
   }
 
+  const pe = opts.profitEvents;
+  if (pe) {
+    for (const s of pe.sales || []) {
+      if (!profitSalesByDate.has(s.date)) profitSalesByDate.set(s.date, []);
+      profitSalesByDate.get(s.date)!.push(s);
+    }
+    for (const r of pe.sale_returns || []) {
+      if (!profitRetByDate.has(r.date)) profitRetByDate.set(r.date, []);
+      profitRetByDate.get(r.date)!.push(r);
+    }
+    for (const m of pe.mfs || []) {
+      profitMfsByDate.set(m.date, round2((profitMfsByDate.get(m.date) || 0) + Number(m.profit_amount || 0)));
+    }
+    for (const c of pe.cards || []) {
+      profitCardByDate.set(c.date, round2((profitCardByDate.get(c.date) || 0) + Number(c.profit_amount || 0)));
+    }
+    for (const e of pe.expenses || []) {
+      const amt = round2(e.amount);
+      if (amt <= 0) continue;
+      if (e.accounting_type === 'fixed_asset') {
+        excludedFixedAssets = round2(excludedFixedAssets + amt);
+      } else if (e.accounting_type === 'security_deposit') {
+        excludedSecurityDeposits = round2(excludedSecurityDeposits + amt);
+      } else if (e.accounting_type === 'owner_drawing') {
+        excludedOwnerDrawings = round2(excludedOwnerDrawings + amt);
+      } else if (e.accounting_type === 'owner_capital') {
+        // Capital injection is Equity, not P&L
+      } else {
+        profitOpexByDate.set(e.date, round2((profitOpexByDate.get(e.date) || 0) + amt));
+        const cat = e.category || 'Operating Expense';
+        opexByCategory[cat] = round2((opexByCategory[cat] || 0) + amt);
+      }
+    }
+  }
+
   let running = round2(opts.initialOpeningCash);
   const periodOpening = running;
   let periodIn = 0;
@@ -124,6 +204,18 @@ export function buildCashBookDays(opts: {
   let periodDueP = 0;
   const periodInCats: Record<string, number> = {};
   const periodOutCats: Record<string, number> = {};
+
+  let pSalesRev = 0;
+  let pSalesCount = 0;
+  let pCogs = 0;
+  let pSaleRetRev = 0;
+  let pSaleRetProf = 0;
+  let pProdGp = 0;
+  let pMfsProf = 0;
+  let pCardProf = 0;
+  let pTotGp = 0;
+  let pOpex = 0;
+  let pNetProf = 0;
 
   const days: CashBookDay[] = [];
 
@@ -151,6 +243,37 @@ export function buildCashBookDays(opts: {
       periodOutCats[r.category] = round2((periodOutCats[r.category] || 0) + r.amount);
     }
 
+    // Accrual Profit & Loss for this day (strictly separate from physical cash!)
+    const daySales = profitSalesByDate.get(date) || [];
+    const dayRets = profitRetByDate.get(date) || [];
+    const dSalesRev = round2(daySales.reduce((s, x) => s + Number(x.net_total || 0), 0));
+    const dSalesGrossProf = round2(daySales.reduce((s, x) => s + Number(x.total_profit || 0), 0));
+    const dCogs = round2(dSalesRev - dSalesGrossProf);
+    const dRetRev = round2(dayRets.reduce((s, x) => s + Number(x.total_amount || 0), 0));
+    const dRetProf = round2(
+      dayRets.reduce((s, x) => s + (Number(x.total_amount || 0) - Number(x.qty || 0) * Number(x.unit_cost || 0)), 0)
+    );
+    const dProdGp = round2(dSalesGrossProf - dRetProf);
+    const dMfsProf = round2(profitMfsByDate.get(date) || 0);
+    const dCardProf = round2(profitCardByDate.get(date) || 0);
+    const dTotGp = round2(dProdGp + dMfsProf + dCardProf);
+    const dOpex = round2(profitOpexByDate.get(date) || 0);
+    const dNetProf = round2(dTotGp - dOpex);
+
+    const dayProfit: DayProfitSummary = {
+      sales_revenue: dSalesRev,
+      sales_count: daySales.length,
+      cogs: dCogs,
+      sale_return_revenue: dRetRev,
+      sale_return_profit: dRetProf,
+      product_gross_profit: dProdGp,
+      mfs_profit: dMfsProf,
+      card_profit: dCardProf,
+      total_gross_profit: dTotGp,
+      operating_expenses: dOpex,
+      net_profit: dNetProf,
+    };
+
     // Double-entry balance check: (OpeningDr + CashIn + ClosingOverdraftDr) === (OpeningOverdraftCr + CashOut + ClosingCr)
     const drSide = (opening >= 0 ? opening : 0) + totalIn + (closing < 0 ? Math.abs(closing) : 0);
     const crSide = (opening < 0 ? Math.abs(opening) : 0) + totalOut + (closing >= 0 ? closing : 0);
@@ -170,14 +293,32 @@ export function buildCashBookDays(opts: {
       total_due_purchases: totalDueP,
       in_by_category: inCatMap,
       out_by_category: outCatMap,
+      profit: dayProfit,
     });
 
     periodIn = round2(periodIn + totalIn);
     periodOut = round2(periodOut + totalOut);
     periodDueS = round2(periodDueS + totalDueS);
     periodDueP = round2(periodDueP + totalDueP);
+
+    pSalesRev = round2(pSalesRev + dSalesRev);
+    pSalesCount += daySales.length;
+    pCogs = round2(pCogs + dCogs);
+    pSaleRetRev = round2(pSaleRetRev + dRetRev);
+    pSaleRetProf = round2(pSaleRetProf + dRetProf);
+    pProdGp = round2(pProdGp + dProdGp);
+    pMfsProf = round2(pMfsProf + dMfsProf);
+    pCardProf = round2(pCardProf + dCardProf);
+    pTotGp = round2(pTotGp + dTotGp);
+    pOpex = round2(pOpex + dOpex);
+    pNetProf = round2(pNetProf + dNetProf);
+
     running = closing;
   }
+
+  const netSalesRev = round2(pSalesRev - pSaleRetRev);
+  const grossMarginPct = netSalesRev > 0 ? round2((pTotGp / netSalesRev) * 100) : 0;
+  const netMarginPct = netSalesRev > 0 ? round2((pNetProf / netSalesRev) * 100) : 0;
 
   return {
     days,
@@ -189,6 +330,26 @@ export function buildCashBookDays(opts: {
     period_due_purchases: periodDueP,
     in_by_category: periodInCats,
     out_by_category: periodOutCats,
+    period_profit: {
+      sales_revenue: pSalesRev,
+      sales_count: pSalesCount,
+      cogs: pCogs,
+      sale_return_revenue: pSaleRetRev,
+      sale_return_profit: pSaleRetProf,
+      product_gross_profit: pProdGp,
+      mfs_profit: pMfsProf,
+      card_profit: pCardProf,
+      total_gross_profit: pTotGp,
+      operating_expenses: pOpex,
+      net_profit: pNetProf,
+      net_sales_revenue: netSalesRev,
+      gross_margin_pct: grossMarginPct,
+      net_margin_pct: netMarginPct,
+      operating_expenses_by_category: opexByCategory,
+      excluded_fixed_assets: excludedFixedAssets,
+      excluded_security_deposits: excludedSecurityDeposits,
+      excluded_owner_drawings: excludedOwnerDrawings,
+    },
   };
 }
 
@@ -216,6 +377,7 @@ export async function getCashBookData(
       db
         .prepare(
           `SELECT s.id, s.date, s.memo_no, s.net_total, s.paid_amount,
+                  COALESCE(s.total_profit, 0) as total_profit,
                   COALESCE(s.account_id, 1) as account_id,
                   COALESCE(NULLIF(s.customer_name, ''), c.name, 'Walk-in') as customer_name
            FROM sales s
@@ -224,7 +386,7 @@ export async function getCashBookData(
            ORDER BY s.date ASC, s.id ASC`
         )
         .bind(from, to)
-        .all<{ id: number; date: string; memo_no: string; net_total: number; paid_amount: number; account_id: number; customer_name: string }>(),
+        .all<{ id: number; date: string; memo_no: string; net_total: number; paid_amount: number; total_profit: number; account_id: number; customer_name: string }>(),
       db
         .prepare(
           `SELECT p.id, p.date, p.memo_no, p.final_payable, p.paid_amount,
@@ -277,20 +439,24 @@ export async function getCashBookData(
         .all<{ id: number; date: string; party_type: string; party_id: number; payment_type: string; memo_no: string | null; amount: number; account_id: number; note: string; party_name: string }>(),
       db
         .prepare(
-          `SELECT id, date, return_type, COALESCE(party_name, '') as party_name,
-                  product_name, total_amount, refund_method, COALESCE(account_id, 1) as account_id
-           FROM returns
-           WHERE date >= ? AND date <= ?
-           ORDER BY date ASC, id ASC`
+          `SELECT r.id, r.date, r.return_type, COALESCE(r.party_name, '') as party_name,
+                  r.product_name, r.qty, r.total_amount, r.refund_method,
+                  COALESCE(r.account_id, 1) as account_id,
+                  COALESCE(NULLIF(v.cost_wac, 0), v.last_purchase_cost, r.unit_price, 0) as unit_cost
+           FROM returns r
+           LEFT JOIN variants v ON v.id = r.variant_id
+           WHERE r.date >= ? AND r.date <= ?
+           ORDER BY r.date ASC, r.id ASC`
         )
         .bind(from, to)
-        .all<{ id: number; date: string; return_type: string; party_name: string; product_name: string; total_amount: number; refund_method: string; account_id: number }>()
-        .catch(() => ({ results: [] as Array<{ id: number; date: string; return_type: string; party_name: string; product_name: string; total_amount: number; refund_method: string; account_id: number }> })),
+        .all<{ id: number; date: string; return_type: string; party_name: string; product_name: string; qty: number; total_amount: number; refund_method: string; account_id: number; unit_cost: number }>()
+        .catch(() => ({ results: [] as Array<{ id: number; date: string; return_type: string; party_name: string; product_name: string; qty: number; total_amount: number; refund_method: string; account_id: number; unit_cost: number }> })),
       db
         .prepare(
           `SELECT id, date, tx_type, COALESCE(sub_type, '') as sub_type, account_name,
                   COALESCE(account_id, 1) as account_id, COALESCE(source_account_id, 1) as source_account_id,
-                  amount, COALESCE(commission, 0) as commission, COALESCE(cash_amount, 0) as cash_amount, COALESCE(note, '') as note
+                  amount, COALESCE(commission, 0) as commission, COALESCE(profit_amount, 0) as profit_amount,
+                  COALESCE(cash_amount, 0) as cash_amount, COALESCE(note, '') as note
            FROM mobile_transactions
            WHERE date >= ? AND date <= ?
              AND status = 'completed'
@@ -298,21 +464,22 @@ export async function getCashBookData(
            ORDER BY date ASC, id ASC`
         )
         .bind(from, to)
-        .all<{ id: number; date: string; tx_type: string; sub_type: string; account_name: string; account_id: number; source_account_id: number; amount: number; commission: number; cash_amount: number; note: string }>()
-        .catch(() => ({ results: [] as Array<{ id: number; date: string; tx_type: string; sub_type: string; account_name: string; account_id: number; source_account_id: number; amount: number; commission: number; cash_amount: number; note: string }> })),
+        .all<{ id: number; date: string; tx_type: string; sub_type: string; account_name: string; account_id: number; source_account_id: number; amount: number; commission: number; profit_amount: number; cash_amount: number; note: string }>()
+        .catch(() => ({ results: [] as Array<{ id: number; date: string; tx_type: string; sub_type: string; account_name: string; account_id: number; source_account_id: number; amount: number; commission: number; profit_amount: number; cash_amount: number; note: string }> })),
       db
         .prepare(
           `SELECT ct.id, ct.date, ct.tx_type, ct.qty, ct.paid_amount,
+                  COALESCE(ct.profit_amount, 0) as profit_amount,
                   COALESCE(ct.account_id, 1) as account_id,
                   COALESCE(rc.operator, '') as operator, COALESCE(rc.name, 'Card') as card_name
            FROM card_transactions ct
            LEFT JOIN recharge_cards rc ON rc.id = ct.card_id
-           WHERE ct.date >= ? AND ct.date <= ? AND ct.paid_amount > 0
+           WHERE ct.date >= ? AND ct.date <= ?
            ORDER BY ct.date ASC, ct.id ASC`
         )
         .bind(from, to)
-        .all<{ id: number; date: string; tx_type: string; qty: number; paid_amount: number; account_id: number; operator: string; card_name: string }>()
-        .catch(() => ({ results: [] as Array<{ id: number; date: string; tx_type: string; qty: number; paid_amount: number; account_id: number; operator: string; card_name: string }> })),
+        .all<{ id: number; date: string; tx_type: string; qty: number; paid_amount: number; profit_amount: number; account_id: number; operator: string; card_name: string }>()
+        .catch(() => ({ results: [] as Array<{ id: number; date: string; tx_type: string; qty: number; paid_amount: number; profit_amount: number; account_id: number; operator: string; card_name: string }> })),
       db
         .prepare(
           `SELECT id, date, COALESCE(account_id, 1) as account_id, direction, amount, COALESCE(note, '') as note
@@ -633,7 +800,7 @@ export async function getCashBookData(
 
   // 8. Recharge Card Buy / Sell
   for (const r of cardRes.results) {
-    if (!inScope(r.account_id)) continue;
+    if (!inScope(r.account_id) || Number(r.paid_amount || 0) <= 0) continue;
     const label = `${r.operator} ${r.card_name} (${r.qty} pcs)`.trim();
     if (r.tx_type === 'sell') {
       cashInEntries.push({
@@ -717,6 +884,33 @@ export async function getCashBookData(
     cashOutEntries,
     dueSalesEntries,
     duePurchasesEntries,
+    profitEvents: {
+      sales: salesRes.results.map((r) => ({
+        date: r.date,
+        net_total: Number(r.net_total || 0),
+        total_profit: Number(r.total_profit || 0),
+      })),
+      sale_returns: retRes.results
+        .filter((r) => r.return_type === 'sale_return' && Number(r.total_amount || 0) > 0)
+        .map((r) => ({
+          date: r.date,
+          total_amount: Number(r.total_amount || 0),
+          qty: Number(r.qty || 0),
+          unit_cost: Number(r.unit_cost || 0),
+        })),
+      mfs: mobRes.results
+        .filter((r) => Number(r.profit_amount || 0) !== 0)
+        .map((r) => ({ date: r.date, profit_amount: Number(r.profit_amount || 0) })),
+      cards: cardRes.results
+        .filter((r) => r.tx_type === 'sell' && Number(r.profit_amount || 0) !== 0)
+        .map((r) => ({ date: r.date, profit_amount: Number(r.profit_amount || 0) })),
+      expenses: expRes.results.map((r) => ({
+        date: r.date,
+        category: r.category,
+        accounting_type: r.accounting_type,
+        amount: Number(r.amount || 0),
+      })),
+    },
   });
 
   const cashBankAccounts = closingLedger.accounts

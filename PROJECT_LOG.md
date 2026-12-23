@@ -224,3 +224,26 @@
   - Live smoke tests passed: `/api/health` (`200 OK`), `/api/accounting/cash-book` auth guard (`401`), live frontend (`200 OK`).
 - **Next Steps:**
   - Pull on Home PC (`git pull --rebase origin main`) to stay in sync.
+
+---
+
+## 2026-12-23 — Monthly & Selected-Range Profit & Loss (`লাভ-ক্ষতি`) in Cash & Credit Book (`/cash`)
+- **Accounting Architecture:**
+  - Extended `backend/src/lib/cashBook.ts` (`DayProfitSummary`, `PeriodProfitSummary`, `buildCashBookDays`, `getCashBookData`) to compute exact daily and period accrual Profit & Loss with **zero extra D1 queries** (reusing existing parallel queries) and raised date-range window to `366` days.
+  - Strictly separates physical Cash Flow (`Opening + Cash In − Cash Out = Closing`) from Accrual Profit (`Product Sales − FIFO COGS − Sale Return Reversal + MFS/Card Profit − Operating Expenses = True Net Profit`), automatically excluding Fixed Assets, Security Deposits, Owner Drawings, and Capital from expenses.
+  - Aligned `/api/accounting/statements` (`backend/src/routes/accounting.ts`) to also exclude `sub_type = 'reversal'` from `mobile_transactions` profit for 100% parity with Cash & Credit Book.
+- **UI Additions (`frontend/src/pages/CashBookPage.tsx`):**
+  - Added **`Profit & Loss (লাভ-ক্ষতি)`** 4th tab (compatible with both `Khata Paper` & `Clean White` themes): Income Statement waterfall with **True Net Profit** headline + Margin Breakdown bars + Operating Expenses by Category + Accountant Guardrail note + **"Why Cash ≠ Profit" Accountant Bridge** (4-card explanation) + Day-by-Day Profit & Loss Register with `Open →` jump links.
+  - Added clickable **★ Net Profit (Accrual)** summary card and toggleable **`Show Profit Column`** in `Week / Range Summary`.
+  - Added dashed **`Day Profit & Loss Memo (Separate from Cash Drawer)`** footer strip below every Daily Book Page.
+  - Added **`Last Month`** quick date preset and included all Profit & Loss columns in CSV export.
+- **Verification:**
+  - All 6 backend unit test suites (`test_cash_book` incl. new accrual P&L/return-reversal/excluded-CapEx tests, `test_party_ledger`, `test_cashflow`, `test_units`, `test_inventory`, `test_journal`): **All passed**.
+  - Real-D1 reconciliation across `NOV_2026`, `DEC_2026`, and `ALL_TIME`: **0.00 discrepancy** between `period_profit.net_profit`, direct SQL P&L, and sum of daily `profit.net_profit`, with `reconciled_with_forward_ledger: true`.
+  - `backend` (`tsc --noEmit`) & `frontend` (`tsc -b && vite build`): **0 errors**.
+- **Live Production Deployment:**
+  - **Backend (`ijma-bms-api`)**: `https://ijma-bms-api.ijma.workers.dev` (Version ID: `460dfd41-6eee-4fb2-8844-0bff3f311ea9`, Startup: `2 ms`).
+  - **Frontend (`ijma-bms-web`)**: `https://ijma-bms-web.ijma.workers.dev` (Version ID: `c7bb9f70-ac75-49e6-b4db-4a5b692ec239`, bundle `index-CUbuNFVN.js`).
+  - Live smoke tests passed: `/api/health` (`200 OK`), `/api/accounting/cash-book` auth guard (`401`), live frontend (`200 OK`).
+- **Next Steps:**
+  - Pull on Home PC (`git pull --rebase origin main`) to stay in sync.
