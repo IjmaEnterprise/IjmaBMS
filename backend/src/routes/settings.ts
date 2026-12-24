@@ -112,6 +112,8 @@ const BACKUP_TABLES_INSERT_ORDER = [
   'staff_members',
   'staff_payments',
   'capital_entries',
+  'fund_holders',
+  'fund_transactions',
   'recharge_cards',
   'card_transactions',
   'mobile_transactions',

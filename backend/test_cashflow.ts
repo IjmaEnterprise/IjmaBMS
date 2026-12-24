@@ -99,4 +99,32 @@ const baseAccounts = [
   assert.equal(res.all_liquid_total, 10018);
 }
 
+// 4. Member Deposits & Loan Returns update Cash in Hand and breakdown accurately
+{
+  const res = calculateForwardLedger({
+    accounts: baseAccounts,
+    capital: [{ account_id: 1, amount: 100000 }],
+    sales: [],
+    purchases: [],
+    expenses: [],
+    party_payments: [],
+    returns: [],
+    mobile: [],
+    cards: [],
+    transfers: [],
+    reconciliations: [],
+    fund_transactions: [
+      { account_id: 1, direction: 'in', amount: 50000 },
+      { account_id: 2, direction: 'in', amount: 25000 },
+      { account_id: 1, direction: 'out', amount: 20000 },
+    ],
+  });
+  assert.equal(res.balances[1], 130000);
+  assert.equal(res.balances[2], 25000);
+  assert.equal(res.cash_and_bank_total, 155000);
+  assert.equal(res.cash_breakdown.fund_deposit_in, 75000);
+  assert.equal(res.cash_breakdown.fund_return_out, 20000);
+  assert.equal(res.cash_breakdown.total_in - res.cash_breakdown.total_out, 155000);
+}
+
 console.log('ALL FORWARD CASH LEDGER UNIT TESTS PASSED');

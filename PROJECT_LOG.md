@@ -313,3 +313,24 @@
 - **Next Steps:**
   - Open **Mobile Services → Recharge Cards**, click **`Missing Buy Record · Click to Fix`** on `BL • Minute 29 (6 pcs)`, verify the buy date & total paid (`10 pcs · ৳283.00`), and click **Save Update** to immediately sync it into Buy History and Cash & Bank.
   - Pull on Home PC (`git pull --rebase origin main`).
+
+---
+
+## 2026-12-24 — Member Deposits, Temporary Funds & Loans (Liabilities — আমানত / ঋণ খাতা)
+- **Database & Accounting Architecture (Zero P&L Impact, 100% Cash Reconciled):**
+  - Added `backend/migrations/0012_liability_funds.sql` (`fund_holders` & `fund_transactions` tables + indexes, applied to local SQLite) and added both tables to `BACKUP_TABLES_INSERT_ORDER` in `backend/src/routes/settings.ts`.
+  - Created `backend/src/lib/liabilityFunds.ts` (`summarizeFundHolders`, `computeMemberStatement`, `validateFundReturn`, `ensureLiabilityFundTables`) and unit test suite `backend/test_liability_funds.ts`.
+  - Integrated `fund_transactions` into `backend/src/lib/cashflow.ts` (`fund_deposit_in` / `fund_return_out`), `backend/src/lib/cashBook.ts` (`Member Deposit / Loan` Dr. Left & `Deposit / Loan Return` Cr. Right, 0% P&L impact), `backend/src/routes/accounting.ts` (`GET /t-ledger`), `backend/src/routes/dashboard.ts` (`GET /daybook`), and `backend/src/routes/expenses.ts` (`GET /balance-sheet` `member_deposits_payable` liability row, `GET /funds`, `POST /funds/holders`, `POST /funds/tx` supporting 1-step `holder_name` auto-create or `holder_id` with over-return & period-lock guards, `DELETE /funds/tx/:id`, and `POST /capital/:id/move-to-liability` with `0.00` cash impact).
+- **Simple UI (`frontend/src/pages/BalanceSheetPage.tsx`, `CashBookPage.tsx`):**
+  - Added **Member Deposits & Loans** tab inside **Capital & Balance Sheet (`/balance-sheet`)** with 3 KPI cards, a single 1-step form (**Person Name** with autocomplete, **Detail / Note**, **Amount**, **Account**, **Date**) for both Receive & Pay Back (`Pay Full` shortcut), a **Person Balances** table (`Payable` / `Paid OK` status + `+ Add` & `Pay Back` actions), and an always-visible **All Transaction Records** table (filterable by clicking any person) with running liability & delete.
+  - Added **`Member Deposits & Loans (Payable)`** row to the Balance Sheet T-account table, updated Cash in Hand Formula Proof, added **`Move to Liability`** button on Capital & Fund Sources entries, and added category dot colors to `CashBookPage.tsx`.
+- **Verification:**
+  - All 9 backend unit test suites (`test_liability_funds`, `test_sales_drafts`, `test_payment_allocations`, `test_cash_book`, `test_party_ledger`, `test_cashflow`, `test_units`, `test_inventory`, `test_journal`): **All passed**.
+  - Real-DB E2E test verified `+50,000` deposit & `-20,000` return reconcile `0.00` across Forward Cash Ledger & Cash Book, have `0.00` impact on Profit & Loss, and `Move to Liability` has `0.00` cash impact.
+  - `backend` (`tsc --noEmit`) & `frontend` (`tsc -b && vite build`, bundle `index-5UMMgivI.js`): **0 errors**.
+- **Live Production Deployment:**
+  - **Remote D1 (`ijma_bms_db`)**: Applied `0012_liability_funds.sql` (`4` queries, `42` total tables).
+  - **Backend (`ijma-bms-api`)**: `https://ijma-bms-api.ijma.workers.dev` (Version ID: `535a0b3e-5cf5-4d31-af56-29d922b8c5f4`, Startup: `3 ms`).
+  - **Frontend (`ijma-bms-web`)**: `https://ijma-bms-web.ijma.workers.dev` (Version ID: `777a22c0-4428-4f09-9283-29d53f984932`, bundle `index-5UMMgivI.js`).
+- **Next Steps:**
+  - Pull on Home PC (`git pull --rebase origin main`) to stay in sync.

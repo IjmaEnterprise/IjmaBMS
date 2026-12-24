@@ -1,6 +1,19 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { Landmark, Trash2, Printer, Edit2, Truck, ArrowRight, Calculator } from 'lucide-react';
+import {
+  Landmark,
+  Trash2,
+  Printer,
+  Edit2,
+  Truck,
+  ArrowRight,
+  Calculator,
+  Wallet,
+  RotateCcw,
+  ArrowRightLeft,
+  Plus,
+  CheckCircle2,
+} from 'lucide-react';
 import { api } from '../api';
 
 interface CashBreakdown {
@@ -10,6 +23,7 @@ interface CashBreakdown {
   purchase_return_in: number;
   mobile_cash_in: number;
   card_cash_in: number;
+  fund_deposit_in?: number;
   purchases_paid_out: number;
   supplier_due_out: number;
   operating_expenses_out: number;
@@ -19,6 +33,7 @@ interface CashBreakdown {
   sale_return_out: number;
   mobile_cash_out: number;
   card_cash_out: number;
+  fund_return_out?: number;
   reconciliation_adj: number;
   total_in: number;
   total_out: number;
@@ -83,6 +98,7 @@ interface BalanceSheet {
   };
   liabilities_equity: {
     supplier_due: number;
+    member_deposits_payable?: number;
     total_capital: number;
     net_profit: number;
     owner_drawings: number;
@@ -104,7 +120,45 @@ interface BalanceSheet {
   };
 }
 
+interface FundHolder {
+  id: number;
+  name: string;
+  phone: string;
+  holder_type: 'member_deposit' | 'loan' | 'temporary_fund';
+  note: string;
+  total_in: number;
+  total_out: number;
+  remaining_liability: number;
+  tx_count: number;
+  status: 'active' | 'settled';
+}
+
+interface FundTx {
+  id: number;
+  holder_id: number;
+  holder_name: string;
+  holder_type: string;
+  date: string;
+  direction: 'in' | 'out';
+  amount: number;
+  account_id: number;
+  account_name: string;
+  note: string;
+}
+
+interface FundsData {
+  holders: FundHolder[];
+  transactions: FundTx[];
+  summary: {
+    total_in: number;
+    total_out: number;
+    total_liability: number;
+    active_count: number;
+  };
+}
+
 export default function BalanceSheetPage() {
+  const [activeTab, setActiveTab] = useState<'balance' | 'funds'>('balance');
   const [capItems, setCapItems] = useState<CapitalRow[]>([]);
   const [capTotal, setCapTotal] = useState(0);
   const [accounts, setAccounts] = useState<{ id: number; name: string }[]>([]);
@@ -115,6 +169,26 @@ export default function BalanceSheetPage() {
   const [cashDate, setCashDate] = useState(new Date().toISOString().slice(0, 10));
   const [cashSummary, setCashSummary] = useState<CashSummary | null>(null);
   const [cashViewMode, setCashViewMode] = useState<'opening' | 'closing'>('closing');
+
+  // Member Deposits & Temporary Funds (Liabilities) state
+  const [fundsData, setFundsData] = useState<FundsData>({
+    holders: [],
+    transactions: [],
+    summary: { total_in: 0, total_out: 0, total_liability: 0, active_count: 0 },
+  });
+  const [fundFilter, setFundFilter] = useState<'all' | 'active' | 'settled'>('all');
+  const [fundSearch, setFundSearch] = useState('');
+  const [selectedHolderId, setSelectedHolderId] = useState<number | null>(null);
+  const [fundTxForm, setFundTxForm] = useState({
+    direction: 'in' as 'in' | 'out',
+    holder_name: '',
+    amount: '',
+    account_id: '1',
+    date: new Date().toISOString().slice(0, 10),
+    note: '',
+  });
+  const [fundMsg, setFundMsg] = useState<{ type: 'error' | 'ok'; text: string } | null>(null);
+  const [savingFund, setSavingFund] = useState(false);
 
   const [form, setForm] = useState({
     date: new Date().toISOString().slice(0, 10),
@@ -130,16 +204,119 @@ export default function BalanceSheetPage() {
   };
 
   const loadAll = async () => {
-    const [capRes, bsRes, accRes] = await Promise.all([
+    const [capRes, bsRes, accRes, fundRes] = await Promise.all([
       api<{ items: CapitalRow[]; total: number }>('/api/expenses/capital'),
       api<BalanceSheet>('/api/expenses/balance-sheet'),
       api<{ accounts: { id: number; name: string }[] }>('/api/settings/accounts'),
+      api<FundsData>('/api/expenses/funds').catch(() => ({
+        holders: [],
+        transactions: [],
+        summary: { total_in: 0, total_out: 0, total_liability: 0, active_count: 0 },
+      })),
     ]);
     setCapItems(capRes.items || []);
     setCapTotal(capRes.total || 0);
     setBs(bsRes);
     setAccounts(accRes.accounts || []);
+    setFundsData(fundRes);
     loadCashSummary(cashDate);
+  };
+
+  const matchedFormHolder = useMemo(() => {
+    const q = fundTxForm.holder_name.trim().toLowerCase();
+    if (!q) return null;
+    return fundsData.holders.find((h) => h.name.trim().toLowerCase() === q) || null;
+  }, [fundsData.holders, fundTxForm.holder_name]);
+
+  const txWithRunning = useMemo(() => {
+    const chrono = [...fundsData.transactions].sort((a, b) => {
+      const dc = String(a.date).localeCompare(String(b.date));
+      return dc !== 0 ? dc : a.id - b.id;
+    });
+    const runByHolder = new Map<number, number>();
+    const enriched = chrono.map((t) => {
+      const prev = runByHolder.get(t.holder_id) || 0;
+      const next = Math.round((prev + (t.direction === 'in' ? t.amount : -t.amount)) * 100) / 100;
+      runByHolder.set(t.holder_id, next);
+      return { ...t, running_liability: next };
+    });
+    const filtered = selectedHolderId
+      ? enriched.filter((t) => Number(t.holder_id) === Number(selectedHolderId))
+      : enriched;
+    return filtered.reverse();
+  }, [fundsData.transactions, selectedHolderId]);
+
+  const handleSaveFundTx = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setFundMsg(null);
+    const name = fundTxForm.holder_name.trim();
+    const amt = Number(fundTxForm.amount);
+    if (!name) {
+      setFundMsg({ type: 'error', text: 'Please enter the person name.' });
+      return;
+    }
+    if (!amt || amt <= 0) {
+      setFundMsg({ type: 'error', text: 'Amount must be greater than 0.' });
+      return;
+    }
+    setSavingFund(true);
+    try {
+      await api('/api/expenses/funds/tx', {
+        method: 'POST',
+        body: JSON.stringify({
+          holder_id: matchedFormHolder?.id,
+          holder_name: name,
+          direction: fundTxForm.direction,
+          amount: amt,
+          account_id: Number(fundTxForm.account_id || 1),
+          date: fundTxForm.date,
+          note: fundTxForm.note.trim(),
+        }),
+      });
+      setFundTxForm((prev) => ({
+        ...prev,
+        holder_name: prev.direction === 'out' ? '' : prev.holder_name,
+        amount: '',
+        note: '',
+      }));
+      setFundMsg({
+        type: 'ok',
+        text:
+          fundTxForm.direction === 'in'
+            ? `Stored ৳${amt.toLocaleString()} from "${name}" as Liability (+৳${amt.toLocaleString()} added to Cash).`
+            : `Paid back ৳${amt.toLocaleString()} to "${name}" (Liability reduced & Cash updated).`,
+      });
+      await loadAll();
+    } catch (err) {
+      setFundMsg({ type: 'error', text: err instanceof Error ? err.message : 'Failed to save transaction' });
+    } finally {
+      setSavingFund(false);
+    }
+  };
+
+  const handleMoveCapitalToLiability = async (c: CapitalRow) => {
+    if (
+      !confirm(
+        `Move "${c.source}" (৳ ${Number(c.amount).toLocaleString()}) from Owner Capital to Member Deposits (Liability)?\n\nCash in Hand will NOT change (৳ 0.00 difference). You will then be able to return this fund anytime.`
+      )
+    ) {
+      return;
+    }
+    try {
+      const res = await api<{ ok: boolean; holder_id: number; holder_name: string }>(
+        `/api/expenses/capital/${c.id}/move-to-liability`,
+        { method: 'POST' }
+      );
+      await loadAll();
+      setSelectedHolderId(res.holder_id);
+      setActiveTab('funds');
+      setFundMsg({
+        type: 'ok',
+        text: `Moved "${res.holder_name}" (৳ ${Number(c.amount).toLocaleString()}) to Member Deposits & Loans (Liability).`,
+      });
+    } catch (err) {
+      alert(err instanceof Error ? err.message : 'Failed to reclassify entry');
+    }
   };
 
   useEffect(() => {
@@ -193,12 +370,469 @@ export default function BalanceSheetPage() {
       <div className="flex flex-wrap items-center justify-between gap-3 print:hidden">
         <div>
           <h1 className="text-2xl font-bold text-slate-900">Capital &amp; Balance Sheet</h1>
-          <p className="text-sm text-slate-500">Track capital sources (Ijma Foundation, Nafisa Enterprise, etc.), fund utilization &amp; complete Balance Sheet</p>
+          <p className="text-sm text-slate-500">
+            Track owner capital, returnable member deposits &amp; loans (liabilities), and complete Balance Sheet
+          </p>
         </div>
-        <button type="button" onClick={() => window.print()} className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-slate-900 text-white text-sm font-medium print:hidden">
-          <Printer className="w-4 h-4" /> Print Balance Sheet
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="inline-flex rounded-lg border border-slate-200 bg-slate-100 p-1">
+            <button
+              type="button"
+              onClick={() => setActiveTab('balance')}
+              className={`px-3 py-1.5 rounded-md text-xs font-semibold transition ${
+                activeTab === 'balance'
+                  ? 'bg-white text-slate-900 shadow-sm'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              Balance Sheet &amp; Capital
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('funds')}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-semibold transition ${
+                activeTab === 'funds'
+                  ? 'bg-white text-slate-900 shadow-sm'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <Wallet className="w-3.5 h-3.5 text-amber-600" />
+              Member Deposits &amp; Loans
+              {fundsData.summary.total_liability > 0 && (
+                <span className="px-1.5 py-0.5 rounded-full text-[10px] font-bold bg-amber-100 text-amber-800">
+                  ৳ {fundsData.summary.total_liability.toLocaleString()}
+                </span>
+              )}
+            </button>
+          </div>
+          <button type="button" onClick={() => window.print()} className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-slate-900 text-white text-sm font-medium print:hidden">
+            <Printer className="w-4 h-4" /> Print
+          </button>
+        </div>
       </div>
+
+      {activeTab === 'funds' ? (() => {
+        const filteredHolders = fundsData.holders.filter((h) => {
+          if (fundFilter === 'active' && h.status !== 'active') return false;
+          if (fundFilter === 'settled' && h.status !== 'settled') return false;
+          if (fundSearch.trim()) {
+            const q = fundSearch.toLowerCase();
+            return h.name.toLowerCase().includes(q) || h.phone.toLowerCase().includes(q) || h.note.toLowerCase().includes(q);
+          }
+          return true;
+        });
+        const selectedHolder = fundsData.holders.find((h) => h.id === selectedHolderId) || null;
+        return (
+          <div className="space-y-5">
+            {/* Simple 3-Card Summary */}
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div className="rounded-xl bg-amber-50 border border-amber-200 p-4">
+                <div className="text-xs font-medium text-amber-800">Remaining Payable (Liability)</div>
+                <div className="text-2xl font-bold text-amber-900 mt-0.5 tabular-nums">
+                  ৳ {fundsData.summary.total_liability.toLocaleString(undefined, { minimumFractionDigits: 2 })}
+                </div>
+                <div className="text-[11px] text-amber-700 mt-0.5">
+                  {fundsData.summary.active_count} active · Added to Cash &amp; Balance Sheet Liability
+                </div>
+              </div>
+              <div className="rounded-xl bg-white border border-slate-200 p-4">
+                <div className="text-xs font-medium text-slate-500">Total Received (Cash In)</div>
+                <div className="text-2xl font-bold text-emerald-700 mt-0.5 tabular-nums">
+                  ৳ {fundsData.summary.total_in.toLocaleString(undefined, { minimumFractionDigits: 2 })}
+                </div>
+                <div className="text-[11px] text-slate-400 mt-0.5">All member deposits &amp; temporary funds</div>
+              </div>
+              <div className="rounded-xl bg-white border border-slate-200 p-4">
+                <div className="text-xs font-medium text-slate-500">Total Paid Back (Cash Out)</div>
+                <div className="text-2xl font-bold text-slate-800 mt-0.5 tabular-nums">
+                  ৳ {fundsData.summary.total_out.toLocaleString(undefined, { minimumFractionDigits: 2 })}
+                </div>
+                <div className="text-[11px] text-slate-400 mt-0.5">Zero impact on Profit &amp; Loss</div>
+              </div>
+            </div>
+
+            {fundMsg && (
+              <div
+                className={`rounded-lg px-4 py-2.5 text-xs font-medium flex items-center justify-between ${
+                  fundMsg.type === 'error'
+                    ? 'bg-rose-50 text-rose-700 border border-rose-200'
+                    : 'bg-emerald-50 text-emerald-800 border border-emerald-200'
+                }`}
+              >
+                <span>{fundMsg.text}</span>
+                <button type="button" onClick={() => setFundMsg(null)} className="ml-3 opacity-70 hover:opacity-100">✕</button>
+              </div>
+            )}
+
+            {/* One Simple 1-Step Form */}
+            <div className="bg-white rounded-xl border border-slate-200 p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="inline-flex rounded-lg border border-slate-200 bg-slate-100 p-0.5">
+                  <button
+                    type="button"
+                    onClick={() => setFundTxForm((p) => ({ ...p, direction: 'in' }))}
+                    className={`px-3 py-1.5 rounded-md text-xs font-semibold transition ${
+                      fundTxForm.direction === 'in'
+                        ? 'bg-emerald-600 text-white shadow-sm'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    + Receive Fund (Store as Liability)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setFundTxForm((p) => ({ ...p, direction: 'out' }))}
+                    className={`px-3 py-1.5 rounded-md text-xs font-semibold transition ${
+                      fundTxForm.direction === 'out'
+                        ? 'bg-rose-600 text-white shadow-sm'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    ✓ Pay Back / Return
+                  </button>
+                </div>
+                {matchedFormHolder && (
+                  <div className="text-xs text-slate-600">
+                    Current Liability for <b>{matchedFormHolder.name}</b>:{' '}
+                    <span className="font-bold text-amber-700">
+                      ৳ {matchedFormHolder.remaining_liability.toLocaleString(undefined, { minimumFractionDigits: 2 })}
+                    </span>
+                  </div>
+                )}
+              </div>
+
+              <form onSubmit={handleSaveFundTx} className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-end">
+                <div className="sm:col-span-3">
+                  <label className="block text-xs font-medium text-slate-600 mb-1">Person Name *</label>
+                  <input
+                    type="text"
+                    list="fund-holders-datalist"
+                    required
+                    placeholder="Type person name..."
+                    value={fundTxForm.holder_name}
+                    onChange={(e) => setFundTxForm({ ...fundTxForm, holder_name: e.target.value })}
+                    className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm bg-white"
+                  />
+                  <datalist id="fund-holders-datalist">
+                    {fundsData.holders.map((h) => (
+                      <option key={h.id} value={h.name} />
+                    ))}
+                  </datalist>
+                </div>
+                <div className="sm:col-span-3">
+                  <label className="block text-xs font-medium text-slate-600 mb-1">Detail / Note</label>
+                  <input
+                    type="text"
+                    placeholder="Phone, reason, or details..."
+                    value={fundTxForm.note}
+                    onChange={(e) => setFundTxForm({ ...fundTxForm, note: e.target.value })}
+                    className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm"
+                  />
+                </div>
+                <div className="sm:col-span-2">
+                  <div className="flex items-center justify-between mb-1">
+                    <label className="text-xs font-medium text-slate-600">Amount (৳) *</label>
+                    {fundTxForm.direction === 'out' && matchedFormHolder && matchedFormHolder.remaining_liability > 0 && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setFundTxForm((p) => ({
+                            ...p,
+                            amount: String(matchedFormHolder.remaining_liability),
+                          }))
+                        }
+                        className="text-[10px] font-semibold text-rose-600 hover:underline"
+                      >
+                        Pay Full
+                      </button>
+                    )}
+                  </div>
+                  <input
+                    type="number"
+                    step="0.01"
+                    min="0.01"
+                    required
+                    placeholder="0.00"
+                    value={fundTxForm.amount}
+                    onChange={(e) => setFundTxForm({ ...fundTxForm, amount: e.target.value })}
+                    className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm"
+                  />
+                </div>
+                <div className="sm:col-span-2">
+                  <label className="block text-xs font-medium text-slate-600 mb-1">Account</label>
+                  <select
+                    value={fundTxForm.account_id}
+                    onChange={(e) => setFundTxForm({ ...fundTxForm, account_id: e.target.value })}
+                    className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm bg-white"
+                  >
+                    {accounts.map((a) => (
+                      <option key={a.id} value={a.id}>{a.name}</option>
+                    ))}
+                  </select>
+                </div>
+                <div className="sm:col-span-2 flex gap-1.5 items-end">
+                  <div className="flex-1 min-w-0">
+                    <label className="block text-xs font-medium text-slate-600 mb-1">Date</label>
+                    <input
+                      type="date"
+                      required
+                      value={fundTxForm.date}
+                      onChange={(e) => setFundTxForm({ ...fundTxForm, date: e.target.value })}
+                      className="w-full px-2 py-2 rounded-lg border border-slate-300 text-xs"
+                    />
+                  </div>
+                  <button
+                    type="submit"
+                    disabled={savingFund}
+                    className={`px-3.5 py-2 rounded-lg text-white text-sm font-semibold whitespace-nowrap transition ${
+                      fundTxForm.direction === 'in'
+                        ? 'bg-emerald-600 hover:bg-emerald-700'
+                        : 'bg-rose-600 hover:bg-rose-700'
+                    } disabled:opacity-50`}
+                  >
+                    {savingFund ? '...' : fundTxForm.direction === 'in' ? 'Save' : 'Pay'}
+                  </button>
+                </div>
+              </form>
+            </div>
+
+            {/* Person Balances Table */}
+            <div className="bg-white rounded-xl border border-slate-200 overflow-hidden">
+              <div className="px-4 py-3 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5">
+                  <span className="text-xs font-bold uppercase text-slate-700 mr-2">Person Balances</span>
+                  {(
+                    [
+                      { key: 'all', label: `All (${fundsData.holders.length})` },
+                      { key: 'active', label: `Payable (${fundsData.summary.active_count})` },
+                      { key: 'settled', label: `Paid (${fundsData.holders.length - fundsData.summary.active_count})` },
+                    ] as const
+                  ).map((b) => (
+                    <button
+                      key={b.key}
+                      type="button"
+                      onClick={() => setFundFilter(b.key)}
+                      className={`px-2.5 py-1 rounded-lg text-xs font-medium border ${
+                        fundFilter === b.key
+                          ? 'bg-slate-900 text-white border-slate-900'
+                          : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'
+                      }`}
+                    >
+                      {b.label}
+                    </button>
+                  ))}
+                </div>
+                <input
+                  type="text"
+                  placeholder="Search person..."
+                  value={fundSearch}
+                  onChange={(e) => setFundSearch(e.target.value)}
+                  className="px-3 py-1.5 rounded-lg border border-slate-300 text-xs w-48"
+                />
+              </div>
+
+              <div className="overflow-x-auto">
+                <table className="w-full text-sm text-left">
+                  <thead className="bg-slate-50 border-b border-slate-200 text-xs text-slate-600 uppercase">
+                    <tr>
+                      <th className="px-4 py-2.5">Person</th>
+                      <th className="px-4 py-2.5 text-right">Received (৳)</th>
+                      <th className="px-4 py-2.5 text-right">Paid Back (৳)</th>
+                      <th className="px-4 py-2.5 text-right">Remaining Liability (৳)</th>
+                      <th className="px-4 py-2.5 text-center">Status</th>
+                      <th className="px-4 py-2.5 text-right">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {filteredHolders.map((h) => {
+                      const isSelected = selectedHolderId === h.id;
+                      return (
+                        <tr
+                          key={h.id}
+                          onClick={() => setSelectedHolderId(isSelected ? null : h.id)}
+                          className={`cursor-pointer ${isSelected ? 'bg-amber-50/50' : 'hover:bg-slate-50'}`}
+                        >
+                          <td className="px-4 py-2.5">
+                            <div className="font-semibold text-slate-900">{h.name}</div>
+                            {(h.note || h.phone) && (
+                              <div className="text-[11px] text-slate-500">
+                                {[h.phone, h.note].filter(Boolean).join(' · ')}
+                              </div>
+                            )}
+                          </td>
+                          <td className="px-4 py-2.5 text-right font-medium text-emerald-700 tabular-nums">
+                            ৳ {h.total_in.toLocaleString(undefined, { minimumFractionDigits: 2 })}
+                          </td>
+                          <td className="px-4 py-2.5 text-right font-medium text-slate-600 tabular-nums">
+                            ৳ {h.total_out.toLocaleString(undefined, { minimumFractionDigits: 2 })}
+                          </td>
+                          <td className={`px-4 py-2.5 text-right font-bold tabular-nums ${h.remaining_liability > 0 ? 'text-amber-700' : 'text-emerald-600'}`}>
+                            ৳ {h.remaining_liability.toLocaleString(undefined, { minimumFractionDigits: 2 })}
+                          </td>
+                          <td className="px-4 py-2.5 text-center">
+                            {h.status === 'active' ? (
+                              <span className="inline-block px-2 py-0.5 rounded-full text-[11px] font-semibold bg-amber-100 text-amber-800">
+                                Payable
+                              </span>
+                            ) : (
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-100 text-emerald-700">
+                                <CheckCircle2 className="w-3 h-3" /> Paid OK
+                              </span>
+                            )}
+                          </td>
+                          <td
+                            className="px-4 py-2.5 text-right whitespace-nowrap space-x-1"
+                            onClick={(e) => e.stopPropagation()}
+                          >
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setFundTxForm((p) => ({ ...p, direction: 'in', holder_name: h.name, amount: '' }));
+                                window.scrollTo({ top: 0, behavior: 'smooth' });
+                              }}
+                              className="inline-flex items-center gap-0.5 px-2 py-1 rounded-md text-xs font-semibold bg-emerald-50 text-emerald-700 hover:bg-emerald-100 border border-emerald-200"
+                            >
+                              <Plus className="w-3 h-3" /> Add
+                            </button>
+                            {h.remaining_liability > 0 && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setFundTxForm((p) => ({
+                                    ...p,
+                                    direction: 'out',
+                                    holder_name: h.name,
+                                    amount: String(h.remaining_liability),
+                                  }));
+                                  window.scrollTo({ top: 0, behavior: 'smooth' });
+                                }}
+                                className="inline-flex items-center gap-0.5 px-2.5 py-1 rounded-md text-xs font-semibold bg-rose-600 text-white hover:bg-rose-700"
+                              >
+                                <RotateCcw className="w-3 h-3" /> Pay Back
+                              </button>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                    {filteredHolders.length === 0 && (
+                      <tr>
+                        <td colSpan={6} className="px-4 py-8 text-center text-slate-400 text-xs">
+                          No entries yet. Type a person's name, detail, and amount above to store cash as a Liability.
+                        </td>
+                      </tr>
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            {/* All Transaction Records (Always Visible & Filterable by Person) */}
+            <div className="bg-white rounded-xl border border-slate-200 overflow-hidden">
+              <div className="px-4 py-3 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <span className="text-xs font-bold uppercase text-slate-700">
+                    {selectedHolder
+                      ? `Transactions: ${selectedHolder.name} (${txWithRunning.length})`
+                      : `All Transaction Records (${txWithRunning.length})`}
+                  </span>
+                  {selectedHolder && (
+                    <button
+                      type="button"
+                      onClick={() => setSelectedHolderId(null)}
+                      className="text-[11px] font-medium text-blue-600 hover:underline"
+                    >
+                      Show All
+                    </button>
+                  )}
+                </div>
+                <span className="text-[11px] text-slate-400">Click any person row above to filter their history</span>
+              </div>
+              <div className="overflow-x-auto">
+                <table className="w-full text-xs text-left">
+                  <thead className="bg-slate-50 border-b border-slate-200 text-slate-600 uppercase">
+                    <tr>
+                      <th className="px-4 py-2">Date</th>
+                      <th className="px-4 py-2">Ref</th>
+                      <th className="px-4 py-2">Person</th>
+                      <th className="px-4 py-2">Type</th>
+                      <th className="px-4 py-2">Detail / Note</th>
+                      <th className="px-4 py-2">Account</th>
+                      <th className="px-4 py-2 text-right">Received (+)</th>
+                      <th className="px-4 py-2 text-right">Paid Back (−)</th>
+                      <th className="px-4 py-2 text-right">Balance</th>
+                      <th className="px-4 py-2 text-right">Action</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {txWithRunning.map((tx) => (
+                      <tr key={tx.id} className="hover:bg-slate-50">
+                        <td className="px-4 py-2 text-slate-600 whitespace-nowrap">{tx.date}</td>
+                        <td className="px-4 py-2 font-mono text-slate-500">
+                          {tx.direction === 'in' ? `FND-${tx.id}` : `FRT-${tx.id}`}
+                        </td>
+                        <td className="px-4 py-2 font-semibold text-slate-900">{tx.holder_name}</td>
+                        <td className="px-4 py-2">
+                          <span
+                            className={`inline-block px-2 py-0.5 rounded-full font-semibold ${
+                              tx.direction === 'in'
+                                ? 'bg-emerald-50 text-emerald-700'
+                                : 'bg-rose-50 text-rose-700'
+                            }`}
+                          >
+                            {tx.direction === 'in' ? 'Received' : 'Paid Back'}
+                          </span>
+                        </td>
+                        <td className="px-4 py-2 text-slate-500">{tx.note || '—'}</td>
+                        <td className="px-4 py-2 text-slate-600">{tx.account_name}</td>
+                        <td className="px-4 py-2 text-right font-semibold text-emerald-700 tabular-nums">
+                          {tx.direction === 'in' ? `+৳ ${tx.amount.toLocaleString(undefined, { minimumFractionDigits: 2 })}` : '—'}
+                        </td>
+                        <td className="px-4 py-2 text-right font-semibold text-rose-600 tabular-nums">
+                          {tx.direction === 'out' ? `−৳ ${tx.amount.toLocaleString(undefined, { minimumFractionDigits: 2 })}` : '—'}
+                        </td>
+                        <td className="px-4 py-2 text-right font-bold text-slate-900 tabular-nums">
+                          ৳ {tx.running_liability.toLocaleString(undefined, { minimumFractionDigits: 2 })}
+                        </td>
+                        <td className="px-4 py-2 text-right">
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              if (!confirm('Delete this transaction and recalculate Cash & Liability?')) return;
+                              try {
+                                await api(`/api/expenses/funds/tx/${tx.id}`, { method: 'DELETE' });
+                                setFundMsg({ type: 'ok', text: 'Transaction deleted and balances updated.' });
+                                await loadAll();
+                              } catch (err) {
+                                setFundMsg({
+                                  type: 'error',
+                                  text: err instanceof Error ? err.message : 'Could not delete entry',
+                                });
+                              }
+                            }}
+                            className="p-1 rounded text-rose-600 hover:bg-rose-50"
+                            title="Delete entry"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                    {txWithRunning.length === 0 && (
+                      <tr>
+                        <td colSpan={10} className="px-4 py-6 text-center text-slate-400">
+                          No transaction records yet.
+                        </td>
+                      </tr>
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        );
+      })() : (
+        <div className="space-y-6">
 
       {/* Nafisa Enterprise Receivable Progress Card */}
       <div className="bg-white rounded-xl border border-slate-200 p-5 space-y-3 print:hidden">
@@ -303,26 +937,36 @@ export default function BalanceSheetPage() {
                 <tr>
                   <td className="px-4 py-2.5 border-r border-slate-200 text-slate-700">Inventory Stock Value</td>
                   <td className="px-4 py-2.5 border-r border-slate-300 text-right font-semibold">৳ {bs.assets.stock_value.toLocaleString()}</td>
-                  <td className="px-4 py-2.5 border-r border-slate-200 text-slate-700">Total Capital Received</td>
-                  <td className="px-4 py-2.5 text-right font-semibold text-blue-600">৳ {bs.liabilities_equity.total_capital.toLocaleString()}</td>
+                  <td className="px-4 py-2.5 border-r border-slate-200 text-slate-700">
+                    <button
+                      type="button"
+                      onClick={() => setActiveTab('funds')}
+                      className="text-left hover:underline text-amber-800 font-medium"
+                    >
+                      Member Deposits &amp; Loans (Payable)
+                    </button>
+                  </td>
+                  <td className="px-4 py-2.5 text-right font-semibold text-amber-700">
+                    ৳ {(bs.liabilities_equity.member_deposits_payable ?? 0).toLocaleString()}
+                  </td>
                 </tr>
                 <tr>
                   <td className="px-4 py-2.5 border-r border-slate-200 text-slate-700">Customer Due (Receivable)</td>
                   <td className="px-4 py-2.5 border-r border-slate-300 text-right font-semibold">৳ {bs.assets.customer_due.toLocaleString()}</td>
-                  <td className="px-4 py-2.5 border-r border-slate-200 text-slate-700">Retained Net Profit</td>
-                  <td className="px-4 py-2.5 text-right font-semibold text-emerald-600">৳ {bs.liabilities_equity.net_profit.toLocaleString()}</td>
+                  <td className="px-4 py-2.5 border-r border-slate-200 text-slate-700">Total Capital Received</td>
+                  <td className="px-4 py-2.5 text-right font-semibold text-blue-600">৳ {bs.liabilities_equity.total_capital.toLocaleString()}</td>
                 </tr>
                 <tr>
                   <td className="px-4 py-2.5 border-r border-slate-200 text-slate-700">Fixed Assets (Decoration, Table, Chair, Lighting)</td>
                   <td className="px-4 py-2.5 border-r border-slate-300 text-right font-semibold">৳ {bs.assets.fixed_assets.toLocaleString()}</td>
-                  <td className="px-4 py-2.5 border-r border-slate-200 text-slate-700">Less: Owner Drawings</td>
-                  <td className="px-4 py-2.5 text-right font-semibold text-amber-600">− ৳ {bs.liabilities_equity.owner_drawings.toLocaleString()}</td>
+                  <td className="px-4 py-2.5 border-r border-slate-200 text-slate-700">Retained Net Profit</td>
+                  <td className="px-4 py-2.5 text-right font-semibold text-emerald-600">৳ {bs.liabilities_equity.net_profit.toLocaleString()}</td>
                 </tr>
                 <tr>
                   <td className="px-4 py-2.5 border-r border-slate-200 text-slate-700">Shop Security Deposit &amp; Advance Rent</td>
                   <td className="px-4 py-2.5 border-r border-slate-300 text-right font-semibold">৳ {bs.assets.security_deposits.toLocaleString()}</td>
-                  <td className="px-4 py-2.5 border-r border-slate-200 text-slate-400">—</td>
-                  <td className="px-4 py-2.5 text-right text-slate-400">—</td>
+                  <td className="px-4 py-2.5 border-r border-slate-200 text-slate-700">Less: Owner Drawings</td>
+                  <td className="px-4 py-2.5 text-right font-semibold text-amber-600">− ৳ {bs.liabilities_equity.owner_drawings.toLocaleString()}</td>
                 </tr>
               </tbody>
               <tfoot>
@@ -430,6 +1074,9 @@ export default function BalanceSheetPage() {
                 <div className="flex justify-between"><span>Customer Due Received</span><b className="tabular-nums">৳ {bd.customer_due_in.toLocaleString(undefined, { minimumFractionDigits: 2 })}</b></div>
                 <div className="flex justify-between"><span>Purchase Return (Cash Refund)</span><b className="tabular-nums">৳ {bd.purchase_return_in.toLocaleString(undefined, { minimumFractionDigits: 2 })}</b></div>
                 <div className="flex justify-between"><span>Mobile Recharge / Bill Pay / Card Cash In</span><b className="tabular-nums">৳ {(bd.mobile_cash_in + bd.card_cash_in).toLocaleString(undefined, { minimumFractionDigits: 2 })}</b></div>
+                {(bd.fund_deposit_in ?? 0) > 0 && (
+                  <div className="flex justify-between text-violet-800"><span>Member Deposits &amp; Loans Received</span><b className="tabular-nums">৳ {(bd.fund_deposit_in ?? 0).toLocaleString(undefined, { minimumFractionDigits: 2 })}</b></div>
+                )}
               </div>
 
               <div className="rounded-lg border border-rose-200 bg-rose-50/40 p-3.5 space-y-1.5">
@@ -443,6 +1090,9 @@ export default function BalanceSheetPage() {
                 <div className="flex justify-between"><span>Fixed Assets + Security Deposit</span><b className="tabular-nums">৳ {(bd.fixed_assets_out + bd.security_deposit_out).toLocaleString(undefined, { minimumFractionDigits: 2 })}</b></div>
                 <div className="flex justify-between"><span>Owner Drawings + Sale Return Refunds</span><b className="tabular-nums">৳ {(bd.owner_drawings_out + bd.sale_return_out).toLocaleString(undefined, { minimumFractionDigits: 2 })}</b></div>
                 <div className="flex justify-between"><span>Mobile SIM/bKash Loads &amp; Cash-Out</span><b className="tabular-nums">৳ {(bd.mobile_cash_out + bd.card_cash_out).toLocaleString(undefined, { minimumFractionDigits: 2 })}</b></div>
+                {(bd.fund_return_out ?? 0) > 0 && (
+                  <div className="flex justify-between text-rose-800"><span>Member Deposits / Loans Returned</span><b className="tabular-nums">৳ {(bd.fund_return_out ?? 0).toLocaleString(undefined, { minimumFractionDigits: 2 })}</b></div>
+                )}
               </div>
             </div>
           </div>
@@ -670,8 +1320,16 @@ export default function BalanceSheetPage() {
                 <td className="px-4 py-2.5 text-right print:hidden space-x-1 whitespace-nowrap">
                   <button
                     type="button"
+                    onClick={() => handleMoveCapitalToLiability(c)}
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded text-[11px] font-medium text-amber-800 bg-amber-50 hover:bg-amber-100 border border-amber-200 align-middle"
+                    title="Reclassify from Owner Equity to Member Deposit (Liability) with ৳0 cash change"
+                  >
+                    <ArrowRightLeft className="w-3 h-3" /> Move to Liability
+                  </button>
+                  <button
+                    type="button"
                     onClick={() => setEditingCap({ ...c })}
-                    className="p-1.5 rounded text-blue-600 hover:bg-blue-50"
+                    className="p-1.5 rounded text-blue-600 hover:bg-blue-50 align-middle"
                     title="Edit"
                   >
                     <Edit2 className="w-4 h-4" />
@@ -683,7 +1341,7 @@ export default function BalanceSheetPage() {
                       await api(`/api/expenses/capital/${c.id}`, { method: 'DELETE' });
                       loadAll();
                     }}
-                    className="p-1.5 rounded text-rose-600 hover:bg-rose-50"
+                    className="p-1.5 rounded text-rose-600 hover:bg-rose-50 align-middle"
                   >
                     <Trash2 className="w-4 h-4" />
                   </button>
@@ -750,6 +1408,8 @@ export default function BalanceSheetPage() {
               <button type="submit" className="px-4 py-2 rounded-lg bg-slate-900 text-white text-sm font-medium">Save Changes</button>
             </div>
           </form>
+        </div>
+      )}
         </div>
       )}
     </div>

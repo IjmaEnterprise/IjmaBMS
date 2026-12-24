@@ -116,6 +116,13 @@ dashboard.get('/daybook', requireRole('admin', 'accounts'), async (c) => {
      WHERE ct.date >= ? AND ct.date <= ?`
   ).bind(from, to).all<{ id: number; date: string; tx_type: string; qty: number; total_amount: number; paid_amount: number; profit_amount: number; note: string; operator: string; card_name: string }>();
 
+  const { results: fundRows } = await c.env.DB.prepare(
+    `SELECT ft.id, ft.date, ft.direction, ft.amount, COALESCE(ft.note, '') as note, COALESCE(fh.name, 'Member') as holder_name
+     FROM fund_transactions ft
+     LEFT JOIN fund_holders fh ON fh.id = ft.holder_id
+     WHERE ft.date >= ? AND ft.date <= ?`
+  ).bind(from, to).all<{ id: number; date: string; direction: string; amount: number; note: string; holder_name: string }>().catch(() => ({ results: [] as Array<{ id: number; date: string; direction: string; amount: number; note: string; holder_name: string }> }));
+
   // Aggregate totals & daily map
   const dailyMap = new Map<string, {
     date: string;
@@ -210,6 +217,14 @@ dashboard.get('/daybook', requireRole('admin', 'accounts'), async (c) => {
     }
   }
 
+  let fundCashIn = 0;
+  let fundCashOut = 0;
+  for (const r of fundRows) {
+    getDay(r.date);
+    if (r.direction === 'in') fundCashIn += Number(r.amount || 0);
+    else fundCashOut += Number(r.amount || 0);
+  }
+
   const days = Array.from(dailyMap.values()).sort((a, b) => b.date.localeCompare(a.date));
 
   const totals = days.reduce(
@@ -247,7 +262,7 @@ dashboard.get('/daybook', requireRole('admin', 'accounts'), async (c) => {
     }
   );
 
-  const totalCashIn = totals.sales_cash + totals.customer_due_recv + totals.owner_capital + totals.mfs_in + returnCashIn;
+  const totalCashIn = totals.sales_cash + totals.customer_due_recv + totals.owner_capital + totals.mfs_in + returnCashIn + fundCashIn;
   const totalCashOut =
     totals.purchases_paid +
     totals.supplier_due_paid +
@@ -255,7 +270,8 @@ dashboard.get('/daybook', requireRole('admin', 'accounts'), async (c) => {
     totals.fixed_assets +
     totals.owner_drawing +
     totals.mfs_out +
-    returnCashOut;
+    returnCashOut +
+    fundCashOut;
   const netCashFlow = totalCashIn - totalCashOut;
   // Forward calculation from Day 0 (Capital + all prior cash inflows - outflows strictly before `from`)
   const openingLedger = await computeForwardCashLedger(c.env.DB, { beforeDate: from });
@@ -272,6 +288,7 @@ dashboard.get('/daybook', requireRole('admin', 'accounts'), async (c) => {
     ...retRows.map((r) => ({ id: 'ret-' + r.id, date: r.date, type: r.return_type === 'purchase_return' ? 'Purchase Return' : 'Sale Return', ref_no: `RET-${r.id}`, details: r.product_name, total: r.total_amount, cash_flow: r.return_type === 'purchase_return' ? r.total_amount : -r.total_amount, route: '/returns' })),
     ...mobRows.map((r) => ({ id: r.date + '-' + r.id, date: r.date, type: r.sub_type === 'cash_out' ? 'MFS Cash-Out' : r.tx_type === 'sale' ? 'MFS Sale' : 'MFS Load', ref_no: r.account_name, details: r.note || r.account_name, total: r.amount, cash_flow: (r.tx_type === 'sale' && r.sub_type !== 'cash_out') ? r.cash_amount : -r.cash_amount, route: '/mobile-services' })),
     ...cardRows.map((r) => ({ id: 'card-' + r.id, date: r.date, type: r.tx_type === 'sell' ? 'Card Sale' : 'Card Buy', ref_no: `${r.operator} ${r.card_name}`, details: `${r.qty} pcs${r.note ? ` - ${r.note}` : ''}`, total: r.total_amount, cash_flow: r.tx_type === 'sell' ? r.paid_amount : -r.paid_amount, route: '/mobile-services' })),
+    ...fundRows.map((r) => ({ id: 'fund-' + r.id, date: r.date, type: r.direction === 'in' ? 'Member Deposit' : 'Deposit Return', ref_no: `${r.direction === 'in' ? 'FND' : 'FRT'}-${r.id}`, details: `${r.holder_name}${r.note ? ` - ${r.note}` : ''}`, total: r.amount, cash_flow: r.direction === 'in' ? r.amount : -r.amount, route: '/balance-sheet' })),
   ].sort((a, b) => String(b.date).localeCompare(String(a.date)));
 
   const { results: cardByOpRows } = await c.env.DB.prepare(

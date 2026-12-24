@@ -352,6 +352,13 @@ accounting.get('/t-ledger', async (c) => {
   const { results: mobRows } = await c.env.DB.prepare("SELECT id, date, tx_type, sub_type, account_name, COALESCE(account_id, 1) as account_id, COALESCE(source_account_id, 1) as source_account_id, amount, cash_amount, note FROM mobile_transactions WHERE date >= ? AND date <= ? AND status = 'completed' AND COALESCE(sub_type, '') != 'reversal' AND cash_amount > 0 ORDER BY date ASC").bind(from, to).all<{ id: number; date: string; tx_type: string; sub_type: string; account_name: string; account_id: number; source_account_id: number; amount: number; cash_amount: number; note: string }>();
   const { results: cardRows } = await c.env.DB.prepare("SELECT ct.id, ct.date, ct.tx_type, ct.paid_amount, COALESCE(ct.account_id, 1) as account_id, rc.operator, rc.name as card_name FROM card_transactions ct LEFT JOIN recharge_cards rc ON rc.id = ct.card_id WHERE ct.date >= ? AND ct.date <= ? AND ct.paid_amount > 0 ORDER BY ct.date ASC").bind(from, to).all<{ id: number; date: string; tx_type: string; paid_amount: number; account_id: number; operator: string; card_name: string }>();
   const { results: recRows } = await c.env.DB.prepare("SELECT id, date, COALESCE(account_id, 1) as account_id, difference, reason FROM account_reconciliations WHERE date >= ? AND date <= ? ORDER BY date ASC").bind(from, to).all<{ id: number; date: string; account_id: number; difference: number; reason: string }>().catch(() => ({ results: [] as Array<{ id: number; date: string; account_id: number; difference: number; reason: string }> }));
+  const { results: fundRows } = await c.env.DB.prepare(
+    `SELECT ft.id, ft.date, ft.direction, ft.amount, COALESCE(ft.account_id, 1) as account_id, COALESCE(ft.note, '') as note, COALESCE(fh.name, 'Member') as holder_name
+     FROM fund_transactions ft
+     LEFT JOIN fund_holders fh ON fh.id = ft.holder_id
+     WHERE ft.date >= ? AND ft.date <= ?
+     ORDER BY ft.date ASC, ft.id ASC`
+  ).bind(from, to).all<{ id: number; date: string; direction: string; amount: number; account_id: number; note: string; holder_name: string }>().catch(() => ({ results: [] as Array<{ id: number; date: string; direction: string; amount: number; account_id: number; note: string; holder_name: string }> }));
 
   const periodDr: Array<{ date: string; voucher: string; particulars: string; amount: number }> = [];
   const periodCr: Array<{ date: string; voucher: string; particulars: string; amount: number }> = [];
@@ -403,6 +410,14 @@ accounting.get('/t-ledger', async (c) => {
     if (!isCashBank(r.account_id) || r.difference === 0) continue;
     if (r.difference > 0) periodDr.push({ date: r.date, voucher: `ADJ-${r.id}`, particulars: `Cash Adjustment: ${r.reason}`, amount: r.difference });
     else periodCr.push({ date: r.date, voucher: `ADJ-${r.id}`, particulars: `Cash Adjustment: ${r.reason}`, amount: Math.abs(r.difference) });
+  }
+  for (const r of fundRows) {
+    if (!isCashBank(r.account_id) || Number(r.amount) <= 0) continue;
+    if (r.direction === 'in') {
+      periodDr.push({ date: r.date, voucher: `FND-${r.id}`, particulars: `Member Deposit: ${r.holder_name}${r.note ? ` - ${r.note}` : ''}`, amount: r.amount });
+    } else {
+      periodCr.push({ date: r.date, voucher: `FRT-${r.id}`, particulars: `Deposit Return: ${r.holder_name}${r.note ? ` - ${r.note}` : ''}`, amount: r.amount });
+    }
   }
 
   const openingBal = openingLedger.cash_and_bank_total;

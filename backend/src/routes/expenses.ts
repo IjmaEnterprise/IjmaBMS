@@ -2,6 +2,16 @@ import { Hono } from 'hono';
 import type { AppVariables, Env } from '../types';
 import { authMiddleware, requireRole } from '../middleware/auth';
 import { syncAccountBalances } from '../lib/cashflow';
+import { assertPeriodOpen } from '../lib/journal';
+import {
+  ensureLiabilityFundTables,
+  summarizeFundHolders,
+  computeMemberStatement,
+  validateFundReturn,
+  type FundHolderRow,
+  type FundTransactionRow,
+  type HolderType,
+} from '../lib/liabilityFunds';
 
 const expenses = new Hono<{ Bindings: Env; Variables: AppVariables }>();
 expenses.use('*', authMiddleware, requireRole('admin', 'accounts'));
@@ -457,6 +467,232 @@ expenses.put('/capital/:id', async (c) => {
   return c.json({ ok: true });
 });
 
+// Reclassify a Capital entry (Owner Equity) -> Member Deposit / Liability (0.00 cash impact)
+expenses.post('/capital/:id/move-to-liability', async (c) => {
+  await ensureLiabilityFundTables(c.env.DB);
+  const id = Number(c.req.param('id'));
+  const user = c.get('user');
+  const existing = await c.env.DB.prepare(
+    'SELECT id, date, source, amount, COALESCE(account_id, 1) as account_id, COALESCE(note, \'\') as note FROM capital_entries WHERE id = ?'
+  )
+    .bind(id)
+    .first<{ id: number; date: string; source: string; amount: number; account_id: number; note: string }>();
+  if (!existing) return c.json({ error: 'Capital entry not found' }, 404);
+
+  try {
+    await assertPeriodOpen(c.env.DB, existing.date);
+  } catch (err) {
+    return c.json({ error: err instanceof Error ? err.message : 'Accounting period is locked' }, 400);
+  }
+
+  const holderName = (existing.source || 'Member').trim();
+  let holder = await c.env.DB.prepare('SELECT id, name FROM fund_holders WHERE LOWER(TRIM(name)) = LOWER(TRIM(?)) LIMIT 1')
+    .bind(holderName)
+    .first<{ id: number; name: string }>();
+
+  let holderId = holder?.id ?? 0;
+  if (!holderId) {
+    const insHolder = await c.env.DB.prepare(
+      "INSERT INTO fund_holders (name, phone, holder_type, note) VALUES (?, '', 'member_deposit', 'Reclassified from Capital & Fund Sources')"
+    )
+      .bind(holderName)
+      .run();
+    holderId = Number(insHolder.meta.last_row_id);
+  }
+
+  const txNote = existing.note ? `${existing.note} (moved from Capital)` : 'Moved from Capital & Fund Sources';
+  await c.env.DB.prepare(
+    "INSERT INTO fund_transactions (holder_id, date, direction, amount, account_id, note, user_id) VALUES (?, ?, 'in', ?, ?, ?, ?)"
+  )
+    .bind(holderId, existing.date, existing.amount, existing.account_id, txNote, user.id)
+    .run();
+
+  await c.env.DB.prepare('DELETE FROM capital_entries WHERE id = ?').bind(id).run();
+  await syncAccountBalances(c.env.DB);
+
+  return c.json({ ok: true, holder_id: holderId, holder_name: holderName, amount: existing.amount });
+});
+
+// --- Member Deposits, Temporary Funds & Loans (Liabilities) ---
+expenses.get('/funds', async (c) => {
+  await ensureLiabilityFundTables(c.env.DB);
+  const holderIdParam = c.req.query('holder_id');
+  const filterHolderId = holderIdParam ? Number(holderIdParam) : null;
+
+  const [{ results: holderRows }, { results: txRows }] = await Promise.all([
+    c.env.DB.prepare('SELECT id, name, COALESCE(phone, \'\') as phone, holder_type, COALESCE(note, \'\') as note, is_active, created_at FROM fund_holders WHERE is_active = 1 ORDER BY name ASC').all<FundHolderRow>(),
+    c.env.DB.prepare(
+      `SELECT ft.id, ft.holder_id, ft.date, ft.direction, ft.amount, COALESCE(ft.account_id, 1) as account_id,
+              COALESCE(ft.note, '') as note, ft.created_at,
+              COALESCE(fh.name, 'Member') as holder_name,
+              COALESCE(fh.holder_type, 'member_deposit') as holder_type,
+              COALESCE(a.name, 'Cash in Hand') as account_name
+       FROM fund_transactions ft
+       LEFT JOIN fund_holders fh ON fh.id = ft.holder_id
+       LEFT JOIN accounts a ON a.id = ft.account_id
+       ORDER BY ft.date DESC, ft.id DESC`
+    ).all<FundTransactionRow>(),
+  ]);
+
+  const summary = summarizeFundHolders(holderRows, txRows);
+  const statement = filterHolderId
+    ? computeMemberStatement(txRows.filter((t) => Number(t.holder_id) === filterHolderId))
+    : undefined;
+
+  return c.json({
+    holders: summary.holders,
+    transactions: txRows,
+    statement,
+    summary: {
+      total_in: summary.total_in,
+      total_out: summary.total_out,
+      total_liability: summary.total_liability,
+      active_count: summary.active_count,
+    },
+  });
+});
+
+expenses.post('/funds/holders', async (c) => {
+  await ensureLiabilityFundTables(c.env.DB);
+  const body = await c.req.json<{ name: string; phone?: string; holder_type?: string; note?: string }>();
+  const name = (body.name || '').trim();
+  if (!name) return c.json({ error: 'Member / lender name is required' }, 400);
+  const holderType: HolderType =
+    body.holder_type === 'loan' || body.holder_type === 'temporary_fund' ? body.holder_type : 'member_deposit';
+  const phone = (body.phone || '').trim();
+  const note = (body.note || '').trim();
+
+  const res = await c.env.DB.prepare(
+    'INSERT INTO fund_holders (name, phone, holder_type, note) VALUES (?, ?, ?, ?)'
+  )
+    .bind(name, phone, holderType, note)
+    .run();
+
+  return c.json({ id: Number(res.meta.last_row_id), name, phone, holder_type: holderType, note }, 201);
+});
+
+expenses.post('/funds/tx', async (c) => {
+  await ensureLiabilityFundTables(c.env.DB);
+  const user = c.get('user');
+  const body = await c.req.json<{
+    holder_id?: number;
+    holder_name?: string;
+    phone?: string;
+    holder_type?: string;
+    direction: 'in' | 'out';
+    amount: number;
+    account_id?: number;
+    date?: string;
+    note?: string;
+  }>();
+
+  let holderId = Number(body.holder_id || 0);
+  const holderName = (body.holder_name || '').trim();
+  const direction = body.direction === 'out' ? 'out' : 'in';
+  const amount = Number(body.amount || 0);
+  const accountId = Number(body.account_id || 1);
+  const date = (body.date || new Date().toISOString().slice(0, 10)).slice(0, 10);
+  const note = (body.note || '').trim();
+
+  if (!holderId && !holderName) return c.json({ error: 'Person name is required' }, 400);
+  if (!Number.isFinite(amount) || amount <= 0) return c.json({ error: 'Amount must be greater than 0' }, 400);
+
+  if (!holderId && holderName) {
+    const existingHolder = await c.env.DB.prepare(
+      'SELECT id, name FROM fund_holders WHERE LOWER(TRIM(name)) = LOWER(TRIM(?)) LIMIT 1'
+    )
+      .bind(holderName)
+      .first<{ id: number; name: string }>();
+
+    if (existingHolder) {
+      holderId = Number(existingHolder.id);
+    } else {
+      if (direction === 'out') {
+        return c.json({ error: `No held deposit found for "${holderName}"` }, 404);
+      }
+      const holderType: HolderType =
+        body.holder_type === 'loan' || body.holder_type === 'temporary_fund' ? body.holder_type : 'member_deposit';
+      const ins = await c.env.DB.prepare(
+        'INSERT INTO fund_holders (name, phone, holder_type, note) VALUES (?, ?, ?, ?)'
+      )
+        .bind(holderName, (body.phone || '').trim(), holderType, note)
+        .run();
+      holderId = Number(ins.meta.last_row_id);
+    }
+  } else {
+    const holder = await c.env.DB.prepare('SELECT id, name FROM fund_holders WHERE id = ?')
+      .bind(holderId)
+      .first<{ id: number; name: string }>();
+    if (!holder) return c.json({ error: 'Member / lender not found' }, 404);
+  }
+
+  try {
+    await assertPeriodOpen(c.env.DB, date);
+  } catch (err) {
+    return c.json({ error: err instanceof Error ? err.message : 'Accounting period is locked' }, 400);
+  }
+
+  if (direction === 'out') {
+    const balRow = await c.env.DB.prepare(
+      `SELECT COALESCE(SUM(CASE WHEN direction = 'in' THEN amount ELSE -amount END), 0) as rem
+       FROM fund_transactions WHERE holder_id = ?`
+    )
+      .bind(holderId)
+      .first<{ rem: number }>();
+    try {
+      validateFundReturn(Number(balRow?.rem || 0), amount);
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : 'Invalid return amount' }, 400);
+    }
+  }
+
+  const res = await c.env.DB.prepare(
+    'INSERT INTO fund_transactions (holder_id, date, direction, amount, account_id, note, user_id) VALUES (?, ?, ?, ?, ?, ?, ?)'
+  )
+    .bind(holderId, date, direction, amount, accountId, note, user.id)
+    .run();
+
+  await syncAccountBalances(c.env.DB);
+  return c.json({ id: Number(res.meta.last_row_id), ok: true }, 201);
+});
+
+expenses.delete('/funds/tx/:id', async (c) => {
+  await ensureLiabilityFundTables(c.env.DB);
+  const id = Number(c.req.param('id'));
+  const existing = await c.env.DB.prepare(
+    'SELECT id, holder_id, date, direction, amount FROM fund_transactions WHERE id = ?'
+  )
+    .bind(id)
+    .first<{ id: number; holder_id: number; date: string; direction: string; amount: number }>();
+  if (!existing) return c.json({ error: 'Fund transaction not found' }, 404);
+
+  try {
+    await assertPeriodOpen(c.env.DB, existing.date);
+  } catch (err) {
+    return c.json({ error: err instanceof Error ? err.message : 'Accounting period is locked' }, 400);
+  }
+
+  if (existing.direction === 'in') {
+    const balRow = await c.env.DB.prepare(
+      `SELECT COALESCE(SUM(CASE WHEN direction = 'in' THEN amount ELSE -amount END), 0) as rem
+       FROM fund_transactions WHERE holder_id = ?`
+    )
+      .bind(existing.holder_id)
+      .first<{ rem: number }>();
+    const afterDelete = Number(balRow?.rem || 0) - Number(existing.amount || 0);
+    if (afterDelete < -0.01) {
+      return c.json(
+        { error: 'Cannot delete this deposit because part or all of it has already been returned. Delete the return entry first.' },
+        400
+      );
+    }
+  }
+
+  await c.env.DB.prepare('DELETE FROM fund_transactions WHERE id = ?').bind(id).run();
+  await syncAccountBalances(c.env.DB);
+  return c.json({ ok: true });
+});
+
 // --- Complete Balance Sheet ---
 expenses.get('/balance-sheet', async (c) => {
   const cashLedger = await syncAccountBalances(c.env.DB);
@@ -561,6 +797,11 @@ expenses.get('/balance-sheet', async (c) => {
   const supplierPaidPct = totalPayablePool > 0 ? Math.min(100, +((totalPurchasesPaid / totalPayablePool) * 100).toFixed(1)) : 0;
 
   const capRow = await c.env.DB.prepare('SELECT COALESCE(SUM(amount), 0) as total FROM capital_entries').first<{ total: number }>();
+  const fundLiabRow = await c.env.DB.prepare(
+    `SELECT COALESCE(SUM(CASE WHEN direction = 'in' THEN amount ELSE -amount END), 0) as total FROM fund_transactions`
+  )
+    .first<{ total: number }>()
+    .catch(() => ({ total: 0 }));
   const salesProfitRow = await c.env.DB.prepare('SELECT COALESCE(SUM(total_profit), 0) as total FROM sales').first<{ total: number }>();
   const mfsProfitRow = await c.env.DB.prepare('SELECT COALESCE(SUM(commission), 0) as total FROM mobile_transactions').first<{ total: number }>();
 
@@ -580,6 +821,7 @@ expenses.get('/balance-sheet', async (c) => {
   const totalAssets = cashAndMfs + stockValue + customerDue + fixedAssets + securityDeposits;
 
   const supplierDue = Number(supDueRow?.total || 0);
+  const memberDepositsPayable = Number(fundLiabRow?.total || 0);
   const totalCapital = Number(capRow?.total || 0) + (expMap['owner_capital'] || 0);
   const operatingExpenses = expMap['operating_expense'] || 0;
   const netProfit = Number(salesProfitRow?.total || 0) + Number(mfsProfitRow?.total || 0) - operatingExpenses;
@@ -598,10 +840,11 @@ expenses.get('/balance-sheet', async (c) => {
     },
     liabilities_equity: {
       supplier_due: +supplierDue.toFixed(2),
+      member_deposits_payable: +memberDepositsPayable.toFixed(2),
       total_capital: +totalCapital.toFixed(2),
       net_profit: +netProfit.toFixed(2),
       owner_drawings: +ownerDrawings.toFixed(2),
-      total_liabilities_equity: +(supplierDue + totalCapital + netProfit - ownerDrawings).toFixed(2),
+      total_liabilities_equity: +(supplierDue + memberDepositsPayable + totalCapital + netProfit - ownerDrawings).toFixed(2),
     },
     fund_utilization: {
       purchases_paid: totalPurchasesPaid,

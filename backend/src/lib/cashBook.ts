@@ -372,7 +372,7 @@ export async function getCashBookData(
   const filterAccId = opts.accountId && opts.accountId > 0 ? opts.accountId : null;
   const { openingLedger, closingLedger } = opts;
 
-  const [salesRes, purRes, expRes, capRes, payRes, retRes, mobRes, cardRes, trRes, recRes] =
+  const [salesRes, purRes, expRes, capRes, payRes, retRes, mobRes, cardRes, trRes, recRes, fundRes] =
     await Promise.all([
       db
         .prepare(
@@ -500,6 +500,18 @@ export async function getCashBookData(
         .bind(from, to)
         .all<{ id: number; date: string; account_id: number; difference: number; reason: string }>()
         .catch(() => ({ results: [] as Array<{ id: number; date: string; account_id: number; difference: number; reason: string }> })),
+      db
+        .prepare(
+          `SELECT ft.id, ft.date, ft.direction, ft.amount, COALESCE(ft.account_id, 1) as account_id,
+                  COALESCE(ft.note, '') as note, COALESCE(fh.name, 'Member') as holder_name
+           FROM fund_transactions ft
+           LEFT JOIN fund_holders fh ON fh.id = ft.holder_id
+           WHERE ft.date >= ? AND ft.date <= ?
+           ORDER BY ft.date ASC, ft.id ASC`
+        )
+        .bind(from, to)
+        .all<{ id: number; date: string; direction: string; amount: number; account_id: number; note: string; holder_name: string }>()
+        .catch(() => ({ results: [] as Array<{ id: number; date: string; direction: string; amount: number; account_id: number; note: string; holder_name: string }> })),
     ]);
 
   const accNameMap = new Map<number, string>();
@@ -866,6 +878,37 @@ export async function getCashBookData(
     };
     if (r.difference > 0) cashInEntries.push(entry);
     else cashOutEntries.push(entry);
+  }
+
+  // 11. Member Deposits, Temporary Funds & Loans (Liabilities — zero impact on P&L)
+  for (const r of fundRes.results) {
+    if (!inScope(r.account_id) || Number(r.amount) <= 0) continue;
+    const part = `${r.holder_name}${r.note ? ` — ${r.note}` : ''}`;
+    if (r.direction === 'in') {
+      cashInEntries.push({
+        id: `fnd-${r.id}`,
+        date: r.date,
+        category: 'Member Deposit / Loan',
+        ref: `FND-${r.id}`,
+        particulars: part,
+        account_id: r.account_id,
+        account_name: accLabel(r.account_id),
+        amount: round2(r.amount),
+        route: '/balance-sheet',
+      });
+    } else {
+      cashOutEntries.push({
+        id: `frt-${r.id}`,
+        date: r.date,
+        category: 'Deposit / Loan Return',
+        ref: `FRT-${r.id}`,
+        particulars: part,
+        account_id: r.account_id,
+        account_name: accLabel(r.account_id),
+        amount: round2(r.amount),
+        route: '/balance-sheet',
+      });
+    }
   }
 
   const initialOpening = filterAccId

@@ -15,6 +15,7 @@ export interface CashBreakdown {
   purchase_return_in: number;
   mobile_cash_in: number;
   card_cash_in: number;
+  fund_deposit_in: number;
   purchases_paid_out: number;
   supplier_due_out: number;
   operating_expenses_out: number;
@@ -24,6 +25,7 @@ export interface CashBreakdown {
   sale_return_out: number;
   mobile_cash_out: number;
   card_cash_out: number;
+  fund_return_out: number;
   reconciliation_adj: number;
   total_in: number;
   total_out: number;
@@ -59,6 +61,7 @@ export interface LedgerEvents {
   cards: Array<{ account_id: number; tx_type: string; paid_amount: number }>;
   transfers: Array<{ account_id: number; direction: string; amount: number }>;
   reconciliations: Array<{ account_id: number; difference: number }>;
+  fund_transactions?: Array<{ account_id: number; direction: string; amount: number }>;
 }
 
 const isCashOrBank = (type: string) => type === 'cash' || type === 'bank';
@@ -92,6 +95,7 @@ export function calculateForwardLedger(events: LedgerEvents): ForwardLedgerResul
     purchase_return_in: 0,
     mobile_cash_in: 0,
     card_cash_in: 0,
+    fund_deposit_in: 0,
     purchases_paid_out: 0,
     supplier_due_out: 0,
     operating_expenses_out: 0,
@@ -101,6 +105,7 @@ export function calculateForwardLedger(events: LedgerEvents): ForwardLedgerResul
     sale_return_out: 0,
     mobile_cash_out: 0,
     card_cash_out: 0,
+    fund_return_out: 0,
     reconciliation_adj: 0,
     total_in: 0,
     total_out: 0,
@@ -216,6 +221,18 @@ export function calculateForwardLedger(events: LedgerEvents): ForwardLedgerResul
     if (isCashBankAcc(r.account_id)) b.reconciliation_adj += diff;
   }
 
+  for (const r of events.fund_transactions || []) {
+    const amt = Number(r.amount || 0);
+    if (amt <= 0) continue;
+    if (r.direction === 'in') {
+      addBal(r.account_id, amt);
+      if (isCashBankAcc(r.account_id)) b.fund_deposit_in += amt;
+    } else {
+      addBal(r.account_id, -amt);
+      if (isCashBankAcc(r.account_id)) b.fund_return_out += amt;
+    }
+  }
+
   const balances: Record<number, number> = {};
   const accountsOut: Array<AccountInfo & { balance: number }> = [];
   let cashBankTotal = 0;
@@ -237,6 +254,7 @@ export function calculateForwardLedger(events: LedgerEvents): ForwardLedgerResul
   b.purchase_return_in = round2(b.purchase_return_in);
   b.mobile_cash_in = round2(b.mobile_cash_in);
   b.card_cash_in = round2(b.card_cash_in);
+  b.fund_deposit_in = round2(b.fund_deposit_in);
   b.purchases_paid_out = round2(b.purchases_paid_out);
   b.supplier_due_out = round2(b.supplier_due_out);
   b.operating_expenses_out = round2(b.operating_expenses_out);
@@ -246,10 +264,17 @@ export function calculateForwardLedger(events: LedgerEvents): ForwardLedgerResul
   b.sale_return_out = round2(b.sale_return_out);
   b.mobile_cash_out = round2(b.mobile_cash_out);
   b.card_cash_out = round2(b.card_cash_out);
+  b.fund_return_out = round2(b.fund_return_out);
   b.reconciliation_adj = round2(b.reconciliation_adj);
 
   b.total_in = round2(
-    b.capital_in + b.sales_cash_in + b.customer_due_in + b.purchase_return_in + b.mobile_cash_in + b.card_cash_in
+    b.capital_in +
+      b.sales_cash_in +
+      b.customer_due_in +
+      b.purchase_return_in +
+      b.mobile_cash_in +
+      b.card_cash_in +
+      b.fund_deposit_in
   );
   b.total_out = round2(
     b.purchases_paid_out +
@@ -260,7 +285,8 @@ export function calculateForwardLedger(events: LedgerEvents): ForwardLedgerResul
       b.owner_drawings_out +
       b.sale_return_out +
       b.mobile_cash_out +
-      b.card_cash_out
+      b.card_cash_out +
+      b.fund_return_out
   );
   b.net_cash = round2(cashBankTotal);
 
@@ -300,6 +326,7 @@ export async function computeForwardCashLedger(
     cardRes,
     trRes,
     recRes,
+    fundRes,
   ] = await Promise.all([
     db
       .prepare('SELECT id, name, type, is_active, opening_date FROM accounts ORDER BY id ASC')
@@ -378,6 +405,11 @@ export async function computeForwardCashLedger(
       .bind(...bindOpt)
       .all<{ account_id: number; difference: number }>()
       .catch(() => ({ results: [] as Array<{ account_id: number; difference: number }> })),
+    db
+      .prepare(`SELECT COALESCE(account_id, 1) as account_id, direction, amount FROM fund_transactions${whereDate('date')}`)
+      .bind(...bindOpt)
+      .all<{ account_id: number; direction: string; amount: number }>()
+      .catch(() => ({ results: [] as Array<{ account_id: number; direction: string; amount: number }> })),
   ]);
 
   return calculateForwardLedger({
@@ -392,6 +424,7 @@ export async function computeForwardCashLedger(
     cards: cardRes.results,
     transfers: trRes.results,
     reconciliations: recRes.results,
+    fund_transactions: fundRes.results,
   });
 }
 

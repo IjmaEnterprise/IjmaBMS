@@ -122,6 +122,8 @@ const CAT_DOT: Record<string, string> = {
   'Wallet Transfer': '#475569',
   'Account Transfer': '#64748b',
   'Cash Adjustment': '#0f766e',
+  'Member Deposit / Loan': '#7c3aed',
+  'Deposit / Loan Return': '#e11d48',
 };
 
 const fmt = (n: number) =>
