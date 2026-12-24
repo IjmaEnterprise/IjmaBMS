@@ -848,21 +848,23 @@ export default function PurchasesPage() {
                         <td className="px-4 py-2.5 font-semibold text-slate-900">{p.memo_no}</td>
                         <td className="px-4 py-2.5 text-slate-700">{p.supplier_display_name || p.supplier_name || '—'}</td>
                         <td className="px-4 py-2.5 text-right font-semibold">৳ {p.final_payable.toFixed(2)}</td>
-                        <td className="px-4 py-2.5 text-right text-emerald-600">
-                          <div className="font-semibold">৳ {totPaid.toFixed(2)}</div>
+                        <td className="px-4 py-2.5 text-right text-emerald-700 tabular-nums">
+                          <div className="font-medium">৳ {totPaid.toFixed(2)}</div>
                           {later > 0 && (
-                            <div className="text-[10px] text-blue-600 font-medium">+৳ {later.toFixed(2)} Khata</div>
+                            <div className="text-[10px] text-slate-400">+৳{later.toFixed(0)} later</div>
                           )}
                         </td>
-                        <td className="px-4 py-2.5 text-right">
-                          <div className={`font-semibold ${billDue > 0 ? 'text-rose-600' : 'text-emerald-600'}`}>
-                            ৳ {billDue.toFixed(2)}
+                        <td className="px-4 py-2.5 text-right tabular-nums">
+                          <div className="inline-flex items-center justify-end gap-1.5">
+                            <span className={`font-semibold ${billDue > 0 ? 'text-rose-600' : 'text-slate-400'}`}>
+                              ৳ {billDue.toFixed(2)}
+                            </span>
+                            <span className={`px-1.5 py-0.5 rounded-full text-[10px] font-medium capitalize ${badgeCls}`}>
+                              {st}
+                            </span>
                           </div>
-                          <span className={`inline-block mt-0.5 px-1.5 py-0.2 rounded-full text-[9.5px] font-bold uppercase ${badgeCls}`}>
-                            {st}
-                          </span>
                         </td>
-                        <td className={`px-4 py-2.5 text-right font-medium ${acctBal < 0 ? 'text-emerald-600' : 'text-slate-700'}`}>
+                        <td className={`px-4 py-2.5 text-right text-xs tabular-nums ${acctBal < 0 ? 'text-emerald-600' : 'text-slate-500'}`}>
                           {acctBal < 0 ? `Adv ৳ ${Math.abs(acctBal).toFixed(2)}` : `৳ ${acctBal.toFixed(2)}`}
                         </td>
                         <td className="px-4 py-2.5 text-right space-x-1 whitespace-nowrap">
@@ -998,62 +1000,65 @@ export default function PurchasesPage() {
                 </tbody>
               </table>
             </div>
-            <div className="bg-slate-50 rounded-lg p-3 grid grid-cols-2 sm:grid-cols-3 gap-2.5 text-xs">
-              <div>Subtotal: <span className="font-semibold">৳ {viewMemo.purchase.subtotal.toFixed(2)}</span></div>
-              <div>Final Payable: <span className="font-bold text-slate-900">৳ {viewMemo.purchase.final_payable.toFixed(2)}</span></div>
-              <div>Paid at Memo (Day 1): <span className="font-semibold text-blue-700">৳ {viewMemo.purchase.paid_amount.toFixed(2)}</span></div>
-              <div>Later Khata Paid: <span className="font-semibold text-emerald-700">+৳ {Number(viewMemo.purchase.later_paid ?? 0).toFixed(2)}</span></div>
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs bg-slate-50 p-3.5 rounded-xl border border-slate-100 tabular-nums">
               <div>
-                Bill Remaining Due:{' '}
-                <span className={`font-semibold ${Number(viewMemo.purchase.bill_due ?? 0) > 0 ? 'text-rose-600' : 'text-emerald-600'}`}>
-                  ৳ {Number(viewMemo.purchase.bill_due ?? Math.max(0, viewMemo.purchase.final_payable - viewMemo.purchase.paid_amount)).toFixed(2)}
-                </span>
-                {viewMemo.purchase.payment_status && (
-                  <span className={`ml-1.5 px-1.5 py-0.5 rounded-full text-[9.5px] font-bold uppercase ${
-                    viewMemo.purchase.payment_status === 'paid'
-                      ? 'bg-emerald-100 text-emerald-800'
-                      : viewMemo.purchase.payment_status === 'partial'
-                      ? 'bg-amber-100 text-amber-800'
-                      : 'bg-rose-100 text-rose-800'
-                  }`}>
-                    {viewMemo.purchase.payment_status}
-                  </span>
+                <div className="text-slate-400">Final Payable</div>
+                <div className="text-sm font-bold text-slate-900 mt-0.5">৳ {viewMemo.purchase.final_payable.toFixed(2)}</div>
+              </div>
+              <div>
+                <div className="text-slate-400">Total Paid</div>
+                <div className="text-sm font-bold text-emerald-700 mt-0.5">
+                  ৳ {Number(viewMemo.purchase.total_paid ?? viewMemo.purchase.paid_amount).toFixed(2)}
+                </div>
+                {Number(viewMemo.purchase.later_paid ?? 0) > 0 && (
+                  <div className="text-[10.5px] text-slate-400">
+                    Day 1: ৳{viewMemo.purchase.paid_amount.toFixed(0)} + Later: ৳{Number(viewMemo.purchase.later_paid).toFixed(0)}
+                  </div>
                 )}
               </div>
               <div>
-                {Number(viewMemo.purchase.closing_balance ?? viewMemo.purchase.due_amount) < 0 ? 'Account Advance: ' : 'Account Closing Due: '}
-                <span className={`font-semibold ${Number(viewMemo.purchase.closing_balance ?? viewMemo.purchase.due_amount) < 0 ? 'text-emerald-600' : 'text-slate-900'}`}>
+                <div className="text-slate-400">Bill Due</div>
+                <div className="flex items-center gap-1.5 mt-0.5">
+                  <span className={`text-sm font-bold ${Number(viewMemo.purchase.bill_due ?? 0) > 0 ? 'text-rose-600' : 'text-emerald-600'}`}>
+                    ৳ {Number(viewMemo.purchase.bill_due ?? Math.max(0, viewMemo.purchase.final_payable - viewMemo.purchase.paid_amount)).toFixed(2)}
+                  </span>
+                  {viewMemo.purchase.payment_status && (
+                    <span className={`px-1.5 py-0.5 rounded-full text-[10px] font-medium capitalize ${
+                      viewMemo.purchase.payment_status === 'paid'
+                        ? 'bg-emerald-100 text-emerald-800'
+                        : viewMemo.purchase.payment_status === 'partial'
+                        ? 'bg-amber-100 text-amber-800'
+                        : 'bg-rose-100 text-rose-800'
+                    }`}>
+                      {viewMemo.purchase.payment_status}
+                    </span>
+                  )}
+                </div>
+              </div>
+              <div>
+                <div className="text-slate-400">{Number(viewMemo.purchase.closing_balance ?? viewMemo.purchase.due_amount) < 0 ? 'Account Advance' : 'Account Balance'}</div>
+                <div className={`text-sm font-bold mt-0.5 ${Number(viewMemo.purchase.closing_balance ?? viewMemo.purchase.due_amount) < 0 ? 'text-emerald-600' : 'text-slate-700'}`}>
                   ৳ {Math.abs(Number(viewMemo.purchase.closing_balance ?? viewMemo.purchase.due_amount)).toFixed(2)}
-                </span>
+                </div>
               </div>
             </div>
             {(viewMemo.linked_payments?.length ?? 0) > 0 && (
-              <div className="border border-emerald-200 rounded-lg overflow-hidden">
-                <div className="bg-emerald-50 px-3 py-1.5 text-xs font-semibold text-emerald-900 border-b border-emerald-200">
-                  Later Khata Payments Applied to This Memo ({viewMemo.linked_payments!.length})
+              <div className="border border-slate-200 rounded-xl overflow-hidden">
+                <div className="bg-slate-50 px-3.5 py-2 text-xs font-semibold text-slate-700 border-b border-slate-200">
+                  Later Payments Applied ({viewMemo.linked_payments!.length})
                 </div>
-                <table className="w-full text-xs text-left">
-                  <thead className="bg-slate-50 border-b border-slate-200 text-slate-600">
-                    <tr>
-                      <th className="px-3 py-1.5">Payment Date</th>
-                      <th className="px-3 py-1.5">Voucher</th>
-                      <th className="px-3 py-1.5">Account</th>
-                      <th className="px-3 py-1.5">Note</th>
-                      <th className="px-3 py-1.5 text-right">Applied (৳)</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-100 tabular-nums">
-                    {viewMemo.linked_payments!.map((lp) => (
-                      <tr key={lp.allocation_id}>
-                        <td className="px-3 py-1.5 text-slate-600">{lp.paid_at}</td>
-                        <td className="px-3 py-1.5 font-mono font-semibold text-slate-700">PAY-{lp.payment_id}</td>
-                        <td className="px-3 py-1.5 text-slate-600">{lp.account_name}</td>
-                        <td className="px-3 py-1.5 text-slate-500">{lp.note || '—'}</td>
-                        <td className="px-3 py-1.5 text-right font-bold text-emerald-700">+৳ {Number(lp.amount).toFixed(2)}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
+                <div className="divide-y divide-slate-100 text-xs tabular-nums">
+                  {viewMemo.linked_payments!.map((lp) => (
+                    <div key={lp.allocation_id} className="px-3.5 py-2 flex items-center justify-between gap-2">
+                      <div>
+                        <span className="font-medium text-slate-800">{lp.paid_at}</span>
+                        <span className="text-slate-400 ml-2">{lp.account_name}</span>
+                        {lp.note && <span className="text-slate-400 ml-2">· {lp.note}</span>}
+                      </div>
+                      <span className="font-semibold text-emerald-700">+৳ {Number(lp.amount).toFixed(2)}</span>
+                    </div>
+                  ))}
+                </div>
               </div>
             )}
           </div>

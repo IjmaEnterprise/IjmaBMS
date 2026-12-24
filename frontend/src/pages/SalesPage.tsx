@@ -944,21 +944,23 @@ export default function SalesPage() {
                         <td className="px-4 py-2.5 font-semibold text-slate-900">{s.memo_no}</td>
                         <td className="px-4 py-2.5 text-slate-700">{s.customer_display_name || s.customer_name || 'Walk-in'}</td>
                         <td className="px-4 py-2.5 text-right font-semibold">৳ {s.net_total.toFixed(2)}</td>
-                        <td className="px-4 py-2.5 text-right text-emerald-600">
-                          <div className="font-semibold">৳ {totPaid.toFixed(2)}</div>
+                        <td className="px-4 py-2.5 text-right text-emerald-700 tabular-nums">
+                          <div className="font-medium">৳ {totPaid.toFixed(2)}</div>
                           {later > 0 && (
-                            <div className="text-[10px] text-blue-600 font-medium">+৳ {later.toFixed(2)} Khata</div>
+                            <div className="text-[10px] text-slate-400">+৳{later.toFixed(0)} later</div>
                           )}
                         </td>
-                        <td className="px-4 py-2.5 text-right">
-                          <div className={`font-semibold ${billDue > 0 ? 'text-rose-600' : 'text-emerald-600'}`}>
-                            ৳ {billDue.toFixed(2)}
+                        <td className="px-4 py-2.5 text-right tabular-nums">
+                          <div className="inline-flex items-center justify-end gap-1.5">
+                            <span className={`font-semibold ${billDue > 0 ? 'text-rose-600' : 'text-slate-400'}`}>
+                              ৳ {billDue.toFixed(2)}
+                            </span>
+                            <span className={`px-1.5 py-0.5 rounded-full text-[10px] font-medium capitalize ${badgeCls}`}>
+                              {st}
+                            </span>
                           </div>
-                          <span className={`inline-block mt-0.5 px-1.5 py-0.2 rounded-full text-[9.5px] font-bold uppercase ${badgeCls}`}>
-                            {st}
-                          </span>
                         </td>
-                        <td className={`px-4 py-2.5 text-right font-medium ${s.closing_balance < 0 ? 'text-emerald-600' : 'text-slate-700'}`}>
+                        <td className={`px-4 py-2.5 text-right text-xs tabular-nums ${s.closing_balance < 0 ? 'text-emerald-600' : 'text-slate-500'}`}>
                           {s.closing_balance < 0 ? `Adv ৳ ${Math.abs(s.closing_balance).toFixed(2)}` : `৳ ${s.closing_balance.toFixed(2)}`}
                         </td>
                         {showProfit && (
@@ -1101,67 +1103,65 @@ export default function SalesPage() {
                 })}
               </tbody>
             </table>
-            <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5 text-xs bg-slate-50 p-3.5 rounded-lg">
-              <div>Net Total: <b className="text-slate-900">৳ {Number(viewSale.sale.net_total).toFixed(2)}</b></div>
-              <div>Paid at Memo (Day 1): <b className="text-blue-700">৳ {Number(viewSale.sale.paid_amount).toFixed(2)}</b></div>
-              <div>Later Khata Paid: <b className="text-emerald-700">+৳ {Number(viewSale.sale.later_paid ?? 0).toFixed(2)}</b></div>
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs bg-slate-50 p-3.5 rounded-xl border border-slate-100 tabular-nums">
               <div>
-                Bill Remaining Due:{' '}
-                <b className={Number(viewSale.sale.bill_due ?? 0) > 0 ? 'text-rose-600' : 'text-emerald-600'}>
-                  ৳ {Number(viewSale.sale.bill_due ?? Math.max(0, Number(viewSale.sale.net_total) - Number(viewSale.sale.paid_amount))).toFixed(2)}
-                </b>
-                {viewSale.sale.payment_status && (
-                  <span className={`ml-1.5 px-1.5 py-0.5 rounded-full text-[9.5px] font-bold uppercase ${
-                    viewSale.sale.payment_status === 'paid'
-                      ? 'bg-emerald-100 text-emerald-800'
-                      : viewSale.sale.payment_status === 'partial'
-                      ? 'bg-amber-100 text-amber-800'
-                      : 'bg-rose-100 text-rose-800'
-                  }`}>
-                    {viewSale.sale.payment_status}
-                  </span>
+                <div className="text-slate-400">Net Total</div>
+                <div className="text-sm font-bold text-slate-900 mt-0.5">৳ {Number(viewSale.sale.net_total).toFixed(2)}</div>
+              </div>
+              <div>
+                <div className="text-slate-400">Total Paid</div>
+                <div className="text-sm font-bold text-emerald-700 mt-0.5">
+                  ৳ {Number(viewSale.sale.total_paid ?? viewSale.sale.paid_amount).toFixed(2)}
+                </div>
+                {Number(viewSale.sale.later_paid ?? 0) > 0 && (
+                  <div className="text-[10.5px] text-slate-400">
+                    Day 1: ৳{Number(viewSale.sale.paid_amount).toFixed(0)} + Later: ৳{Number(viewSale.sale.later_paid).toFixed(0)}
+                  </div>
                 )}
               </div>
               <div>
-                {Number(viewSale.sale.previous_balance || 0) < 0 ? 'Prev Advance: ' : 'Prev Account Due: '}
-                <b className={Number(viewSale.sale.previous_balance || 0) < 0 ? 'text-emerald-600' : 'text-amber-700'}>
-                  ৳ {Math.abs(Number(viewSale.sale.previous_balance || 0)).toFixed(2)}
-                </b>
+                <div className="text-slate-400">Bill Due</div>
+                <div className="flex items-center gap-1.5 mt-0.5">
+                  <span className={`text-sm font-bold ${Number(viewSale.sale.bill_due ?? 0) > 0 ? 'text-rose-600' : 'text-emerald-600'}`}>
+                    ৳ {Number(viewSale.sale.bill_due ?? Math.max(0, Number(viewSale.sale.net_total) - Number(viewSale.sale.paid_amount))).toFixed(2)}
+                  </span>
+                  {viewSale.sale.payment_status && (
+                    <span className={`px-1.5 py-0.5 rounded-full text-[10px] font-medium capitalize ${
+                      viewSale.sale.payment_status === 'paid'
+                        ? 'bg-emerald-100 text-emerald-800'
+                        : viewSale.sale.payment_status === 'partial'
+                        ? 'bg-amber-100 text-amber-800'
+                        : 'bg-rose-100 text-rose-800'
+                    }`}>
+                      {viewSale.sale.payment_status}
+                    </span>
+                  )}
+                </div>
               </div>
               <div>
-                {Number(viewSale.sale.closing_balance) < 0 ? 'Account Advance: ' : 'Account Closing Due: '}
-                <b className={Number(viewSale.sale.closing_balance) < 0 ? 'text-emerald-600' : 'text-slate-900'}>
+                <div className="text-slate-400">{Number(viewSale.sale.closing_balance) < 0 ? 'Account Advance' : 'Account Balance'}</div>
+                <div className={`text-sm font-bold mt-0.5 ${Number(viewSale.sale.closing_balance) < 0 ? 'text-emerald-600' : 'text-slate-700'}`}>
                   ৳ {Math.abs(Number(viewSale.sale.closing_balance)).toFixed(2)}
-                </b>
+                </div>
               </div>
             </div>
             {(viewSale.linked_payments?.length ?? 0) > 0 && (
-              <div className="border border-emerald-200 rounded-lg overflow-hidden">
-                <div className="bg-emerald-50 px-3 py-1.5 text-xs font-semibold text-emerald-900 border-b border-emerald-200">
-                  Later Khata Payments Applied to This Memo ({viewSale.linked_payments!.length})
+              <div className="border border-slate-200 rounded-xl overflow-hidden">
+                <div className="bg-slate-50 px-3.5 py-2 text-xs font-semibold text-slate-700 border-b border-slate-200">
+                  Later Payments Applied ({viewSale.linked_payments!.length})
                 </div>
-                <table className="w-full text-xs text-left">
-                  <thead className="bg-slate-50 border-b border-slate-200 text-slate-600">
-                    <tr>
-                      <th className="px-3 py-1.5">Payment Date</th>
-                      <th className="px-3 py-1.5">Receipt</th>
-                      <th className="px-3 py-1.5">Account</th>
-                      <th className="px-3 py-1.5">Note</th>
-                      <th className="px-3 py-1.5 text-right">Applied (৳)</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-100 tabular-nums">
-                    {viewSale.linked_payments!.map((lp) => (
-                      <tr key={lp.allocation_id}>
-                        <td className="px-3 py-1.5 text-slate-600">{lp.paid_at}</td>
-                        <td className="px-3 py-1.5 font-mono font-semibold text-slate-700">REC-{lp.payment_id}</td>
-                        <td className="px-3 py-1.5 text-slate-600">{lp.account_name}</td>
-                        <td className="px-3 py-1.5 text-slate-500">{lp.note || '—'}</td>
-                        <td className="px-3 py-1.5 text-right font-bold text-emerald-700">+৳ {Number(lp.amount).toFixed(2)}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
+                <div className="divide-y divide-slate-100 text-xs tabular-nums">
+                  {viewSale.linked_payments!.map((lp) => (
+                    <div key={lp.allocation_id} className="px-3.5 py-2 flex items-center justify-between gap-2">
+                      <div>
+                        <span className="font-medium text-slate-800">{lp.paid_at}</span>
+                        <span className="text-slate-400 ml-2">{lp.account_name}</span>
+                        {lp.note && <span className="text-slate-400 ml-2">· {lp.note}</span>}
+                      </div>
+                      <span className="font-semibold text-emerald-700">+৳ {Number(lp.amount).toFixed(2)}</span>
+                    </div>
+                  ))}
+                </div>
               </div>
             )}
           </div>
