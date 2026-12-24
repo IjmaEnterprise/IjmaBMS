@@ -110,6 +110,7 @@ export default function PurchasesPage() {
   const [paidAmount, setPaidAmount] = useState('0');
   const [marginPct, setMarginPct] = useState(10);
   const [editingId, setEditingId] = useState<number | null>(null);
+  const [editLinkedPayments, setEditLinkedPayments] = useState<LinkedPaymentItem[]>([]);
   const [accountId, setAccountId] = useState('1');
   const [notes, setNotes] = useState('');
   const [savedMsg, setSavedMsg] = useState('');
@@ -222,10 +223,21 @@ export default function PurchasesPage() {
   const paid = Number(paidAmount || 0);
   const finalPayable = Math.max(0, subtotal - disc - memoPctAmt + transport);
   const allocationFactor = subtotal > 0 ? finalPayable / subtotal : 1;
-  const dueAmount = finalPayable + previousDue - paid;
+  const laterPaidRaw = editingId
+    ? Math.round(editLinkedPayments.reduce((s, p) => s + Number(p.amount || 0), 0) * 100) / 100
+    : 0;
+  const maxLaterApplicable = Math.max(0, Math.round((finalPayable - paid) * 100) / 100);
+  const effectiveLaterPaid = Math.min(laterPaidRaw, maxLaterApplicable);
+  const excessLaterPaid = Math.max(0, Math.round((laterPaidRaw - maxLaterApplicable) * 100) / 100);
+  const totalPaidThisBill = Math.round((paid + effectiveLaterPaid) * 100) / 100;
+  const billRemainingDue = Math.max(0, Math.round((finalPayable - totalPaidThisBill) * 100) / 100);
+  const billPayStatus: 'paid' | 'partial' | 'unpaid' =
+    finalPayable <= 0.005 || billRemainingDue <= 0.005 ? 'paid' : totalPaidThisBill > 0.005 ? 'partial' : 'unpaid';
+  const dueAmount = Math.round((finalPayable + previousDue - totalPaidThisBill) * 100) / 100;
 
   const clearAll = () => {
     setEditingId(null);
+    setEditLinkedPayments([]);
     setMemoNo(`PUR-${Date.now().toString().slice(-4)}`);
     setSupplierId('');
     setPhone('');
@@ -265,9 +277,11 @@ export default function PurchasesPage() {
         discount_pct: number;
         selling_price: number;
       }>;
+      linked_payments?: LinkedPaymentItem[];
     }>(`/api/purchases/${id}`);
     const p = res.purchase;
     setEditingId(p.id);
+    setEditLinkedPayments(res.linked_payments || []);
     setMemoNo(p.memo_no);
     setDate(p.date);
     setSupplierId(p.supplier_id ? String(p.supplier_id) : '');
@@ -661,7 +675,7 @@ export default function PurchasesPage() {
 
           <div className="flex justify-between items-center p-2.5 rounded-lg bg-emerald-50 text-emerald-800 text-sm gap-2">
             <div>
-              <div>Cash Paid</div>
+              <div>{editingId && laterPaidRaw > 0 ? 'Paid at Memo (Day 1)' : 'Cash Paid'}</div>
               <select
                 value={accountId}
                 onChange={(e) => setAccountId(e.target.value)}
@@ -678,6 +692,54 @@ export default function PurchasesPage() {
               className="w-24 px-2 py-1 rounded border border-emerald-200 bg-white text-right font-semibold text-slate-900"
             />
           </div>
+
+          {/* Linked Khata Payment History (shown dynamically when editing a memo with later payments) */}
+          {editingId && editLinkedPayments.length > 0 && (
+            <div className="rounded-lg border border-slate-200 bg-slate-50/80 p-2.5 space-y-2 text-xs">
+              <div className="flex items-center justify-between font-semibold text-slate-700">
+                <span>Later Paid History ({editLinkedPayments.length})</span>
+                <span className="text-emerald-700 tabular-nums">+৳ {effectiveLaterPaid.toFixed(2)}</span>
+              </div>
+              <div className="divide-y divide-slate-200/70 bg-white rounded-md border border-slate-200/80 max-h-28 overflow-y-auto tabular-nums">
+                {editLinkedPayments.map((lp) => (
+                  <div key={lp.allocation_id} className="px-2 py-1.5 flex items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <span className="font-medium text-slate-700">{lp.paid_at.slice(0, 10)}</span>
+                      <span className="text-slate-400 ml-1.5">{lp.account_name}</span>
+                      {lp.note && <div className="text-[10.5px] text-slate-400 truncate">{lp.note}</div>}
+                    </div>
+                    <span className="font-semibold text-emerald-700 shrink-0">+৳ {Number(lp.amount).toFixed(2)}</span>
+                  </div>
+                ))}
+              </div>
+              {excessLaterPaid > 0.005 && (
+                <div className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded px-2 py-1">
+                  Bill unpaid balance is ৳{maxLaterApplicable.toFixed(2)} — saving moves ৳{excessLaterPaid.toFixed(2)} excess back to On Account.
+                </div>
+              )}
+              <div className="flex items-center justify-between pt-1 border-t border-slate-200 font-semibold text-slate-900 tabular-nums">
+                <span>Total Paid (This Bill)</span>
+                <span className="text-emerald-700">৳ {totalPaidThisBill.toFixed(2)}</span>
+              </div>
+              <div className="flex items-center justify-between font-semibold tabular-nums">
+                <span className="text-slate-600 flex items-center gap-1.5">
+                  Bill Due
+                  <span className={`px-1.5 py-0.2 rounded-full text-[10px] font-medium capitalize ${
+                    billPayStatus === 'paid'
+                      ? 'bg-emerald-100 text-emerald-800'
+                      : billPayStatus === 'partial'
+                      ? 'bg-amber-100 text-amber-800'
+                      : 'bg-rose-100 text-rose-800'
+                  }`}>
+                    {billPayStatus}
+                  </span>
+                </span>
+                <span className={billRemainingDue > 0 ? 'text-rose-600' : 'text-emerald-600'}>
+                  ৳ {billRemainingDue.toFixed(2)}
+                </span>
+              </div>
+            </div>
+          )}
 
           <div className="flex justify-between items-center p-2.5 rounded-lg bg-rose-50 text-rose-800 text-sm">
             <span>Discount (৳)</span>
@@ -709,7 +771,9 @@ export default function PurchasesPage() {
           </div>
 
           <div className="flex justify-between items-center p-2.5 rounded-lg bg-blue-50 text-blue-900 text-sm">
-            <span className="font-semibold">{dueAmount < 0 ? 'Advance Balance' : 'Due Amount'}</span>
+            <span className="font-semibold">
+              {dueAmount < 0 ? 'Advance Balance' : editingId && laterPaidRaw > 0 ? 'Net Account Due' : 'Due Amount'}
+            </span>
             <span className={`font-bold ${dueAmount < 0 ? 'text-emerald-700' : ''}`}>
               {dueAmount < 0 ? `Adv ৳ ${Math.abs(dueAmount).toFixed(2)}` : `৳ ${dueAmount.toFixed(2)}`}
             </span>
