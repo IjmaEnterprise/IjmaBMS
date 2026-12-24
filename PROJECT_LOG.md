@@ -294,3 +294,22 @@
   - Live smoke tests passed: `/api/health` (`200 OK`), `/api/sales/drafts` & `/api/sales/cash-counter` auth guards (`401`), live frontend (`200 OK`).
 - **Next Steps:**
   - Pull on Home PC (`git pull --rebase origin main`) to stay in sync.
+
+---
+
+## 2026-12-24 — Fix Recharge Card Missing Buy Record, Edit Sync & Cash Book Accounting
+- **Root Causes Found in Live DB & Code:**
+  - `recharge_cards` Card `#1` (`BL • Minute 29 · 6 pcs`, `avg_cost ৳28.30`) had `4 pcs` sold (`Dec 13, 17, 18, 22`) but **0 `'buy'` rows** in `card_transactions` (only Card `#2` `40 pcs · ৳1,125` had a buy row), so its initial `10 pcs` (`৳283.00`) purchase never appeared in Buy History or Cash & Bank / Cash Book.
+  - `MobileServicesPage.tsx` omitted `date` on `PUT /api/mobile/cards/:id` and had no `try/catch` or Cancel button.
+  - `PUT /api/mobile/cards/:id` skipped creating a buy row when qty/paid were unchanged, created negative `paid_amount` rows on downward edits (breaking Cash Book vs Forward Cash Ledger reconciliation), and ignored already-sold quantities.
+  - `PUT /api/mobile/cards/tx/:id` never recalculated `recharge_cards.avg_cost` or sell profits when a buy row was edited.
+- **Fixes Applied (`backend/src/routes/mobile.ts`, `frontend/src/pages/MobileServicesPage.tsx`):**
+  - Added deterministic `recalculateCardStockAndAvg(db, cardId)` + `syncAccountBalances(db)` across card create, card edit, buy/sell create, edit, and new `DELETE /api/mobile/cards/tx/:id`.
+  - `PUT /api/mobile/cards/:id` now cleanly backfills missing initial `'buy'` rows (`buy_tx_count === 0`) accounting for already-sold units (`bought = remaining + sold`), updates single-batch buy rows in place (zero duplicate/negative rows), and respects chosen `date` and `account_id`.
+  - Added amber **`Missing Buy Record · Click to Fix`** button on orphan cards, `Total Bought` / `Buy Date` / `Cancel Edit` controls, Account selector, and Delete button on Card Transactions.
+- **Live Deployment:**
+  - **Backend (`ijma-bms-api`)**: Version `2ac26837-9cad-4eb1-a440-c6e33f1539a6` (`200 OK`).
+  - **Frontend (`ijma-bms-web`)**: Version `692c4de2-a49b-40e1-b257-e2f28bfcb9f2` (live bundle `index-wzQrhuAR.js`).
+- **Next Steps:**
+  - Open **Mobile Services → Recharge Cards**, click **`Missing Buy Record · Click to Fix`** on `BL • Minute 29 (6 pcs)`, verify the buy date & total paid (`10 pcs · ৳283.00`), and click **Save Update** to immediately sync it into Buy History and Cash & Bank.
+  - Pull on Home PC (`git pull --rebase origin main`).

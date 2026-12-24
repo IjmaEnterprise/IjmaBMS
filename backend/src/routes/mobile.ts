@@ -560,23 +560,97 @@ mobile.post('/reconcile', requireRole('admin', 'accounts'), async (c) => {
 
 // ---------------- RECHARGE / MINUTE / INTERNET CARDS ----------------
 
+async function recalculateCardStockAndAvg(db: D1Database, cardId: number): Promise<void> {
+  const agg = await db
+    .prepare(
+      `SELECT
+         COALESCE(SUM(CASE WHEN tx_type = 'buy' THEN qty ELSE 0 END), 0) as bought_qty,
+         COALESCE(SUM(CASE WHEN tx_type = 'buy' THEN total_amount ELSE 0 END), 0) as bought_cost,
+         COALESCE(SUM(CASE WHEN tx_type = 'sell' THEN qty ELSE 0 END), 0) as sold_qty,
+         COALESCE(SUM(CASE WHEN tx_type = 'buy' THEN 1 ELSE 0 END), 0) as buy_cnt
+       FROM card_transactions
+       WHERE card_id = ?`
+    )
+    .bind(cardId)
+    .first<{ bought_qty: number; bought_cost: number; sold_qty: number; buy_cnt: number }>();
+
+  if (agg && Number(agg.buy_cnt || 0) > 0) {
+    const boughtQty = Number(agg.bought_qty || 0);
+    const boughtCost = round2(agg.bought_cost || 0);
+    const soldQty = Number(agg.sold_qty || 0);
+    const stockQty = Math.max(0, boughtQty - soldQty);
+    const avgCost = boughtQty > 0 ? round2(boughtCost / boughtQty) : 0;
+
+    await db
+      .prepare('UPDATE recharge_cards SET stock_qty = ?, avg_cost = ? WHERE id = ?')
+      .bind(stockQty, avgCost, cardId)
+      .run();
+
+    // Keep sell profits synced with updated weighted average cost
+    await db
+      .prepare(
+        `UPDATE card_transactions
+         SET profit_amount = ROUND((unit_price - ?) * qty, 2)
+         WHERE card_id = ? AND tx_type = 'sell'`
+      )
+      .bind(avgCost, cardId)
+      .run();
+  }
+  await syncAccountBalances(db);
+}
+
 mobile.get('/cards', async (c) => {
-  const { results: cards } = await c.env.DB.prepare('SELECT * FROM recharge_cards ORDER BY operator ASC, face_value ASC').all();
-  const { results: txs } = await c.env.DB.prepare(
-    `SELECT ct.*, rc.operator, rc.card_type, rc.name as card_name, rc.face_value
-     FROM card_transactions ct
-     LEFT JOIN recharge_cards rc ON rc.id = ct.card_id
-     ORDER BY ct.date DESC, ct.id DESC LIMIT 150`
-  ).all();
+  const [{ results: rawCards }, { results: txs }] = await Promise.all([
+    c.env.DB.prepare(
+      `SELECT rc.*,
+         COALESCE((SELECT COUNT(*) FROM card_transactions WHERE card_id = rc.id AND tx_type = 'buy'), 0) as buy_tx_count,
+         COALESCE((SELECT SUM(qty) FROM card_transactions WHERE card_id = rc.id AND tx_type = 'buy'), 0) as total_bought_qty,
+         COALESCE((SELECT SUM(total_amount) FROM card_transactions WHERE card_id = rc.id AND tx_type = 'buy'), 0) as total_bought_cost,
+         COALESCE((SELECT SUM(qty) FROM card_transactions WHERE card_id = rc.id AND tx_type = 'sell'), 0) as sold_qty,
+         (SELECT MIN(date) FROM card_transactions WHERE card_id = rc.id AND tx_type = 'buy') as first_buy_date,
+         (SELECT account_id FROM card_transactions WHERE card_id = rc.id AND tx_type = 'buy' ORDER BY id ASC LIMIT 1) as first_buy_account_id
+       FROM recharge_cards rc
+       ORDER BY rc.operator ASC, rc.face_value ASC, rc.id ASC`
+    ).all<Record<string, unknown>>(),
+    c.env.DB.prepare(
+      `SELECT ct.*, rc.operator, rc.card_type, rc.name as card_name, rc.face_value,
+              COALESCE(a.name, 'Cash in Hand') as account_name
+       FROM card_transactions ct
+       LEFT JOIN recharge_cards rc ON rc.id = ct.card_id
+       LEFT JOIN accounts a ON a.id = ct.account_id
+       ORDER BY ct.date DESC, ct.id DESC LIMIT 150`
+    ).all(),
+  ]);
+
+  const cards = rawCards.map((rc) => {
+    const buyCnt = Number(rc.buy_tx_count || 0);
+    const stockQty = Number(rc.stock_qty || 0);
+    const soldQty = Number(rc.sold_qty || 0);
+    return {
+      ...rc,
+      missing_buy_record: buyCnt === 0 && (stockQty > 0 || soldQty > 0),
+    };
+  });
+
   return c.json({ cards, transactions: txs });
 });
 
 mobile.post('/cards', async (c) => {
   const user = c.get('user');
-  const b = await c.req.json<{ operator: string; card_type: string; name: string; face_value: number; qty?: number; total_paid?: number; date?: string }>();
+  const b = await c.req.json<{
+    operator: string;
+    card_type: string;
+    name: string;
+    face_value: number;
+    qty?: number;
+    total_paid?: number;
+    date?: string;
+    account_id?: number;
+  }>();
   if (!b.operator || !b.name || !b.face_value) return c.json({ error: 'Operator, name, and face value required' }, 400);
   const qty = Math.max(0, Math.floor(Number(b.qty || 0)));
-  const totalPaid = round2(b.total_paid || 0);
+  const totalPaid = round2(Math.max(0, Number(b.total_paid || 0)));
+  const accountId = Number(b.account_id || 1);
   const avgCost = qty > 0 && totalPaid > 0 ? round2(totalPaid / qty) : 0;
 
   const res = await c.env.DB.prepare(
@@ -586,15 +660,15 @@ mobile.post('/cards', async (c) => {
     .run();
 
   const cardId = Number(res.meta.last_row_id);
-  if (qty > 0 && totalPaid > 0) {
-    const today = b.date || new Date().toISOString().slice(0, 10);
-    await c.env.DB.prepare('UPDATE accounts SET opening_balance = ROUND(opening_balance - ?, 2) WHERE id = 1').bind(totalPaid).run();
+  if (qty > 0) {
+    const today = (b.date || new Date().toISOString().slice(0, 10)).slice(0, 10);
     await c.env.DB.prepare(
       `INSERT INTO card_transactions (card_id, date, tx_type, qty, unit_price, total_amount, profit_amount, account_id, paid_amount, due_amount, note, user_id)
-       VALUES (?, ?, 'buy', ?, ?, ?, 0, 1, ?, 0, 'Initial stock', ?)`
+       VALUES (?, ?, 'buy', ?, ?, ?, 0, ?, ?, 0, 'Initial stock', ?)`
     )
-      .bind(cardId, today, qty, avgCost, totalPaid, totalPaid, user.id)
+      .bind(cardId, today, qty, avgCost, totalPaid, accountId, totalPaid, user.id)
       .run();
+    await recalculateCardStockAndAvg(c.env.DB, cardId);
   }
   return c.json({ id: cardId }, 201);
 });
@@ -602,41 +676,82 @@ mobile.post('/cards', async (c) => {
 mobile.put('/cards/:id', async (c) => {
   const user = c.get('user');
   const id = Number(c.req.param('id'));
-  const b = await c.req.json<{ operator: string; card_type: string; name: string; face_value: number; qty?: number; total_paid?: number; date?: string }>();
+  const b = await c.req.json<{
+    operator: string;
+    card_type: string;
+    name: string;
+    face_value: number;
+    qty?: number;
+    initial_buy_qty?: number;
+    total_paid?: number;
+    date?: string;
+    account_id?: number;
+  }>();
   const old = await c.env.DB.prepare('SELECT stock_qty, avg_cost FROM recharge_cards WHERE id = ?')
     .bind(id)
     .first<{ stock_qty: number; avg_cost: number }>();
   if (!old) return c.json({ error: 'Card not found' }, 404);
 
-  const newQty = b.qty !== undefined ? Math.max(0, Math.floor(Number(b.qty))) : old.stock_qty;
-  const oldTotalCost = round2(old.stock_qty * old.avg_cost);
-  const newTotalCost = b.total_paid !== undefined ? round2(b.total_paid) : oldTotalCost;
-  const newAvg = newQty > 0 && newTotalCost > 0 ? round2(newTotalCost / newQty) : 0;
-  const costDiff = round2(newTotalCost - oldTotalCost);
+  const accountId = Number(b.account_id || 1);
+  const buyDate = (b.date || new Date().toISOString().slice(0, 10)).slice(0, 10);
 
-  if (costDiff !== 0) {
-    await c.env.DB.prepare('UPDATE accounts SET opening_balance = ROUND(opening_balance - ?, 2) WHERE id = 1')
-      .bind(costDiff)
-      .run();
-  }
-
+  // Always update card variant metadata
   await c.env.DB.prepare(
-    'UPDATE recharge_cards SET operator = ?, card_type = ?, name = ?, face_value = ?, stock_qty = ?, avg_cost = ? WHERE id = ?'
+    'UPDATE recharge_cards SET operator = ?, card_type = ?, name = ?, face_value = ? WHERE id = ?'
   )
-    .bind(b.operator.trim(), (b.card_type || 'Minute').trim(), b.name.trim(), round2(b.face_value), newQty, newAvg, id)
+    .bind(b.operator.trim(), (b.card_type || 'Minute').trim(), b.name.trim(), round2(b.face_value), id)
     .run();
 
-  if (newQty !== old.stock_qty || costDiff !== 0) {
-    const qtyDiff = newQty - old.stock_qty;
-    const today = b.date || new Date().toISOString().slice(0, 10);
+  const [{ results: buyRows }, soldRow] = await Promise.all([
+    c.env.DB.prepare("SELECT id, qty, total_amount FROM card_transactions WHERE card_id = ? AND tx_type = 'buy' ORDER BY id ASC")
+      .bind(id)
+      .all<{ id: number; qty: number; total_amount: number }>(),
+    c.env.DB.prepare("SELECT COALESCE(SUM(qty), 0) as sold_qty FROM card_transactions WHERE card_id = ? AND tx_type = 'sell'")
+      .bind(id)
+      .first<{ sold_qty: number }>(),
+  ]);
+
+  const soldQty = Number(soldRow?.sold_qty || 0);
+  const targetBoughtQty =
+    b.initial_buy_qty !== undefined
+      ? Math.max(soldQty, Math.floor(Number(b.initial_buy_qty || 0)))
+      : b.qty !== undefined
+      ? Math.max(0, Math.floor(Number(b.qty || 0))) + soldQty
+      : Math.max(0, Number(old.stock_qty || 0)) + soldQty;
+  const targetTotalPaid =
+    b.total_paid !== undefined
+      ? round2(Math.max(0, Number(b.total_paid || 0)))
+      : round2(targetBoughtQty * Number(old.avg_cost || 0));
+  const targetUnitPrice = targetBoughtQty > 0 ? round2(targetTotalPaid / targetBoughtQty) : 0;
+
+  let note = 'Card updated & Cash Book synced!';
+  if (buyRows.length === 0) {
+    // Backfill missing initial buy transaction so Buy History & Cash Book stay 100% accurate
+    if (targetBoughtQty > 0) {
+      await c.env.DB.prepare(
+        `INSERT INTO card_transactions (card_id, date, tx_type, qty, unit_price, total_amount, profit_amount, account_id, paid_amount, due_amount, note, user_id)
+         VALUES (?, ?, 'buy', ?, ?, ?, 0, ?, ?, 0, 'Initial stock', ?)`
+      )
+        .bind(id, buyDate, targetBoughtQty, targetUnitPrice, targetTotalPaid, accountId, targetTotalPaid, user.id)
+        .run();
+      await recalculateCardStockAndAvg(c.env.DB, id);
+      note = `Recorded initial buy (${targetBoughtQty} pcs · ৳${targetTotalPaid.toFixed(2)} on ${buyDate}) into Buy History & Cash Book!`;
+    }
+  } else if (buyRows.length === 1) {
+    // Update the single buy transaction cleanly in place (no duplicate/negative rows!)
     await c.env.DB.prepare(
-      `INSERT INTO card_transactions (card_id, date, tx_type, qty, unit_price, total_amount, profit_amount, account_id, paid_amount, due_amount, note, user_id)
-       VALUES (?, ?, 'buy', ?, ?, ?, 0, 1, ?, 0, 'Card stock updated', ?)`
+      `UPDATE card_transactions
+       SET date = ?, qty = ?, unit_price = ?, total_amount = ?, paid_amount = ?, account_id = ?
+       WHERE id = ?`
     )
-      .bind(id, today, qtyDiff !== 0 ? qtyDiff : newQty, newAvg, costDiff !== 0 ? costDiff : newTotalCost, costDiff !== 0 ? costDiff : newTotalCost, user.id)
+      .bind(buyDate, targetBoughtQty, targetUnitPrice, targetTotalPaid, targetTotalPaid, accountId, buyRows[0].id)
       .run();
+    await recalculateCardStockAndAvg(c.env.DB, id);
+  } else {
+    note = 'Card details updated. This card has multiple buy batches — edit individual buy rows in the history table below.';
   }
-  return c.json({ ok: true });
+
+  return c.json({ ok: true, message: note });
 });
 
 mobile.post('/cards/tx', async (c) => {
@@ -657,7 +772,7 @@ mobile.post('/cards/tx', async (c) => {
   const cardId = Number(b.card_id);
   const qty = Math.floor(Number(b.qty || 0));
   const accountId = Number(b.account_id || 1);
-  const date = b.date || new Date().toISOString().slice(0, 10);
+  const date = (b.date || new Date().toISOString().slice(0, 10)).slice(0, 10);
   if (!cardId || qty <= 0) return c.json({ error: 'Card and qty > 0 required' }, 400);
 
   const card = await c.env.DB.prepare('SELECT * FROM recharge_cards WHERE id = ?')
@@ -669,16 +784,6 @@ mobile.post('/cards/tx', async (c) => {
     const totalPaid = round2(b.total_amount || 0);
     if (totalPaid <= 0) return c.json({ error: 'Total cash paid > 0 required' }, 400);
     const unitCost = round2(totalPaid / qty);
-    const oldQty = Math.max(0, Number(card.stock_qty || 0));
-    const oldAvg = Number(card.avg_cost || 0);
-    const newAvg = round2((oldQty * oldAvg + totalPaid) / (oldQty + qty));
-
-    await c.env.DB.prepare('UPDATE recharge_cards SET stock_qty = stock_qty + ?, avg_cost = ? WHERE id = ?')
-      .bind(qty, newAvg, cardId)
-      .run();
-    await c.env.DB.prepare('UPDATE accounts SET opening_balance = ROUND(opening_balance - ?, 2) WHERE id = ?')
-      .bind(totalPaid, accountId)
-      .run();
 
     const res = await c.env.DB.prepare(
       `INSERT INTO card_transactions (card_id, date, tx_type, qty, unit_price, total_amount, profit_amount, account_id, paid_amount, due_amount, note, user_id)
@@ -686,6 +791,7 @@ mobile.post('/cards/tx', async (c) => {
     )
       .bind(cardId, date, qty, unitCost, totalPaid, accountId, totalPaid, (b.note || '').trim(), user.id)
       .run();
+    await recalculateCardStockAndAvg(c.env.DB, cardId);
     return c.json({ id: res.meta.last_row_id }, 201);
   } else {
     if (Number(card.stock_qty || 0) < qty) {
@@ -697,19 +803,23 @@ mobile.post('/cards/tx', async (c) => {
     const dueAmt = round2(Math.max(0, totalAmt - paidAmt));
     const profitAmt = round2((unitPrice - Number(card.avg_cost || 0)) * qty);
 
-    await c.env.DB.prepare('UPDATE recharge_cards SET stock_qty = stock_qty - ? WHERE id = ?').bind(qty, cardId).run();
-    if (paidAmt > 0) {
-      await c.env.DB.prepare('UPDATE accounts SET opening_balance = ROUND(opening_balance + ?, 2) WHERE id = ?')
-        .bind(paidAmt, accountId)
-        .run();
-    }
-
     const res = await c.env.DB.prepare(
       `INSERT INTO card_transactions (card_id, date, tx_type, qty, unit_price, total_amount, profit_amount, account_id, paid_amount, due_amount, customer_name, note, user_id)
        VALUES (?, ?, 'sell', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     )
       .bind(cardId, date, qty, unitPrice, totalAmt, profitAmt, accountId, paidAmt, dueAmt, (b.customer_name || '').trim(), (b.note || '').trim(), user.id)
       .run();
+
+    // Update stock_qty directly if card has legacy 0 buy_tx_count, else recalculate deterministically
+    const buyCnt = await c.env.DB.prepare("SELECT COUNT(*) as c FROM card_transactions WHERE card_id = ? AND tx_type = 'buy'")
+      .bind(cardId)
+      .first<{ c: number }>();
+    if (!buyCnt || Number(buyCnt.c) === 0) {
+      await c.env.DB.prepare('UPDATE recharge_cards SET stock_qty = MAX(0, stock_qty - ?) WHERE id = ?').bind(qty, cardId).run();
+      await syncAccountBalances(c.env.DB);
+    } else {
+      await recalculateCardStockAndAvg(c.env.DB, cardId);
+    }
     return c.json({ id: res.meta.last_row_id, profit_amount: profitAmt }, 201);
   }
 });
@@ -721,40 +831,69 @@ mobile.put('/cards/tx/:id', async (c) => {
     .first<{ card_id: number; tx_type: 'buy' | 'sell'; qty: number; paid_amount: number; account_id: number }>();
   if (!old) return c.json({ error: 'Card transaction not found' }, 404);
 
-  const b = await c.req.json<{ qty: number; unit_price: number; total_amount: number; paid_amount?: number; date: string; customer_name?: string; note?: string }>();
+  const b = await c.req.json<{
+    qty: number;
+    unit_price: number;
+    total_amount: number;
+    paid_amount?: number;
+    account_id?: number;
+    date: string;
+    customer_name?: string;
+    note?: string;
+  }>();
   const qty = Math.floor(Number(b.qty || 0));
   if (qty <= 0) return c.json({ error: 'Qty > 0 required' }, 400);
 
-  // Revert old stock & cash
-  if (old.tx_type === 'buy') {
-    await c.env.DB.prepare('UPDATE recharge_cards SET stock_qty = stock_qty - ? WHERE id = ?').bind(old.qty, old.card_id).run();
-    await c.env.DB.prepare('UPDATE accounts SET opening_balance = ROUND(opening_balance + ?, 2) WHERE id = ?').bind(old.paid_amount, old.account_id).run();
-  } else {
-    await c.env.DB.prepare('UPDATE recharge_cards SET stock_qty = stock_qty + ? WHERE id = ?').bind(old.qty, old.card_id).run();
-    await c.env.DB.prepare('UPDATE accounts SET opening_balance = ROUND(opening_balance - ?, 2) WHERE id = ?').bind(old.paid_amount, old.account_id).run();
-  }
+  const accountId = Number(b.account_id || old.account_id || 1);
+  const totalAmt = round2(Math.max(0, Number(b.total_amount || 0)));
+  const unitPrice = round2(b.unit_price || (qty > 0 ? totalAmt / qty : 0));
+  const paidAmt = b.paid_amount !== undefined ? round2(Math.max(0, b.paid_amount)) : totalAmt;
+  const dueAmt = old.tx_type === 'buy' ? 0 : round2(Math.max(0, totalAmt - paidAmt));
 
   const card = await c.env.DB.prepare('SELECT avg_cost FROM recharge_cards WHERE id = ?').bind(old.card_id).first<{ avg_cost: number }>();
-  const totalAmt = round2(b.total_amount);
-  const unitPrice = round2(b.unit_price || totalAmt / qty);
-  const paidAmt = b.paid_amount !== undefined ? round2(b.paid_amount) : totalAmt;
-  const dueAmt = old.tx_type === 'buy' ? 0 : round2(Math.max(0, totalAmt - paidAmt));
   const profitAmt = old.tx_type === 'buy' ? 0 : round2((unitPrice - Number(card?.avg_cost || 0)) * qty);
 
-  // Apply new stock & cash
-  if (old.tx_type === 'buy') {
-    await c.env.DB.prepare('UPDATE recharge_cards SET stock_qty = stock_qty + ? WHERE id = ?').bind(qty, old.card_id).run();
-    await c.env.DB.prepare('UPDATE accounts SET opening_balance = ROUND(opening_balance - ?, 2) WHERE id = ?').bind(paidAmt, old.account_id).run();
+  await c.env.DB.prepare(
+    `UPDATE card_transactions
+     SET date = ?, qty = ?, unit_price = ?, total_amount = ?, profit_amount = ?, account_id = ?, paid_amount = ?, due_amount = ?, customer_name = ?, note = ?
+     WHERE id = ?`
+  )
+    .bind((b.date || '').slice(0, 10), qty, unitPrice, totalAmt, profitAmt, accountId, paidAmt, dueAmt, (b.customer_name || '').trim(), (b.note || '').trim(), id)
+    .run();
+
+  const buyCnt = await c.env.DB.prepare("SELECT COUNT(*) as c FROM card_transactions WHERE card_id = ? AND tx_type = 'buy'")
+    .bind(old.card_id)
+    .first<{ c: number }>();
+  if (!buyCnt || Number(buyCnt.c) === 0) {
+    const qtyDelta = old.tx_type === 'buy' ? qty - old.qty : old.qty - qty;
+    await c.env.DB.prepare('UPDATE recharge_cards SET stock_qty = MAX(0, stock_qty + ?) WHERE id = ?').bind(qtyDelta, old.card_id).run();
+    await syncAccountBalances(c.env.DB);
   } else {
-    await c.env.DB.prepare('UPDATE recharge_cards SET stock_qty = stock_qty - ? WHERE id = ?').bind(qty, old.card_id).run();
-    await c.env.DB.prepare('UPDATE accounts SET opening_balance = ROUND(opening_balance + ?, 2) WHERE id = ?').bind(paidAmt, old.account_id).run();
+    await recalculateCardStockAndAvg(c.env.DB, old.card_id);
   }
 
-  await c.env.DB.prepare(
-    `UPDATE card_transactions SET date = ?, qty = ?, unit_price = ?, total_amount = ?, profit_amount = ?, paid_amount = ?, due_amount = ?, customer_name = ?, note = ? WHERE id = ?`
-  )
-    .bind(b.date, qty, unitPrice, totalAmt, profitAmt, paidAmt, dueAmt, (b.customer_name || '').trim(), (b.note || '').trim(), id)
-    .run();
+  return c.json({ ok: true });
+});
+
+mobile.delete('/cards/tx/:id', async (c) => {
+  const id = Number(c.req.param('id'));
+  const old = await c.env.DB.prepare('SELECT card_id, tx_type, qty FROM card_transactions WHERE id = ?')
+    .bind(id)
+    .first<{ card_id: number; tx_type: 'buy' | 'sell'; qty: number }>();
+  if (!old) return c.json({ error: 'Card transaction not found' }, 404);
+
+  await c.env.DB.prepare('DELETE FROM card_transactions WHERE id = ?').bind(id).run();
+
+  const buyCnt = await c.env.DB.prepare("SELECT COUNT(*) as c FROM card_transactions WHERE card_id = ? AND tx_type = 'buy'")
+    .bind(old.card_id)
+    .first<{ c: number }>();
+  if (!buyCnt || Number(buyCnt.c) === 0) {
+    const revertDelta = old.tx_type === 'buy' ? -old.qty : old.qty;
+    await c.env.DB.prepare('UPDATE recharge_cards SET stock_qty = MAX(0, stock_qty + ?) WHERE id = ?').bind(revertDelta, old.card_id).run();
+    await syncAccountBalances(c.env.DB);
+  } else {
+    await recalculateCardStockAndAvg(c.env.DB, old.card_id);
+  }
 
   return c.json({ ok: true });
 });

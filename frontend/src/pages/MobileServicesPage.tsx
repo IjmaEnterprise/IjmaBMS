@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { RefreshCw, ArrowRightLeft, RotateCcw, CheckCircle2, Wallet, Smartphone, Eye, CreditCard, Edit2 } from 'lucide-react';
+import { RefreshCw, ArrowRightLeft, RotateCcw, CheckCircle2, Wallet, Smartphone, Eye, CreditCard, Edit2, Trash2, AlertTriangle } from 'lucide-react';
 import { api } from '../api';
 import NumInput from '../components/NumInput';
 
@@ -53,6 +53,13 @@ interface RechargeCard {
   face_value: number;
   stock_qty: number;
   avg_cost: number;
+  buy_tx_count?: number;
+  total_bought_qty?: number;
+  total_bought_cost?: number;
+  sold_qty?: number;
+  first_buy_date?: string | null;
+  first_buy_account_id?: number | null;
+  missing_buy_record?: boolean;
 }
 
 interface CardTx {
@@ -64,6 +71,8 @@ interface CardTx {
   unit_price: number;
   total_amount: number;
   profit_amount: number;
+  account_id?: number;
+  account_name?: string;
   paid_amount: number;
   due_amount: number;
   customer_name: string;
@@ -145,6 +154,8 @@ export default function MobileServicesPage() {
   const [cardTotalPaid, setCardTotalPaid] = useState(0);
   const [cardCust, setCardCust] = useState('');
   const [cardDate, setCardDate] = useState(today);
+  const [cardAccId, setCardAccId] = useState('1');
+  const [editingCardSoldQty, setEditingCardSoldQty] = useState(0);
   const [editingCardTxId, setEditingCardTxId] = useState<number | null>(null);
 
   const loadData = async () => {
@@ -519,52 +530,111 @@ export default function MobileServicesPage() {
             <form
               onSubmit={async (e) => {
                 e.preventDefault();
-                if (editingCardId) {
-                  await api(`/api/mobile/cards/${editingCardId}`, { method: 'PUT', body: JSON.stringify({ operator: cardOp, card_type: cardType, name: cardName, face_value: cardFace, qty: cardInitQty, total_paid: cardInitPaid }) });
-                  flash('Card updated & balances adjusted!');
-                } else {
-                  await api('/api/mobile/cards', { method: 'POST', body: JSON.stringify({ operator: cardOp, card_type: cardType, name: cardName, face_value: cardFace, qty: cardInitQty, total_paid: cardInitPaid, date: cardDate }) });
-                  flash('Card variant added!');
+                try {
+                  if (editingCardId) {
+                    const res = await api<{ ok: boolean; message?: string }>(`/api/mobile/cards/${editingCardId}`, {
+                      method: 'PUT',
+                      body: JSON.stringify({
+                        operator: cardOp,
+                        card_type: cardType,
+                        name: cardName,
+                        face_value: cardFace,
+                        initial_buy_qty: cardInitQty,
+                        total_paid: cardInitPaid,
+                        date: cardDate,
+                        account_id: Number(cardAccId || 1),
+                      }),
+                    });
+                    flash(res.message || 'Card updated & Cash Book synced!');
+                  } else {
+                    await api('/api/mobile/cards', {
+                      method: 'POST',
+                      body: JSON.stringify({
+                        operator: cardOp,
+                        card_type: cardType,
+                        name: cardName,
+                        face_value: cardFace,
+                        qty: cardInitQty,
+                        total_paid: cardInitPaid,
+                        date: cardDate,
+                        account_id: Number(cardAccId || 1),
+                      }),
+                    });
+                    flash('Card variant added & recorded in Buy History!');
+                  }
+                  setEditingCardId(null);
+                  setEditingCardSoldQty(0);
+                  setCardName('');
+                  setCardInitQty(0);
+                  setCardInitPaid(0);
+                  loadData();
+                } catch (ex: unknown) {
+                  flash(ex instanceof Error ? ex.message : 'Failed to save card', true);
                 }
-                setEditingCardId(null); setCardName(''); setCardInitQty(0); setCardInitPaid(0);
-                loadData();
               }}
-              className="grid grid-cols-2 sm:grid-cols-8 gap-2.5 p-3 rounded-lg bg-slate-50 border border-slate-200 items-end"
+              className="space-y-2 p-3 rounded-lg bg-slate-50 border border-slate-200"
             >
-              <div>
-                <label className="block text-[11px] font-medium text-slate-600 mb-1">Date</label>
-                <input type="date" value={cardDate} onChange={(e) => setCardDate(e.target.value)} className="w-full px-2 py-1.5 rounded border border-slate-300 text-xs" />
-              </div>
-              <div>
-                <label className="block text-[11px] font-medium text-slate-600 mb-1">Operator</label>
-                <select value={cardOp} onChange={(e) => setCardOp(e.target.value)} className="w-full px-2.5 py-1.5 rounded border border-slate-300 text-xs">
-                  {['GP', 'BL', 'Robi', 'Circle', 'Teletalk'].map((o) => <option key={o} value={o}>{o}</option>)}
-                </select>
-              </div>
-              <div>
-                <label className="block text-[11px] font-medium text-slate-600 mb-1">Card Type</label>
-                <select value={cardType} onChange={(e) => setCardType(e.target.value)} className="w-full px-2.5 py-1.5 rounded border border-slate-300 text-xs">
-                  {['Minute', 'Internet', 'Recharge'].map((t) => <option key={t} value={t}>{t}</option>)}
-                </select>
-              </div>
-              <div className="col-span-2">
-                <label className="block text-[11px] font-medium text-slate-600 mb-1">Card Name / Offer *</label>
-                <input type="text" required placeholder="e.g. 29 for 45 min 3 days" value={cardName} onChange={(e) => setCardName(e.target.value)} className="w-full px-2.5 py-1.5 rounded border border-slate-300 text-xs" />
-              </div>
-              <div>
-                <label className="block text-[11px] font-medium text-slate-600 mb-1">Face Value (৳)</label>
-                <NumInput min={1} value={cardFace} onChange={setCardFace} className="w-full px-2 py-1.5 rounded border border-slate-300 text-xs" />
-              </div>
-              <div>
-                <label className="block text-[11px] font-medium text-slate-600 mb-1">Stock Qty (pcs)</label>
-                <NumInput min={0} value={cardInitQty} onChange={setCardInitQty} className="w-full px-2 py-1.5 rounded border border-slate-300 text-xs" />
-              </div>
-              <div>
-                <label className="block text-[11px] font-medium text-slate-600 mb-1">Total Paid (৳)</label>
-                <div className="flex gap-1.5">
-                  <NumInput min={0} value={cardInitPaid} onChange={setCardInitPaid} className="w-20 px-2 py-1.5 rounded border border-slate-300 text-xs" />
-                  <button type="submit" className="flex-1 px-3 py-1.5 rounded bg-slate-800 text-white text-xs font-semibold">
-                    {editingCardId ? 'Update' : '+ Add'}
+              {editingCardId && (
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs bg-amber-50 border border-amber-200 text-amber-900 px-3 py-1.5 rounded-lg">
+                  <span>
+                    Editing Card #{editingCardId} ({cardOp} • {cardName})
+                    {editingCardSoldQty > 0 && (
+                      <> · <b>{editingCardSoldQty} pcs already sold</b> (Remaining Stock = Bought Qty − {editingCardSoldQty})</>
+                    )}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setEditingCardId(null);
+                      setEditingCardSoldQty(0);
+                      setCardName('');
+                      setCardInitQty(0);
+                      setCardInitPaid(0);
+                    }}
+                    className="font-semibold text-amber-800 hover:underline"
+                  >
+                    Cancel Edit
+                  </button>
+                </div>
+              )}
+              <div className="grid grid-cols-2 sm:grid-cols-9 gap-2 items-end">
+                <div>
+                  <label className="block text-[11px] font-medium text-slate-600 mb-1">Buy Date</label>
+                  <input type="date" value={cardDate} onChange={(e) => setCardDate(e.target.value)} className="w-full px-2 py-1.5 rounded border border-slate-300 bg-white text-xs" />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-medium text-slate-600 mb-1">Operator</label>
+                  <select value={cardOp} onChange={(e) => setCardOp(e.target.value)} className="w-full px-2 py-1.5 rounded border border-slate-300 bg-white text-xs">
+                    {['GP', 'BL', 'Robi', 'Circle', 'Teletalk'].map((o) => <option key={o} value={o}>{o}</option>)}
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-[11px] font-medium text-slate-600 mb-1">Type</label>
+                  <select value={cardType} onChange={(e) => setCardType(e.target.value)} className="w-full px-2 py-1.5 rounded border border-slate-300 bg-white text-xs">
+                    {['Minute', 'Internet', 'Recharge'].map((t) => <option key={t} value={t}>{t}</option>)}
+                  </select>
+                </div>
+                <div className="col-span-2">
+                  <label className="block text-[11px] font-medium text-slate-600 mb-1">Card Name / Offer *</label>
+                  <input type="text" required placeholder="e.g. 29 for 45 min" value={cardName} onChange={(e) => setCardName(e.target.value)} className="w-full px-2.5 py-1.5 rounded border border-slate-300 bg-white text-xs" />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-medium text-slate-600 mb-1">Face ৳</label>
+                  <NumInput min={1} value={cardFace} onChange={setCardFace} className="w-full px-2 py-1.5 rounded border border-slate-300 bg-white text-xs" />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                    {editingCardId ? 'Total Bought' : 'Init Qty'}
+                  </label>
+                  <NumInput min={editingCardSoldQty} value={cardInitQty} onChange={setCardInitQty} className="w-full px-2 py-1.5 rounded border border-slate-300 bg-white text-xs" />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-medium text-slate-600 mb-1">Total Paid ৳</label>
+                  <NumInput min={0} value={cardInitPaid} onChange={setCardInitPaid} className="w-full px-2 py-1.5 rounded border border-slate-300 bg-white text-xs" />
+                </div>
+                <div>
+                  <button type="submit" className="w-full px-3 py-1.5 rounded bg-slate-800 hover:bg-slate-900 text-white text-xs font-semibold">
+                    {editingCardId ? 'Save Update' : '+ Add Card'}
                   </button>
                 </div>
               </div>
@@ -572,21 +642,55 @@ export default function MobileServicesPage() {
 
             {/* Card Stock Cards */}
             <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-3">
-              {cards.map((c) => (
-                <div key={c.id} className="p-3 rounded-lg border border-slate-200 bg-white flex flex-col justify-between">
-                  <div className="flex items-center justify-between text-xs text-slate-500">
-                    <span className="font-semibold text-blue-600">{c.operator} • {c.card_type}</span>
-                    <button type="button" onClick={() => { setEditingCardId(c.id); setCardOp(c.operator); setCardType(c.card_type); setCardName(c.name); setCardFace(c.face_value); setCardInitQty(c.stock_qty); setCardInitPaid(+(c.stock_qty * c.avg_cost).toFixed(2)); }} className="text-amber-600 hover:underline">
-                      <Edit2 className="w-3.5 h-3.5" />
-                    </button>
+              {cards.map((c) => {
+                const openEditCard = () => {
+                  const sold = Number(c.sold_qty || 0);
+                  const boughtQty = Number(c.buy_tx_count || 0) > 0 ? Number(c.total_bought_qty || 0) : c.stock_qty + sold;
+                  const boughtCost =
+                    Number(c.buy_tx_count || 0) > 0
+                      ? Number(c.total_bought_cost || 0)
+                      : +(boughtQty * Number(c.avg_cost || 0)).toFixed(2);
+                  setEditingCardId(c.id);
+                  setEditingCardSoldQty(sold);
+                  setCardOp(c.operator);
+                  setCardType(c.card_type);
+                  setCardName(c.name);
+                  setCardFace(c.face_value);
+                  setCardInitQty(boughtQty);
+                  setCardInitPaid(boughtCost);
+                  if (c.first_buy_date) setCardDate(c.first_buy_date);
+                  if (c.first_buy_account_id) setCardAccId(String(c.first_buy_account_id));
+                };
+                return (
+                  <div
+                    key={c.id}
+                    className={`p-3 rounded-lg border bg-white flex flex-col justify-between ${
+                      c.missing_buy_record ? 'border-amber-300 bg-amber-50/30' : 'border-slate-200'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between text-xs text-slate-500">
+                      <span className="font-semibold text-blue-600">{c.operator} • {c.card_type}</span>
+                      <button type="button" onClick={openEditCard} className="text-amber-600 hover:underline" title="Edit Card & Initial Buy">
+                        <Edit2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                    <div className="font-medium text-slate-800 text-xs mt-1">{c.name}</div>
+                    <div className="mt-2 flex items-baseline justify-between">
+                      <span className="text-base font-bold text-slate-900">{c.stock_qty} pcs</span>
+                      <span className="text-xs text-slate-500">Val: ৳{(c.stock_qty * c.face_value).toFixed(0)} | Avg: ৳{Number(c.avg_cost || 0).toFixed(2)}</span>
+                    </div>
+                    {c.missing_buy_record && (
+                      <button
+                        type="button"
+                        onClick={openEditCard}
+                        className="mt-2 w-full inline-flex items-center justify-center gap-1 px-2 py-1 rounded bg-amber-100 hover:bg-amber-200 text-amber-900 text-[11px] font-semibold"
+                      >
+                        <AlertTriangle className="w-3 h-3" /> Missing Buy Record · Click to Fix
+                      </button>
+                    )}
                   </div>
-                  <div className="font-medium text-slate-800 text-xs mt-1">{c.name}</div>
-                  <div className="mt-2 flex items-baseline justify-between">
-                    <span className="text-base font-bold text-slate-900">{c.stock_qty} pcs</span>
-                    <span className="text-xs text-slate-500">Val: ৳{(c.stock_qty * c.face_value).toFixed(0)} | Avg: ৳{Number(c.avg_cost || 0).toFixed(2)}</span>
-                  </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
 
             {/* Buy / Sell Card Form */}
@@ -598,10 +702,18 @@ export default function MobileServicesPage() {
                     const total = cardTxMode === 'buy' ? cardTotalPaid : cardPrice * cardQty;
                     await api(`/api/mobile/cards/tx/${editingCardTxId}`, {
                       method: 'PUT',
-                      body: JSON.stringify({ qty: cardQty, unit_price: cardTxMode === 'buy' ? total / cardQty : cardPrice, total_amount: total, date: cardDate, customer_name: cardCust }),
+                      body: JSON.stringify({
+                        qty: cardQty,
+                        unit_price: cardTxMode === 'buy' ? total / cardQty : cardPrice,
+                        total_amount: total,
+                        paid_amount: total,
+                        account_id: Number(cardAccId || 1),
+                        date: cardDate,
+                        customer_name: cardCust,
+                      }),
                     });
                     setEditingCardTxId(null);
-                    flash('Card transaction updated!');
+                    flash('Card transaction updated & Cash Book synced!');
                   } else {
                     await api('/api/mobile/cards/tx', {
                       method: 'POST',
@@ -611,6 +723,7 @@ export default function MobileServicesPage() {
                         qty: cardQty,
                         unit_price: cardPrice,
                         total_amount: cardTotalPaid,
+                        account_id: Number(cardAccId || 1),
                         date: cardDate,
                         customer_name: cardCust,
                       }),
@@ -623,33 +736,54 @@ export default function MobileServicesPage() {
                   flash(ex instanceof Error ? ex.message : 'Failed', true);
                 }
               }}
-              className="grid grid-cols-1 sm:grid-cols-7 gap-2 p-3 rounded-lg bg-blue-50/50 border border-blue-200"
+              className="grid grid-cols-1 sm:grid-cols-8 gap-2 p-3 rounded-lg bg-blue-50/50 border border-blue-200"
             >
-              <input type="date" value={cardDate} onChange={(e) => setCardDate(e.target.value)} className="px-2 py-2 rounded border border-slate-300 text-xs" />
-              <select value={cardTxMode} onChange={(e) => setCardTxMode(e.target.value as 'sell' | 'buy')} className="px-2.5 py-2 rounded border border-slate-300 text-xs font-semibold">
+              <input type="date" value={cardDate} onChange={(e) => setCardDate(e.target.value)} className="px-2 py-2 rounded border border-slate-300 bg-white text-xs" />
+              <select value={cardTxMode} onChange={(e) => setCardTxMode(e.target.value as 'sell' | 'buy')} disabled={!!editingCardTxId} className="px-2 py-2 rounded border border-slate-300 bg-white text-xs font-semibold disabled:opacity-60">
                 <option value="sell">Sell Card</option>
                 <option value="buy">Buy Card (Stock In)</option>
               </select>
               <select
                 value={selCardId}
+                disabled={!!editingCardTxId}
                 onChange={(e) => {
                   setSelCardId(e.target.value);
                   const found = cards.find((x) => x.id === Number(e.target.value));
                   if (found) setCardPrice(found.face_value);
                 }}
-                className="px-2.5 py-2 rounded border border-slate-300 text-xs sm:col-span-2"
+                className="px-2 py-2 rounded border border-slate-300 bg-white text-xs sm:col-span-2 disabled:opacity-60"
               >
-                {cards.map((c) => <option key={c.id} value={c.id}>{c.operator} - {c.name} (Stock: {c.stock_qty})</option>)}
+                {cards.map((c) => <option key={c.id} value={c.id}>{c.operator} - {c.name} (#{c.id} · Stock: {c.stock_qty})</option>)}
               </select>
-              <NumInput min={1} value={cardQty} onChange={setCardQty} placeholder="Qty" className="px-2.5 py-2 rounded border border-slate-300 text-xs" />
+              <select value={cardAccId} onChange={(e) => setCardAccId(e.target.value)} className="px-2 py-2 rounded border border-slate-300 bg-white text-xs">
+                {accounts.filter((a) => a.type === 'cash' || a.type === 'bank').map((a) => (
+                  <option key={a.id} value={a.id}>{a.name}</option>
+                ))}
+              </select>
+              <NumInput min={1} value={cardQty} onChange={setCardQty} placeholder="Qty" className="px-2 py-2 rounded border border-slate-300 bg-white text-xs" />
               {cardTxMode === 'sell' ? (
-                <NumInput min={0} value={cardPrice} onChange={setCardPrice} placeholder="Sell Price ৳" className="px-2.5 py-2 rounded border border-slate-300 text-xs" />
+                <NumInput min={0} value={cardPrice} onChange={setCardPrice} placeholder="Sell Price ৳" className="px-2 py-2 rounded border border-slate-300 bg-white text-xs" />
               ) : (
-                <NumInput min={0} value={cardTotalPaid} onChange={setCardTotalPaid} placeholder="Total Paid ৳" className="px-2.5 py-2 rounded border border-slate-300 text-xs" />
+                <NumInput min={0} value={cardTotalPaid} onChange={setCardTotalPaid} placeholder="Total Paid ৳" className="px-2 py-2 rounded border border-slate-300 bg-white text-xs" />
               )}
-              <button type="submit" className="px-3 py-2 rounded bg-blue-600 text-white text-xs font-semibold flex items-center justify-center gap-1">
-                <CreditCard className="w-3.5 h-3.5" /> {editingCardTxId ? 'Update' : cardTxMode === 'sell' ? 'Sell' : 'Buy'}
-              </button>
+              <div className="flex gap-1">
+                <button type="submit" className="flex-1 px-2.5 py-2 rounded bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold flex items-center justify-center gap-1">
+                  <CreditCard className="w-3.5 h-3.5" /> {editingCardTxId ? 'Update' : cardTxMode === 'sell' ? 'Sell' : 'Buy'}
+                </button>
+                {editingCardTxId && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setEditingCardTxId(null);
+                      setCardQty(1);
+                      setCardTotalPaid(0);
+                    }}
+                    className="px-2 py-2 rounded border border-slate-300 bg-white text-xs text-slate-600"
+                  >
+                    ✕
+                  </button>
+                )}
+              </div>
             </form>
 
             {/* Card Transactions */}
@@ -660,11 +794,12 @@ export default function MobileServicesPage() {
                     <th className="px-3 py-2">Date</th>
                     <th className="px-3 py-2">Type</th>
                     <th className="px-3 py-2">Card</th>
+                    <th className="px-3 py-2">Account</th>
                     <th className="px-3 py-2 text-right">Qty</th>
                     <th className="px-3 py-2 text-right">Unit ৳</th>
                     <th className="px-3 py-2 text-right">Total ৳</th>
                     <th className="px-3 py-2 text-right">Profit ৳</th>
-                    <th className="px-3 py-2 text-right">Edit</th>
+                    <th className="px-3 py-2 text-right">Actions</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
@@ -672,27 +807,47 @@ export default function MobileServicesPage() {
                     <tr key={ct.id} className="hover:bg-slate-50">
                       <td className="px-3 py-2">{ct.date}</td>
                       <td className="px-3 py-2 uppercase font-semibold">{ct.tx_type}</td>
-                      <td className="px-3 py-2">{ct.operator} - {ct.card_name}</td>
+                      <td className="px-3 py-2">{ct.operator} - {ct.card_name} (#{ct.card_id})</td>
+                      <td className="px-3 py-2 text-slate-500">{ct.account_name || 'Cash in Hand'}</td>
                       <td className="px-3 py-2 text-right">{ct.qty}</td>
                       <td className="px-3 py-2 text-right">৳ {Number(ct.unit_price).toFixed(2)}</td>
                       <td className="px-3 py-2 text-right font-semibold">৳ {Number(ct.total_amount).toFixed(2)}</td>
                       <td className="px-3 py-2 text-right text-emerald-600 font-semibold">৳ {Number(ct.profit_amount).toFixed(2)}</td>
-                      <td className="px-3 py-2 text-right">
+                      <td className="px-3 py-2 text-right whitespace-nowrap space-x-1">
                         <button
                           type="button"
                           onClick={() => {
                             setEditingCardTxId(ct.id);
                             setCardTxMode(ct.tx_type);
                             setSelCardId(String(ct.card_id));
+                            setCardAccId(String(ct.account_id || 1));
                             setCardQty(ct.qty);
                             setCardPrice(ct.unit_price);
                             setCardTotalPaid(ct.total_amount);
                             setCardDate(ct.date);
                             setCardCust(ct.customer_name || '');
                           }}
+                          title="Edit Transaction"
                           className="p-1 text-amber-600 hover:bg-amber-50 rounded"
                         >
                           <Edit2 className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            if (!confirm(`Delete this ${ct.tx_type} transaction (${ct.qty} pcs · ৳${ct.total_amount})?`)) return;
+                            try {
+                              await api(`/api/mobile/cards/tx/${ct.id}`, { method: 'DELETE' });
+                              flash('Card transaction deleted & balances synced!');
+                              loadData();
+                            } catch (ex: unknown) {
+                              flash(ex instanceof Error ? ex.message : 'Delete failed', true);
+                            }
+                          }}
+                          title="Delete Transaction"
+                          className="p-1 text-rose-600 hover:bg-rose-50 rounded"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
                         </button>
                       </td>
                     </tr>
