@@ -120,6 +120,8 @@ const BACKUP_TABLES_INSERT_ORDER = [
   'purchase_items',
   'sales',
   'sale_items',
+  'sale_drafts',
+  'daily_cash_counter',
   'stock_batches',
   'stock_moves',
   'party_payments',

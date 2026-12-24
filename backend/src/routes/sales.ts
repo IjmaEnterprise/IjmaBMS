@@ -11,6 +11,14 @@ import {
   getLaterPaidTotalsByMemo,
   getLinkedPaymentsForMemo,
 } from '../lib/paymentAllocations';
+import {
+  computeDraftTotals,
+  consolidateCashCounterItems,
+  ensureDraftAndCounterTables,
+  summarizeUnclosedDates,
+  type CashCounterItemRow,
+  type DraftLineItem,
+} from '../lib/salesDrafts';
 import type { AppVariables, Env } from '../types';
 
 const sales = new Hono<{ Bindings: Env; Variables: AppVariables }>();
@@ -105,6 +113,7 @@ sales.post('/', requireRole('admin', 'sales', 'accounts'), async (c) => {
     paid_amount?: number;
     account_id?: number | null;
     notes?: string;
+    draft_id?: number | null;
     items: Array<{
       variant_id: number;
       qty: number;
@@ -310,6 +319,14 @@ sales.post('/', requireRole('admin', 'sales', 'accounts'), async (c) => {
     }
   }
 
+  if (body.draft_id && Number(body.draft_id) > 0) {
+    try {
+      await c.env.DB.prepare('DELETE FROM sale_drafts WHERE id = ?').bind(Number(body.draft_id)).run();
+    } catch {
+      // Ignore if sale_drafts table doesn't exist yet
+    }
+  }
+
   return c.json(
     {
       id: saleId,
@@ -321,6 +338,485 @@ sales.post('/', requireRole('admin', 'sales', 'accounts'), async (c) => {
         estimated_sales_count: recalc.estimated_sales_count,
       },
       party_recalc: partyRecalc,
+    },
+    201
+  );
+});
+
+// ============================================================================
+// DRAFT MEMOS / QUOTATIONS (Zero impact on stock, cash, due, or profit)
+// ============================================================================
+
+sales.get('/drafts', async (c) => {
+  await ensureDraftAndCounterTables(c.env.DB);
+  const { results } = await c.env.DB.prepare(
+    `SELECT id, draft_no, title, date, customer_id, customer_name, customer_phone,
+            customer_address, reference, less_commission, delivery_cost, paid_amount,
+            account_id, notes, items_json, subtotal, net_total, status, updated_at, created_at
+     FROM sale_drafts
+     WHERE status = 'draft'
+     ORDER BY updated_at DESC, id DESC`
+  ).all<Record<string, unknown>>();
+
+  const items = results.map((r) => {
+    let parsed: DraftLineItem[] = [];
+    try {
+      parsed = JSON.parse(String(r.items_json || '[]'));
+    } catch {
+      parsed = [];
+    }
+    return {
+      ...r,
+      items: parsed,
+      items_count: parsed.length,
+    };
+  });
+
+  return c.json({ items });
+});
+
+sales.post('/drafts', requireRole('admin', 'sales', 'accounts'), async (c) => {
+  await ensureDraftAndCounterTables(c.env.DB);
+  const user = c.get('user');
+  const body = await c.req.json<{
+    title?: string;
+    date?: string;
+    customer_id?: number | null;
+    customer_name?: string;
+    customer_phone?: string;
+    customer_address?: string;
+    reference?: string;
+    less_commission?: number;
+    delivery_cost?: number;
+    paid_amount?: number;
+    account_id?: number | null;
+    notes?: string;
+    items: DraftLineItem[];
+  }>();
+
+  const validItems = (body.items || []).filter((it) => Number(it.variant_id) > 0 && Number(it.qty) > 0);
+  if (validItems.length === 0) {
+    return c.json({ error: 'Add at least one product with qty > 0 to save a draft' }, 400);
+  }
+
+  const maxRow = await c.env.DB.prepare('SELECT COALESCE(MAX(id), 0) as max_id FROM sale_drafts').first<{ max_id: number }>();
+  const draftNo = `DRF-${String(Number(maxRow?.max_id || 0) + 1).padStart(4, '0')}`;
+  const date = body.date || new Date().toISOString().slice(0, 10);
+  const deliveryCost = Number(body.delivery_cost || 0);
+  const lessCommission = Number(body.less_commission || 0);
+  const totals = computeDraftTotals(validItems, deliveryCost, lessCommission);
+
+  const res = await c.env.DB.prepare(
+    `INSERT INTO sale_drafts (
+       draft_no, title, date, customer_id, customer_name, customer_phone,
+       customer_address, reference, less_commission, delivery_cost, paid_amount,
+       account_id, notes, items_json, subtotal, net_total, status, created_by
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'draft', ?)`
+  )
+    .bind(
+      draftNo,
+      (body.title ?? '').trim(),
+      date,
+      body.customer_id || null,
+      (body.customer_name ?? '').trim(),
+      (body.customer_phone ?? '').trim(),
+      (body.customer_address ?? '').trim(),
+      (body.reference ?? '').trim(),
+      lessCommission,
+      deliveryCost,
+      Number(body.paid_amount || 0),
+      body.account_id || 1,
+      (body.notes ?? '').trim(),
+      JSON.stringify(validItems),
+      totals.subtotal,
+      totals.net_total,
+      user.id
+    )
+    .run();
+
+  return c.json({ id: Number(res.meta.last_row_id), draft_no: draftNo, ...totals }, 201);
+});
+
+sales.put('/drafts/:id', requireRole('admin', 'sales', 'accounts'), async (c) => {
+  await ensureDraftAndCounterTables(c.env.DB);
+  const id = Number(c.req.param('id'));
+  const existing = await c.env.DB.prepare('SELECT id, draft_no FROM sale_drafts WHERE id = ?').bind(id).first<{ id: number; draft_no: string }>();
+  if (!existing) return c.json({ error: 'Draft not found' }, 404);
+
+  const body = await c.req.json<{
+    title?: string;
+    date?: string;
+    customer_id?: number | null;
+    customer_name?: string;
+    customer_phone?: string;
+    customer_address?: string;
+    reference?: string;
+    less_commission?: number;
+    delivery_cost?: number;
+    paid_amount?: number;
+    account_id?: number | null;
+    notes?: string;
+    items: DraftLineItem[];
+  }>();
+
+  const validItems = (body.items || []).filter((it) => Number(it.variant_id) > 0 && Number(it.qty) > 0);
+  if (validItems.length === 0) {
+    return c.json({ error: 'Add at least one product with qty > 0' }, 400);
+  }
+
+  const deliveryCost = Number(body.delivery_cost || 0);
+  const lessCommission = Number(body.less_commission || 0);
+  const totals = computeDraftTotals(validItems, deliveryCost, lessCommission);
+
+  await c.env.DB.prepare(
+    `UPDATE sale_drafts
+     SET title = ?, date = ?, customer_id = ?, customer_name = ?, customer_phone = ?,
+         customer_address = ?, reference = ?, less_commission = ?, delivery_cost = ?,
+         paid_amount = ?, account_id = ?, notes = ?, items_json = ?,
+         subtotal = ?, net_total = ?, updated_at = datetime('now')
+     WHERE id = ?`
+  )
+    .bind(
+      (body.title ?? '').trim(),
+      body.date || new Date().toISOString().slice(0, 10),
+      body.customer_id || null,
+      (body.customer_name ?? '').trim(),
+      (body.customer_phone ?? '').trim(),
+      (body.customer_address ?? '').trim(),
+      (body.reference ?? '').trim(),
+      lessCommission,
+      deliveryCost,
+      Number(body.paid_amount || 0),
+      body.account_id || 1,
+      (body.notes ?? '').trim(),
+      JSON.stringify(validItems),
+      totals.subtotal,
+      totals.net_total,
+      id
+    )
+    .run();
+
+  return c.json({ id, draft_no: existing.draft_no, ...totals });
+});
+
+sales.delete('/drafts/:id', requireRole('admin', 'sales', 'accounts'), async (c) => {
+  await ensureDraftAndCounterTables(c.env.DB);
+  const id = Number(c.req.param('id'));
+  await c.env.DB.prepare('DELETE FROM sale_drafts WHERE id = ?').bind(id).run();
+  return c.json({ ok: true });
+});
+
+// ============================================================================
+// DAILY WALK-IN CASH COUNTER (নগদ বিক্রি — log all day, close into 1 final memo)
+// ============================================================================
+
+sales.get('/cash-counter', async (c) => {
+  await ensureDraftAndCounterTables(c.env.DB);
+  const date = (c.req.query('date') || new Date().toISOString().slice(0, 10)).slice(0, 10);
+
+  const [openRes, allOpenRes, closedRes] = await Promise.all([
+    c.env.DB.prepare(
+      `SELECT * FROM daily_cash_counter
+       WHERE date = ? AND status = 'open'
+       ORDER BY id ASC`
+    )
+      .bind(date)
+      .all<CashCounterItemRow>(),
+    c.env.DB.prepare(
+      `SELECT date, line_total FROM daily_cash_counter WHERE status = 'open'`
+    ).all<{ date: string; line_total: number }>(),
+    c.env.DB.prepare(
+      `SELECT dc.closed_sale_id as sale_id, s.memo_no, s.net_total, s.date,
+              COUNT(dc.id) as entries_count
+       FROM daily_cash_counter dc
+       JOIN sales s ON s.id = dc.closed_sale_id
+       WHERE dc.date = ? AND dc.status = 'closed'
+       GROUP BY dc.closed_sale_id
+       ORDER BY dc.closed_sale_id DESC`
+    )
+      .bind(date)
+      .all<{ sale_id: number; memo_no: string; net_total: number; date: string; entries_count: number }>(),
+  ]);
+
+  const openItems = openRes.results;
+  const openTotal = Math.round(openItems.reduce((s, r) => s + Number(r.line_total || 0), 0) * 100) / 100;
+  const unclosedDates = summarizeUnclosedDates(allOpenRes.results, date);
+
+  return c.json({
+    date,
+    open_items: openItems,
+    open_count: openItems.length,
+    open_total: openTotal,
+    unclosed_dates: unclosedDates,
+    closed_memos: closedRes.results,
+  });
+});
+
+sales.post('/cash-counter', requireRole('admin', 'sales', 'accounts'), async (c) => {
+  await ensureDraftAndCounterTables(c.env.DB);
+  const user = c.get('user');
+  const body = await c.req.json<{
+    date?: string;
+    logged_time?: string;
+    variant_id: number;
+    sell_unit?: string;
+    sell_qty: number;
+    sell_price: number;
+    discount_pct?: number;
+    account_id?: number;
+    note?: string;
+  }>();
+
+  const variantId = Number(body.variant_id || 0);
+  const sellQty = Number(body.sell_qty || 0);
+  const sellPrice = Number(body.sell_price || 0);
+  const discPct = Number(body.discount_pct || 0);
+  if (!variantId || sellQty <= 0 || sellPrice < 0) {
+    return c.json({ error: 'Product, qty > 0, and valid rate are required' }, 400);
+  }
+
+  const variant = await c.env.DB.prepare(
+    `SELECT v.id, v.name_en as variant_en, COALESCE(v.unit, 'Pcs') as unit, p.name_en as product_en
+     FROM variants v
+     JOIN products p ON p.id = v.product_id
+     WHERE v.id = ?`
+  )
+    .bind(variantId)
+    .first<{ id: number; variant_en: string; unit: string; product_en: string }>();
+
+  if (!variant) return c.json({ error: 'Product not found' }, 404);
+
+  const date = (body.date || new Date().toISOString().slice(0, 10)).slice(0, 10);
+  const gojPerCoil = await getGojPerCoil(c.env.DB);
+  const priced = resolveLinePricing(
+    { qty: sellQty, unit_price: sellPrice, sell_qty: sellQty, sell_price: sellPrice, sell_unit: body.sell_unit, discount_pct: discPct },
+    variant.unit,
+    gojPerCoil
+  );
+  const label = `${variant.product_en}${variant.variant_en !== 'Standard' ? ` — ${variant.variant_en}` : ''}`;
+  const loggedTime =
+    (body.logged_time || '').trim() ||
+    new Date().toISOString().slice(11, 16);
+
+  const res = await c.env.DB.prepare(
+    `INSERT INTO daily_cash_counter (
+       date, logged_time, variant_id, product_label, sell_unit, sell_qty, sell_price,
+       discount_pct, line_total, account_id, note, status, created_by
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?)`
+  )
+    .bind(
+      date,
+      loggedTime,
+      variantId,
+      label,
+      priced.sell_unit,
+      priced.display_qty,
+      priced.display_price,
+      discPct,
+      priced.line_total,
+      Number(body.account_id || 1),
+      (body.note ?? '').trim(),
+      user.id
+    )
+    .run();
+
+  return c.json({ id: Number(res.meta.last_row_id), line_total: priced.line_total }, 201);
+});
+
+sales.delete('/cash-counter/:id', requireRole('admin', 'sales', 'accounts'), async (c) => {
+  await ensureDraftAndCounterTables(c.env.DB);
+  const id = Number(c.req.param('id'));
+  const res = await c.env.DB.prepare("DELETE FROM daily_cash_counter WHERE id = ? AND status = 'open'").bind(id).run();
+  if (!res.meta.changes) {
+    return c.json({ error: 'Open counter item not found (already closed?)' }, 404);
+  }
+  return c.json({ ok: true });
+});
+
+sales.post('/cash-counter/close', requireRole('admin', 'sales', 'accounts'), async (c) => {
+  await ensureDraftAndCounterTables(c.env.DB);
+  const user = c.get('user');
+  const body = await c.req.json<{
+    date?: string;
+    account_id?: number;
+    customer_name?: string;
+    notes?: string;
+  }>();
+
+  const date = (body.date || new Date().toISOString().slice(0, 10)).slice(0, 10);
+  const accountId = Number(body.account_id || 1);
+  const customerName = (body.customer_name || 'নগদ বিক্রি').trim() || 'নগদ বিক্রি';
+
+  try {
+    await assertPeriodOpen(c.env.DB, date);
+  } catch (err) {
+    return c.json({ error: err instanceof Error ? err.message : 'Accounting period is locked' }, 400);
+  }
+
+  const { results: openRows } = await c.env.DB.prepare(
+    "SELECT * FROM daily_cash_counter WHERE date = ? AND status = 'open' ORDER BY id ASC"
+  )
+    .bind(date)
+    .all<CashCounterItemRow>();
+
+  if (openRows.length === 0) {
+    return c.json({ error: `No open cash counter entries found for ${date}` }, 400);
+  }
+
+  // Merge identical (variant_id, sell_unit, sell_price, discount_pct) lines into clean consolidated rows
+  const consolidated = consolidateCashCounterItems(openRows);
+  const gojPerCoil = await getGojPerCoil(c.env.DB);
+
+  const variantIds = Array.from(new Set(consolidated.lines.map((l) => l.variant_id)));
+  const unitByVariant = new Map<number, string>();
+  if (variantIds.length > 0) {
+    const placeholders = variantIds.map(() => '?').join(', ');
+    const { results: vRows } = await c.env.DB.prepare(
+      `SELECT id, unit FROM variants WHERE id IN (${placeholders})`
+    )
+      .bind(...variantIds)
+      .all<{ id: number; unit: string }>();
+    for (const v of vRows) unitByVariant.set(v.id, v.unit || 'Pcs');
+  }
+
+  let subtotal = 0;
+  let itemDiscount = 0;
+  const resolvedLines: Array<{
+    variant_id: number;
+    qty: number;
+    unit_price: number;
+    discount_pct: number;
+    line_total: number;
+    sell_unit: string;
+  }> = [];
+
+  for (const line of consolidated.lines) {
+    const baseUnit = unitByVariant.get(line.variant_id) || 'Pcs';
+    const priced = resolveLinePricing(
+      {
+        qty: line.sell_qty,
+        unit_price: line.sell_price,
+        sell_qty: line.sell_qty,
+        sell_price: line.sell_price,
+        sell_unit: line.sell_unit,
+        discount_pct: line.discount_pct,
+      },
+      baseUnit,
+      gojPerCoil
+    );
+    subtotal += priced.gross;
+    itemDiscount += priced.discount_amount;
+    resolvedLines.push({
+      variant_id: line.variant_id,
+      qty: priced.base_qty,
+      unit_price: priced.base_unit_price,
+      discount_pct: line.discount_pct,
+      line_total: priced.line_total,
+      sell_unit: priced.sell_unit,
+    });
+  }
+
+  const netTotal = Number((subtotal - itemDiscount).toFixed(2));
+  const { memoNo, nextSeq } = await getNextMemoNo(c.env.DB);
+  const closeNote =
+    (body.notes ?? '').trim() ||
+    `Daily Cash Counter (${openRows.length} walk-in sale${openRows.length > 1 ? 's' : ''} merged into ${resolvedLines.length} line${resolvedLines.length > 1 ? 's' : ''})`;
+
+  const saleRes = await c.env.DB.prepare(
+    `INSERT INTO sales (
+       memo_no, customer_id, customer_name, customer_phone, customer_address,
+       reference, date, subtotal, item_discount, less_commission, delivery_cost,
+       net_total, previous_balance, total_receivable, paid_amount, closing_balance,
+       total_profit, account_id, notes, user_id
+     ) VALUES (?, NULL, ?, '', '', 'Daily Cash Counter', ?, ?, ?, 0, 0, ?, 0, ?, ?, 0, 0, ?, ?, ?)`
+  )
+    .bind(
+      memoNo,
+      customerName,
+      date,
+      Number(subtotal.toFixed(2)),
+      Number(itemDiscount.toFixed(2)),
+      netTotal,
+      netTotal,
+      netTotal,
+      accountId,
+      closeNote,
+      user.id
+    )
+    .run();
+
+  const saleId = Number(saleRes.meta.last_row_id);
+
+  await c.env.DB.prepare(
+    "INSERT INTO settings (key, value) VALUES ('memo_next_seq', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value"
+  )
+    .bind(String(nextSeq + 1))
+    .run();
+
+  for (const line of resolvedLines) {
+    await c.env.DB.prepare(
+      `INSERT INTO sale_items (sale_id, variant_id, qty, unit_price, discount_pct, line_total, cost_snapshot, line_profit, sell_unit)
+       VALUES (?, ?, ?, ?, ?, ?, 0, 0, ?)`
+    )
+      .bind(saleId, line.variant_id, line.qty, line.unit_price, line.discount_pct, line.line_total, line.sell_unit || 'Pcs')
+      .run();
+
+    await c.env.DB.prepare(
+      "INSERT INTO stock_moves (variant_id, date, type, qty_delta, unit_cost, ref_type, ref_id, note) VALUES (?, ?, 'sale', ?, ?, 'sale', ?, ?)"
+    )
+      .bind(line.variant_id, date, -line.qty, 0, saleId, `Cash Counter Sale ${memoNo}`)
+      .run();
+  }
+
+  // Exact chronological FIFO COGS, stock batches & WAC
+  await recalculateVariants(
+    c.env.DB,
+    resolvedLines.map((l) => l.variant_id)
+  );
+  await c.env.DB.prepare(
+    `UPDATE sales
+     SET total_profit = ROUND(COALESCE((SELECT SUM(line_profit) FROM sale_items WHERE sale_id = sales.id), 0) - less_commission, 2)
+     WHERE id = ?`
+  )
+    .bind(saleId)
+    .run();
+
+  // Record Cash In to chosen account
+  if (netTotal > 0) {
+    await c.env.DB.prepare('UPDATE accounts SET opening_balance = ROUND(opening_balance + ?, 2) WHERE id = ?')
+      .bind(netTotal, accountId)
+      .run();
+    await c.env.DB.prepare(
+      "INSERT INTO account_transactions (account_id, date, direction, category, amount, party_type, party_id, ref_type, ref_id, note, user_id) VALUES (?, ?, 'in', 'sale_payment', ?, 'customer', NULL, 'sale', ?, ?, ?)"
+    )
+      .bind(accountId, date, netTotal, saleId, `Cash Counter Sale ${memoNo}`, user.id)
+      .run();
+  }
+
+  // Mark all open entries for this date as closed
+  await c.env.DB.prepare(
+    "UPDATE daily_cash_counter SET status = 'closed', closed_sale_id = ? WHERE date = ? AND status = 'open'"
+  )
+    .bind(saleId, date)
+    .run();
+
+  await logAudit(
+    c.env.DB,
+    user.id,
+    'close_cash_counter',
+    'sales',
+    saleId,
+    JSON.stringify({ memo_no: memoNo, date, entries: openRows.length, merged_lines: resolvedLines.length, net_total: netTotal })
+  );
+
+  return c.json(
+    {
+      sale_id: saleId,
+      memo_no: memoNo,
+      date,
+      original_entries_count: openRows.length,
+      merged_lines_count: resolvedLines.length,
+      net_total: netTotal,
     },
     201
   );
@@ -411,6 +907,7 @@ sales.put('/:id', requireRole('admin', 'sales', 'accounts'), async (c) => {
     paid_amount?: number;
     account_id?: number | null;
     notes?: string;
+    draft_id?: number | null;
     items: Array<{
       variant_id: number;
       qty: number;

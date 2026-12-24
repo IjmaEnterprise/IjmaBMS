@@ -271,3 +271,26 @@
 - **Next Steps:**
   - Open **Customers / Suppliers → Payments / Advance** on the live app and click **`Assign Memo`** on your existing `৳ 10,000` supplier payment to link it to its purchase memo in 1 click.
   - Pull on Home PC (`git pull --rebase origin main`) to stay in sync.
+
+---
+
+## 2026-12-24 — Draft Sales Memos (Quotations) + Daily Walk-in Cash Counter (`নগদ বিক্রি`)
+- **Database & Backend Architecture:**
+  - Added `backend/migrations/0011_drafts_and_cash_counter.sql` (`sale_drafts` and `daily_cash_counter` tables + indexes, applied to both local SQLite and remote production D1 `ijma_bms_db` → `40` tables) and added both tables to `BACKUP_TABLES_INSERT_ORDER` in `backend/src/routes/settings.ts`.
+  - Created `backend/src/lib/salesDrafts.ts` (`computeDraftTotals`, `consolidateCashCounterItems`, `summarizeUnclosedDates`, `ensureDraftAndCounterTables`) and unit test suite `backend/test_sales_drafts.ts`.
+  - Wired full CRUD & closing routes into `backend/src/routes/sales.ts`:
+    - **Draft Memos (`GET/POST/PUT/DELETE /api/sales/drafts`):** Numbered `DRF-0001`… with zero impact on Stock, Cash Book, Customer Due, or Profit; `POST /api/sales` auto-deletes `draft_id` once converted into a final Sale Memo.
+    - **Daily Cash Counter (`GET/POST/DELETE /api/sales/cash-counter` + `POST /api/sales/cash-counter/close`):** Logs small walk-in cash sales immediately in D1 with full Wire/Cable (`Coil`/`Goj`/`Meter`) unit support, detects unclosed previous days (`unclosed_dates`), and at closing time merges identical `(variant_id, sell_unit, sell_price, discount_pct)` entries into **1 official `নগদ বিক্রি` Sale Memo** running full FIFO costing & Cash Book posting.
+- **UI Enhancements (`frontend/src/pages/SalesPage.tsx`, `PurchasesPage.tsx`, `CustomersPage.tsx`):**
+  - Added clean 3-tab bar on `/sales`: **`Sale Memo`** (with **`Save as Draft (Quote)`**, quotation banner, and automatic conversion), **`Cash Counter (নগদ)`** (live open count & `৳` badge, unclosed previous-day warning, 1-row quick entry, running list, and 1-click **Close Day & Save Final Memo** bar), and **`Drafts`** (open/convert or delete).
+  - Also refined Bill-by-Bill Payment Allocation UI (`CustomersPage.tsx`) and added dedicated **`Paid Later (Khata)`**, **`Total Paid`**, **`Current Due`**, and collapsible bottom **`Payment / Receive History`** (with inline **`+ Record Payment / Receive`**) on both `SalesPage.tsx` and `PurchasesPage.tsx`.
+- **Verification:**
+  - All 8 backend unit test suites (`test_sales_drafts`, `test_payment_allocations`, `test_cash_book`, `test_party_ledger`, `test_cashflow`, `test_units`, `test_inventory`, `test_journal`): **All passed**.
+  - Real-DB E2E check verified zero Cash Book distortion while drafts/open counter rows exist, exact item consolidation, and previous-day unclosed detection.
+  - `backend` (`tsc --noEmit`) & `frontend` (`tsc -b && vite build`): **0 errors**.
+- **Live Production Deployment:**
+  - **Backend (`ijma-bms-api`)**: `https://ijma-bms-api.ijma.workers.dev` (Version ID: `8d2873f6-10d0-44c3-8f60-c045b3148f70`, Startup: `2 ms`).
+  - **Frontend (`ijma-bms-web`)**: `https://ijma-bms-web.ijma.workers.dev` (Version ID: `655c914c-2fb0-4be2-b153-5777a94e624c`, live bundle `index-OS3mg5DP.js`).
+  - Live smoke tests passed: `/api/health` (`200 OK`), `/api/sales/drafts` & `/api/sales/cash-counter` auth guards (`401`), live frontend (`200 OK`).
+- **Next Steps:**
+  - Pull on Home PC (`git pull --rebase origin main`) to stay in sync.

@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { RefreshCw, Plus, Trash2, Printer, Save, XCircle, UserPlus, Edit2, Eye, ChevronDown, ChevronRight } from 'lucide-react';
+import { RefreshCw, Plus, Trash2, Printer, Save, XCircle, UserPlus, Edit2, Eye, ChevronDown, ChevronRight, FileText, Banknote, CheckCircle2 } from 'lucide-react';
 import { api } from '../api';
 import { useAuth } from '../AuthContext';
 import ProductSearchSelect from '../components/ProductSearchSelect';
@@ -58,6 +58,51 @@ interface LinkedPaymentItem {
   note: string;
 }
 
+interface SaleDraftRow {
+  id: number;
+  draft_no: string;
+  title: string;
+  date: string;
+  customer_id: number | null;
+  customer_name: string;
+  customer_phone: string;
+  customer_address: string;
+  reference: string;
+  less_commission: number;
+  delivery_cost: number;
+  paid_amount: number;
+  account_id: number | null;
+  notes: string;
+  subtotal: number;
+  net_total: number;
+  items_count: number;
+  items: Array<{ variant_id: number; qty: number; unit_price: number; discount_pct: number; sell_unit?: string }>;
+  updated_at: string;
+}
+
+interface CashCounterRow {
+  id: number;
+  date: string;
+  logged_time: string;
+  variant_id: number;
+  product_label: string;
+  sell_unit: string;
+  sell_qty: number;
+  sell_price: number;
+  discount_pct: number;
+  line_total: number;
+  note: string;
+}
+
+interface CashCounterData {
+  date: string;
+  open_items: CashCounterRow[];
+  open_count: number;
+  open_total: number;
+  unclosed_dates: Array<{ date: string; count: number; total: number }>;
+  closed_memos: Array<{ sale_id: number; memo_no: string; net_total: number; date: string; entries_count: number }>;
+}
+
 interface Line {
   variant_id: string;
   qty: number;
@@ -97,6 +142,22 @@ export default function SalesPage() {
   const [marginPct, setMarginPct] = useState(10);
   const [gojPerCoil, setGojPerCoil] = useState(108);
   const [editingId, setEditingId] = useState<number | null>(null);
+  const [salesTab, setSalesTab] = useState<'memo' | 'counter' | 'drafts'>('memo');
+  const [editingDraftId, setEditingDraftId] = useState<number | null>(null);
+  const [editingDraftNo, setEditingDraftNo] = useState('');
+  const [drafts, setDrafts] = useState<SaleDraftRow[]>([]);
+  const [counterDate, setCounterDate] = useState(new Date().toISOString().slice(0, 10));
+  const [counterData, setCounterData] = useState<CashCounterData | null>(null);
+  const [counterCloseAcc, setCounterCloseAcc] = useState('1');
+  const [counterClosing, setCounterClosing] = useState(false);
+  const [counterAdding, setCounterAdding] = useState(false);
+  const [qEntry, setQEntry] = useState({
+    variant_id: '',
+    sell_unit: 'Pcs',
+    sell_qty: '1',
+    sell_price: '',
+    note: '',
+  });
   const [editLinkedPayments, setEditLinkedPayments] = useState<LinkedPaymentItem[]>([]);
   const [showPayHist, setShowPayHist] = useState(false);
   const [showQuickPay, setShowQuickPay] = useState(false);
@@ -141,6 +202,18 @@ export default function SalesPage() {
   const [histPage, setHistPage] = useState(1);
   const [histPerPage, setHistPerPage] = useState(10);
 
+  const loadCounter = (targetDate = counterDate) => {
+    api<CashCounterData>(`/api/sales/cash-counter?date=${targetDate}`)
+      .then(setCounterData)
+      .catch(() => {});
+  };
+
+  const loadDrafts = () => {
+    api<{ items: SaleDraftRow[] }>('/api/sales/drafts')
+      .then((r) => setDrafts(r.items || []))
+      .catch(() => {});
+  };
+
   const load = () => {
     api<{ memo_no: string }>('/api/sales/next-memo-no').then((r) => setMemoNo(r.memo_no));
     api<{ items: VariantOption[] }>('/api/catalog/variants').then((r) => setVariants(r.items));
@@ -151,11 +224,17 @@ export default function SalesPage() {
       if (r.settings.default_margin_pct) setMarginPct(Number(r.settings.default_margin_pct));
       if (r.settings.cable_goj_per_coil) setGojPerCoil(Number(r.settings.cable_goj_per_coil));
     });
+    loadDrafts();
+    loadCounter(counterDate);
   };
 
   useEffect(() => {
     load();
   }, []);
+
+  useEffect(() => {
+    loadCounter(counterDate);
+  }, [counterDate]);
 
   // Dynamically fetch chronological Previous Due whenever Customer, Sale Date, or Edit target changes
   useEffect(() => {
@@ -285,6 +364,8 @@ export default function SalesPage() {
 
   const clearAll = () => {
     setEditingId(null);
+    setEditingDraftId(null);
+    setEditingDraftNo('');
     setEditLinkedPayments([]);
     setShowPayHist(false);
     setShowQuickPay(false);
@@ -337,6 +418,9 @@ export default function SalesPage() {
     const activeGoj = res.goj_per_coil || gojPerCoil;
     const s = res.sale;
     setEditingId(s.id);
+    setEditingDraftId(null);
+    setEditingDraftNo('');
+    setSalesTab('memo');
     setEditLinkedPayments(res.linked_payments || []);
     setShowPayHist(false);
     setShowQuickPay(false);
@@ -378,6 +462,156 @@ export default function SalesPage() {
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
+  const openDraftInForm = (d: SaleDraftRow) => {
+    setEditingId(null);
+    setEditLinkedPayments([]);
+    setEditingDraftId(d.id);
+    setEditingDraftNo(d.draft_no);
+    setDate(d.date || new Date().toISOString().slice(0, 10));
+    setCustomerId(d.customer_id ? String(d.customer_id) : '');
+    setCustomerName(d.customer_name || d.title || '');
+    setPhone(d.customer_phone || '');
+    setAddress(d.customer_address || '');
+    setReference(d.reference || '');
+    setDeliveryCost(String(d.delivery_cost || 0));
+    setLessCommission(String(d.less_commission || 0));
+    setPaidAmount(String(d.paid_amount || 0));
+    setAccountId(d.account_id ? String(d.account_id) : '1');
+    setNotes(d.notes || '');
+    setLines(
+      d.items.length > 0
+        ? d.items.map((it) => {
+            const v = variants.find((x) => x.id === Number(it.variant_id));
+            return {
+              variant_id: String(it.variant_id),
+              qty: Number(it.qty || 0),
+              unit_price: Number(it.unit_price || 0),
+              discount_pct: Number(it.discount_pct || 0),
+              sell_unit: isCoilUnit(v?.unit) ? ((it.sell_unit as 'Coil' | 'Goj' | 'Meter') || 'Coil') : undefined,
+            };
+          })
+        : Array.from({ length: 5 }, emptyLine)
+    );
+    setSalesTab('memo');
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
+  const handleSaveDraft = async () => {
+    const valid = lines.filter((l) => l.variant_id && l.qty > 0);
+    if (valid.length === 0) {
+      alert('Add at least one product with qty > 0 to save a draft.');
+      return;
+    }
+    const url = editingDraftId ? `/api/sales/drafts/${editingDraftId}` : '/api/sales/drafts';
+    const method = editingDraftId ? 'PUT' : 'POST';
+    try {
+      const res = await api<{ id: number; draft_no: string; net_total: number }>(url, {
+        method,
+        body: JSON.stringify({
+          title: customerName || reference || 'Price Estimate',
+          date,
+          customer_id: customerId ? Number(customerId) : null,
+          customer_name: customerName,
+          customer_phone: phone,
+          customer_address: address,
+          reference,
+          less_commission: less,
+          delivery_cost: delCost,
+          paid_amount: paid,
+          account_id: accountId ? Number(accountId) : 1,
+          notes,
+          items: valid.map((l) => {
+            const v = variants.find((x) => x.id === Number(l.variant_id));
+            const coil = isCoilUnit(v?.unit);
+            return {
+              variant_id: Number(l.variant_id),
+              qty: Number(l.qty),
+              unit_price: Number(l.unit_price),
+              discount_pct: Number(l.discount_pct),
+              sell_unit: coil ? (l.sell_unit || 'Coil') : (v?.unit || 'Pcs'),
+            };
+          }),
+        }),
+      });
+      setSavedMsg(`${editingDraftId ? 'Updated' : 'Saved'} Draft ${res.draft_no} (৳${res.net_total.toFixed(2)}) — no stock or cash affected.`);
+      setTimeout(() => setSavedMsg(''), 5000);
+      clearAll();
+      loadDrafts();
+    } catch (err) {
+      alert(err instanceof Error ? err.message : 'Failed to save draft');
+    }
+  };
+
+  const handleAddCounterItem = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (counterAdding) return;
+    const vid = Number(qEntry.variant_id || 0);
+    const qty = Number(qEntry.sell_qty || 0);
+    const price = Number(qEntry.sell_price || 0);
+    if (!vid || qty <= 0 || price < 0) return;
+    setCounterAdding(true);
+    try {
+      const nowTime = new Date().toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' });
+      await api('/api/sales/cash-counter', {
+        method: 'POST',
+        body: JSON.stringify({
+          date: counterDate,
+          logged_time: nowTime,
+          variant_id: vid,
+          sell_unit: qEntry.sell_unit,
+          sell_qty: qty,
+          sell_price: price,
+          account_id: Number(counterCloseAcc || 1),
+          note: qEntry.note,
+        }),
+      });
+      setQEntry({ variant_id: '', sell_unit: 'Pcs', sell_qty: '1', sell_price: '', note: '' });
+      loadCounter(counterDate);
+    } catch (err) {
+      alert(err instanceof Error ? err.message : 'Failed to add cash sale');
+    } finally {
+      setCounterAdding(false);
+    }
+  };
+
+  const handleCloseCounter = async () => {
+    if (!counterData || counterData.open_count === 0 || counterClosing) return;
+    if (
+      !confirm(
+        `Close ${counterData.date} Cash Counter (${counterData.open_count} entries · ৳${counterData.open_total.toFixed(2)}) and save as 1 official "নগদ বিক্রি" memo?`
+      )
+    ) {
+      return;
+    }
+    setCounterClosing(true);
+    try {
+      const res = await api<{
+        sale_id: number;
+        memo_no: string;
+        date: string;
+        original_entries_count: number;
+        merged_lines_count: number;
+        net_total: number;
+      }>('/api/sales/cash-counter/close', {
+        method: 'POST',
+        body: JSON.stringify({
+          date: counterData.date,
+          account_id: Number(counterCloseAcc || 1),
+          customer_name: 'নগদ বিক্রি',
+        }),
+      });
+      setSavedMsg(
+        `Closed ${res.date} Counter! Merged ${res.original_entries_count} walk-in sales into Memo #${res.memo_no} (নগদ বিক্রি · ৳${res.net_total.toFixed(2)}).`
+      );
+      setTimeout(() => setSavedMsg(''), 6000);
+      load();
+    } catch (err) {
+      alert(err instanceof Error ? err.message : 'Failed to close cash counter');
+    } finally {
+      setCounterClosing(false);
+    }
+  };
+
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
     const valid = lines.filter((l) => l.variant_id && l.qty > 0);
@@ -405,6 +639,7 @@ export default function SalesPage() {
           paid_amount: paid,
           account_id: accountId ? Number(accountId) : null,
           notes,
+          draft_id: !editingId && editingDraftId ? editingDraftId : null,
           items: valid.map((l) => {
             const v = variants.find((x) => x.id === Number(l.variant_id));
             const coil = isCoilUnit(v?.unit);
@@ -441,14 +676,428 @@ export default function SalesPage() {
 
   return (
     <div className="space-y-6">
-      <div className="flex items-center justify-between print:hidden">
+      <div className="flex flex-wrap items-center justify-between gap-3 print:hidden">
         <div>
           <h1 className="text-2xl font-bold text-slate-900">Sales Memo</h1>
-          <p className="text-sm text-slate-500">Create a new sales invoice</p>    </div>
-        {savedMsg && (
-          <div className="px-4 py-2 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-700 text-sm font-medium">
-            {savedMsg}    </div>
-        )}    </div>
+          <p className="text-sm text-slate-500">Invoices, Daily Walk-in Cash Counter &amp; Draft Quotes</p>
+        </div>
+        <div className="inline-flex flex-wrap rounded-xl border border-slate-200 bg-white p-1 text-xs shadow-xs gap-0.5">
+          <button
+            type="button"
+            onClick={() => setSalesTab('memo')}
+            className={`px-3.5 py-1.5 rounded-lg font-semibold transition ${
+              salesTab === 'memo' ? 'bg-slate-900 text-white' : 'text-slate-600 hover:bg-slate-50'
+            }`}
+          >
+            Sale Memo
+          </button>
+          <button
+            type="button"
+            onClick={() => setSalesTab('counter')}
+            className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg font-semibold transition ${
+              salesTab === 'counter' ? 'bg-emerald-700 text-white' : 'text-slate-700 hover:bg-slate-50'
+            }`}
+          >
+            <Banknote className="w-3.5 h-3.5" />
+            <span>Cash Counter (নগদ)</span>
+            {(counterData?.open_count ?? 0) > 0 && (
+              <span
+                className={`px-1.5 py-0.2 rounded-full text-[10px] font-bold tabular-nums ${
+                  salesTab === 'counter' ? 'bg-emerald-500 text-white' : 'bg-emerald-100 text-emerald-800'
+                }`}
+              >
+                {counterData!.open_count} · ৳{Math.round(counterData!.open_total)}
+              </span>
+            )}
+          </button>
+          <button
+            type="button"
+            onClick={() => setSalesTab('drafts')}
+            className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg font-semibold transition ${
+              salesTab === 'drafts' ? 'bg-amber-600 text-white' : 'text-slate-700 hover:bg-slate-50'
+            }`}
+          >
+            <FileText className="w-3.5 h-3.5" />
+            <span>Drafts</span>
+            {drafts.length > 0 && (
+              <span
+                className={`px-1.5 py-0.2 rounded-full text-[10px] font-bold ${
+                  salesTab === 'drafts' ? 'bg-amber-400 text-slate-950' : 'bg-amber-100 text-amber-800'
+                }`}
+              >
+                {drafts.length}
+              </span>
+            )}
+          </button>
+        </div>
+      </div>
+
+      {savedMsg && (
+        <div className="px-4 py-2.5 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-800 text-sm font-medium flex items-center justify-between gap-2 print:hidden">
+          <span className="flex items-center gap-2"><CheckCircle2 className="w-4 h-4 shrink-0" /> {savedMsg}</span>
+          <button type="button" onClick={() => setSavedMsg('')} className="text-emerald-600 hover:text-emerald-900">✕</button>
+        </div>
+      )}
+
+      {/* TAB 2: DAILY WALK-IN CASH COUNTER (নগদ বিক্রি) */}
+      {salesTab === 'counter' && (
+        <div className="space-y-4 print:hidden">
+          {(counterData?.unclosed_dates?.length ?? 0) > 0 && (
+            <div className="bg-amber-50 border border-amber-200 rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-900">
+              <span>
+                <b>Unclosed previous day{counterData!.unclosed_dates.length > 1 ? 's' : ''}:</b>{' '}
+                {counterData!.unclosed_dates.map((u) => `${u.date} (${u.count} items · ৳${u.total.toFixed(2)})`).join(' · ')}
+              </span>
+              <div className="flex flex-wrap gap-1.5">
+                {counterData!.unclosed_dates.map((u) => (
+                  <button
+                    key={u.date}
+                    type="button"
+                    onClick={() => setCounterDate(u.date)}
+                    className="px-2.5 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-semibold"
+                  >
+                    Open {u.date}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
+          <div className="bg-white rounded-xl border border-slate-200 p-5 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-3">
+              <div>
+                <div className="text-base font-bold text-slate-900 flex items-center gap-2">
+                  Daily Walk-in Cash Counter (নগদ বিক্রি)
+                  <span className="px-2 py-0.5 rounded-full text-[10.5px] font-semibold bg-emerald-100 text-emerald-800">
+                    {(counterData?.open_count ?? 0) > 0 ? 'OPEN' : 'READY'}
+                  </span>
+                </div>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Log each small cash sale immediately · Close at end of day to save 1 clean official Memo (identical items auto-merged)
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                <label className="text-xs text-slate-500">Counter Date</label>
+                <input
+                  type="date"
+                  value={counterDate}
+                  onChange={(e) => setCounterDate(e.target.value)}
+                  className="px-2.5 py-1.5 rounded-lg border border-slate-300 text-xs font-medium"
+                />
+              </div>
+            </div>
+
+            {/* Ultra-Fast 1-Row Quick Add Form */}
+            {(() => {
+              const selV = variants.find((v) => v.id === Number(qEntry.variant_id));
+              const selIsCoil = isCoilUnit(selV?.unit);
+              return (
+                <form
+                  onSubmit={handleAddCounterItem}
+                  className="bg-slate-50 rounded-xl border border-slate-200 p-3.5 grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-end"
+                >
+                  <div className={selIsCoil ? 'sm:col-span-4' : 'sm:col-span-5'}>
+                    <label className="block text-[11px] font-medium text-slate-500 mb-1">Product *</label>
+                    <ProductSearchSelect
+                      variants={variants}
+                      value={qEntry.variant_id}
+                      gojPerCoil={gojPerCoil}
+                      onChange={(vid) => {
+                        const v = variants.find((x) => x.id === Number(vid));
+                        if (!v) {
+                          setQEntry((p) => ({ ...p, variant_id: '' }));
+                          return;
+                        }
+                        const coil = isCoilUnit(v.unit);
+                        const defaultUnit = coil ? 'Goj' : (v.unit || 'Pcs');
+                        const factor = coil ? gojPerCoil : 1;
+                        const defaultPrice = v.sale_price ? +(v.sale_price / factor).toFixed(2) : '';
+                        setQEntry((p) => ({
+                          ...p,
+                          variant_id: vid,
+                          sell_unit: defaultUnit,
+                          sell_price: defaultPrice !== '' ? String(defaultPrice) : '',
+                        }));
+                      }}
+                    />
+                  </div>
+                  {selIsCoil && (
+                    <div className="sm:col-span-1">
+                      <label className="block text-[11px] font-medium text-slate-500 mb-1">Unit</label>
+                      <select
+                        value={qEntry.sell_unit}
+                        onChange={(e) => {
+                          const newU = e.target.value;
+                          const factor = newU === 'Goj' ? gojPerCoil : newU === 'Meter' ? 100 : 1;
+                          const newPrice = selV?.sale_price ? +(selV.sale_price / factor).toFixed(2) : Number(qEntry.sell_price || 0);
+                          setQEntry((p) => ({ ...p, sell_unit: newU, sell_price: String(newPrice) }));
+                        }}
+                        className="w-full px-2 py-2 rounded-lg border border-slate-300 bg-white text-xs font-medium"
+                      >
+                        <option value="Goj">Goj</option>
+                        <option value="Coil">Coil</option>
+                        <option value="Meter">Meter</option>
+                      </select>
+                    </div>
+                  )}
+                  <div className="sm:col-span-1">
+                    <label className="block text-[11px] font-medium text-slate-500 mb-1">Qty *</label>
+                    <input
+                      type="number"
+                      step="0.01"
+                      min="0.01"
+                      required
+                      value={qEntry.sell_qty}
+                      onChange={(e) => setQEntry((p) => ({ ...p, sell_qty: e.target.value }))}
+                      className="w-full px-2.5 py-2 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-right"
+                    />
+                  </div>
+                  <div className="sm:col-span-2">
+                    <label className="block text-[11px] font-medium text-slate-500 mb-1">Rate (৳) *</label>
+                    <input
+                      type="number"
+                      step="0.01"
+                      min="0"
+                      required
+                      placeholder="0.00"
+                      value={qEntry.sell_price}
+                      onChange={(e) => setQEntry((p) => ({ ...p, sell_price: e.target.value }))}
+                      className="w-full px-2.5 py-2 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-right"
+                    />
+                  </div>
+                  <div className="sm:col-span-2">
+                    <label className="block text-[11px] font-medium text-slate-500 mb-1">Note</label>
+                    <input
+                      type="text"
+                      placeholder="Walk-in..."
+                      value={qEntry.note}
+                      onChange={(e) => setQEntry((p) => ({ ...p, note: e.target.value }))}
+                      className="w-full px-2.5 py-2 rounded-lg border border-slate-300 bg-white text-xs"
+                    />
+                  </div>
+                  <div className="sm:col-span-2">
+                    <button
+                      type="submit"
+                      disabled={counterAdding || !qEntry.variant_id}
+                      className="w-full inline-flex items-center justify-center gap-1 px-3 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold disabled:opacity-40"
+                    >
+                      <Plus className="w-3.5 h-3.5" /> {counterAdding ? 'Adding...' : 'Add Cash'}
+                    </button>
+                  </div>
+                </form>
+              );
+            })()}
+
+            {/* Open Entries List */}
+            <div className="border border-slate-200 rounded-xl overflow-hidden">
+              <table className="w-full text-xs text-left tabular-nums">
+                <thead className="bg-slate-50 border-b border-slate-200 text-slate-500">
+                  <tr>
+                    <th className="px-3 py-2.5 font-medium">Time</th>
+                    <th className="px-3 py-2.5 font-medium">Product</th>
+                    <th className="px-3 py-2.5 font-medium text-right">Qty</th>
+                    <th className="px-3 py-2.5 font-medium text-right">Rate</th>
+                    <th className="px-3 py-2.5 font-medium text-right">Amount</th>
+                    <th className="px-3 py-2.5 font-medium">Note</th>
+                    <th className="px-3 py-2.5 text-right"></th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {(counterData?.open_items || []).map((item) => (
+                    <tr key={item.id} className="hover:bg-slate-50/70">
+                      <td className="px-3 py-2 text-slate-400 whitespace-nowrap">{item.logged_time}</td>
+                      <td className="px-3 py-2 font-medium text-slate-900">{item.product_label}</td>
+                      <td className="px-3 py-2 text-right text-slate-700">
+                        {item.sell_qty} {item.sell_unit}
+                      </td>
+                      <td className="px-3 py-2 text-right text-slate-600">৳ {Number(item.sell_price).toFixed(2)}</td>
+                      <td className="px-3 py-2 text-right font-semibold text-emerald-700">৳ {Number(item.line_total).toFixed(2)}</td>
+                      <td className="px-3 py-2 text-slate-400">{item.note || '—'}</td>
+                      <td className="px-3 py-2 text-right">
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            await api(`/api/sales/cash-counter/${item.id}`, { method: 'DELETE' });
+                            loadCounter(counterDate);
+                          }}
+                          className="p-1 rounded text-rose-500 hover:bg-rose-50"
+                          title="Remove entry"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                  {(counterData?.open_items?.length ?? 0) === 0 && (
+                    <tr>
+                      <td colSpan={7} className="px-3 py-8 text-center text-slate-400">
+                        No open walk-in cash sales for {counterDate}. Add items above as customers buy!
+                      </td>
+                    </tr>
+                  )}
+                </tbody>
+              </table>
+            </div>
+
+            {/* Closing Time Bar */}
+            {(counterData?.open_count ?? 0) > 0 && (
+              <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 p-4 flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <div className="text-[11px] font-bold uppercase tracking-wider text-emerald-800">
+                    Closing Time Summary ({counterData!.date})
+                  </div>
+                  <div className="text-lg font-extrabold text-emerald-950 tabular-nums">
+                    {counterData!.open_count} item{counterData!.open_count > 1 ? 's' : ''} · Cash Total: ৳ {counterData!.open_total.toFixed(2)}
+                  </div>
+                  <div className="text-[11px] text-emerald-700">
+                    Consolidates identical items into 1 official <b>নগদ বিক্রি</b> memo · Deducts FIFO stock &amp; posts to Cash Book
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <select
+                    value={counterCloseAcc}
+                    onChange={(e) => setCounterCloseAcc(e.target.value)}
+                    className="px-2.5 py-2 rounded-lg border border-emerald-300 bg-white text-xs font-medium"
+                  >
+                    {accounts.map((a) => (
+                      <option key={a.id} value={a.id}>{a.name}</option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    disabled={counterClosing}
+                    onClick={handleCloseCounter}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold disabled:opacity-50"
+                  >
+                    <CheckCircle2 className="w-4 h-4" />
+                    {counterClosing ? 'Closing...' : 'Close Day & Save Final Memo'}
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* Already Closed Batches for Selected Date */}
+            {(counterData?.closed_memos?.length ?? 0) > 0 && (
+              <div className="text-xs text-slate-600 bg-slate-50 rounded-lg border border-slate-200 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2">
+                <span>
+                  Closed on {counterDate}:{' '}
+                  {counterData!.closed_memos.map((cm, i) => (
+                    <span key={cm.sale_id} className="font-semibold text-slate-900">
+                      {i > 0 ? ', ' : ''}
+                      Memo #{cm.memo_no} (৳{Number(cm.net_total).toFixed(2)} · {cm.entries_count} entries)
+                    </span>
+                  ))}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setSalesTab('memo')}
+                  className="text-blue-600 hover:underline font-medium"
+                >
+                  View in Sales History →
+                </button>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* TAB 3: DRAFT MEMOS / QUOTATIONS */}
+      {salesTab === 'drafts' && (
+        <div className="bg-white rounded-xl border border-slate-200 p-5 space-y-4 print:hidden">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3">
+            <div>
+              <div className="text-base font-bold text-slate-900">Draft Memos &amp; Quotations (খসড়া মেমো)</div>
+              <p className="text-xs text-slate-500">
+                Drafts never affect stock, Cash Book, or Customer Due — open a draft to print a quote or convert into a final Sale Memo
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                clearAll();
+                setSalesTab('memo');
+              }}
+              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold"
+            >
+              <Plus className="w-3.5 h-3.5" /> New Draft
+            </button>
+          </div>
+
+          <div className="border border-slate-200 rounded-xl overflow-hidden">
+            <table className="w-full text-xs text-left tabular-nums">
+              <thead className="bg-slate-50 border-b border-slate-200 text-slate-500">
+                <tr>
+                  <th className="px-3 py-2.5 font-medium">Draft #</th>
+                  <th className="px-3 py-2.5 font-medium">Date</th>
+                  <th className="px-3 py-2.5 font-medium">Customer / Title</th>
+                  <th className="px-3 py-2.5 font-medium text-right">Items</th>
+                  <th className="px-3 py-2.5 font-medium text-right">Total (৳)</th>
+                  <th className="px-3 py-2.5 font-medium text-right">Actions</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {drafts.map((d) => (
+                  <tr key={d.id} className="hover:bg-slate-50/70">
+                    <td className="px-3 py-2.5 font-semibold text-amber-800">{d.draft_no}</td>
+                    <td className="px-3 py-2.5 text-slate-500">{d.date}</td>
+                    <td className="px-3 py-2.5">
+                      <div className="font-semibold text-slate-900">{d.customer_name || d.title || 'Untitled Draft'}</div>
+                      {d.notes && <div className="text-[11px] text-slate-400 truncate max-w-[260px]">{d.notes}</div>}
+                    </td>
+                    <td className="px-3 py-2.5 text-right text-slate-600">{d.items_count}</td>
+                    <td className="px-3 py-2.5 text-right font-bold text-slate-900">৳ {Number(d.net_total).toFixed(2)}</td>
+                    <td className="px-3 py-2.5 text-right space-x-1.5 whitespace-nowrap">
+                      <button
+                        type="button"
+                        onClick={() => openDraftInForm(d)}
+                        className="px-2.5 py-1 rounded-md bg-slate-900 hover:bg-slate-800 text-white font-medium"
+                      >
+                        Open / Convert
+                      </button>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          if (!confirm(`Delete draft ${d.draft_no}?`)) return;
+                          await api(`/api/sales/drafts/${d.id}`, { method: 'DELETE' });
+                          if (editingDraftId === d.id) {
+                            setEditingDraftId(null);
+                            setEditingDraftNo('');
+                          }
+                          loadDrafts();
+                        }}
+                        className="px-2 py-1 rounded-md border border-rose-200 text-rose-600 hover:bg-rose-50 font-medium"
+                      >
+                        Delete
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+                {drafts.length === 0 && (
+                  <tr>
+                    <td colSpan={6} className="px-3 py-8 text-center text-slate-400">
+                      No saved drafts yet. Build a memo in <b>Sale Memo</b> and click <b>Save as Draft</b>!
+                    </td>
+                  </tr>
+                )}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {/* TAB 1: SALE MEMO FORM + HISTORY */}
+      {salesTab === 'memo' && (
+      <>
+      {editingDraftId && (
+        <div className="bg-amber-50 border border-amber-300 text-amber-950 px-4 py-2.5 rounded-xl text-xs flex flex-wrap items-center justify-between gap-2">
+          <span>
+            <b>QUOTATION / DRAFT ({editingDraftNo})</b> — Not yet deducted from stock or Cash Book. Review and click <b>Save Memo</b> to finalize (draft auto-removes), or click <b>Update Draft</b>.
+          </span>
+          <button type="button" onClick={clearAll} className="text-amber-800 hover:underline font-semibold print:hidden">
+            Exit Draft
+          </button>
+        </div>
+      )}
 
       {/* Sales Information */}
       <div className="bg-white rounded-xl border border-slate-200 p-5 space-y-4">
@@ -907,21 +1556,30 @@ export default function SalesPage() {
               type="submit"
               className="w-full flex items-center justify-center gap-2 py-2.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white font-semibold text-sm"
             >
-              <Save className="w-4 h-4" /> {editingId ? 'Update Memo' : 'Save Memo'}
+              <Save className="w-4 h-4" /> {editingId ? 'Update Memo' : editingDraftId ? 'Convert & Save Final Memo' : 'Save Memo'}
             </button>
+            {!editingId && (
+              <button
+                type="button"
+                onClick={handleSaveDraft}
+                className="w-full flex items-center justify-center gap-2 py-2 rounded-lg bg-amber-50 hover:bg-amber-100 border border-amber-300 text-amber-900 font-semibold text-sm"
+              >
+                <FileText className="w-4 h-4" /> {editingDraftId ? `Update Draft (${editingDraftNo})` : 'Save as Draft (Quote)'}
+              </button>
+            )}
             <button
               type="button"
               onClick={() => window.print()}
               className="w-full flex items-center justify-center gap-2 py-2 rounded-lg bg-slate-600 hover:bg-slate-700 text-white font-medium text-sm"
             >
-              <Printer className="w-4 h-4" /> Print Memo
+              <Printer className="w-4 h-4" /> {editingDraftId ? 'Print Quotation' : 'Print Memo'}
             </button>
             <button
               type="button"
               onClick={clearAll}
               className="w-full flex items-center justify-center gap-2 py-2 rounded-lg bg-rose-600 hover:bg-rose-700 text-white font-medium text-sm"
             >
-              <XCircle className="w-4 h-4" /> {editingId ? 'Cancel Edit' : 'Clear All'}
+              <XCircle className="w-4 h-4" /> {editingId ? 'Cancel Edit' : editingDraftId ? 'Cancel Draft' : 'Clear All'}
             </button>    </div>    </div>
       </form>
 
@@ -1323,6 +1981,8 @@ export default function SalesPage() {
           );
         })()}
       </div>
+      </>
+      )}
 
       {viewSale && (
         <div className="fixed inset-0 bg-black/40 z-50 flex items-center justify-center p-4">
