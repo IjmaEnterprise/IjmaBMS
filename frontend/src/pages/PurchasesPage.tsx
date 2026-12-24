@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Plus, Trash2, Printer, Save, XCircle, RefreshCw, Eye, Edit2, UserPlus } from 'lucide-react';
+import { Plus, Trash2, Printer, Save, XCircle, RefreshCw, Eye, Edit2, UserPlus, ChevronDown, ChevronRight } from 'lucide-react';
 import { api } from '../api';
 import ProductSearchSelect from '../components/ProductSearchSelect';
 import NumInput from '../components/NumInput';
@@ -111,6 +111,15 @@ export default function PurchasesPage() {
   const [marginPct, setMarginPct] = useState(10);
   const [editingId, setEditingId] = useState<number | null>(null);
   const [editLinkedPayments, setEditLinkedPayments] = useState<LinkedPaymentItem[]>([]);
+  const [showPayHist, setShowPayHist] = useState(false);
+  const [showQuickPay, setShowQuickPay] = useState(false);
+  const [quickPaySaving, setQuickPaySaving] = useState(false);
+  const [quickPay, setQuickPay] = useState({
+    amount: '',
+    account_id: '1',
+    paid_at: new Date().toISOString().slice(0, 16),
+    note: '',
+  });
   const [accountId, setAccountId] = useState('1');
   const [notes, setNotes] = useState('');
   const [savedMsg, setSavedMsg] = useState('');
@@ -238,6 +247,8 @@ export default function PurchasesPage() {
   const clearAll = () => {
     setEditingId(null);
     setEditLinkedPayments([]);
+    setShowPayHist(false);
+    setShowQuickPay(false);
     setMemoNo(`PUR-${Date.now().toString().slice(-4)}`);
     setSupplierId('');
     setPhone('');
@@ -282,6 +293,8 @@ export default function PurchasesPage() {
     const p = res.purchase;
     setEditingId(p.id);
     setEditLinkedPayments(res.linked_payments || []);
+    setShowPayHist(false);
+    setShowQuickPay(false);
     setMemoNo(p.memo_no);
     setDate(p.date);
     setSupplierId(p.supplier_id ? String(p.supplier_id) : '');
@@ -675,7 +688,7 @@ export default function PurchasesPage() {
 
           <div className="flex justify-between items-center p-2.5 rounded-lg bg-emerald-50 text-emerald-800 text-sm gap-2">
             <div>
-              <div>{editingId && laterPaidRaw > 0 ? 'Paid at Memo (Day 1)' : 'Cash Paid'}</div>
+              <div>{editingId ? 'Cash Paid (Day 1)' : 'Cash Paid'}</div>
               <select
                 value={accountId}
                 onChange={(e) => setAccountId(e.target.value)}
@@ -693,53 +706,33 @@ export default function PurchasesPage() {
             />
           </div>
 
-          {/* Linked Khata Payment History (shown dynamically when editing a memo with later payments) */}
-          {editingId && editLinkedPayments.length > 0 && (
-            <div className="rounded-lg border border-slate-200 bg-slate-50/80 p-2.5 space-y-2 text-xs">
-              <div className="flex items-center justify-between font-semibold text-slate-700">
-                <span>Later Paid History ({editLinkedPayments.length})</span>
-                <span className="text-emerald-700 tabular-nums">+৳ {effectiveLaterPaid.toFixed(2)}</span>
-              </div>
-              <div className="divide-y divide-slate-200/70 bg-white rounded-md border border-slate-200/80 max-h-28 overflow-y-auto tabular-nums">
-                {editLinkedPayments.map((lp) => (
-                  <div key={lp.allocation_id} className="px-2 py-1.5 flex items-center justify-between gap-2">
-                    <div className="min-w-0">
-                      <span className="font-medium text-slate-700">{lp.paid_at.slice(0, 10)}</span>
-                      <span className="text-slate-400 ml-1.5">{lp.account_name}</span>
-                      {lp.note && <div className="text-[10.5px] text-slate-400 truncate">{lp.note}</div>}
-                    </div>
-                    <span className="font-semibold text-emerald-700 shrink-0">+৳ {Number(lp.amount).toFixed(2)}</span>
-                  </div>
-                ))}
-              </div>
-              {excessLaterPaid > 0.005 && (
-                <div className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded px-2 py-1">
-                  Bill unpaid balance is ৳{maxLaterApplicable.toFixed(2)} — saving moves ৳{excessLaterPaid.toFixed(2)} excess back to On Account.
-                </div>
+          {/* Dedicated Paid Later & Total Paid fields right after Cash Paid */}
+          <div className="flex justify-between items-center p-2.5 rounded-lg bg-teal-50 text-teal-900 text-sm">
+            <div>
+              <div className="font-medium">Paid Later (Khata)</div>
+              {editingId && editLinkedPayments.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setShowPayHist((v) => !v)}
+                  className="text-[11px] text-teal-700 hover:underline print:hidden"
+                >
+                  {editLinkedPayments.length} payment{editLinkedPayments.length > 1 ? 's' : ''} · {showPayHist ? 'Hide' : 'View'} below
+                </button>
               )}
-              <div className="flex items-center justify-between pt-1 border-t border-slate-200 font-semibold text-slate-900 tabular-nums">
-                <span>Total Paid (This Bill)</span>
-                <span className="text-emerald-700">৳ {totalPaidThisBill.toFixed(2)}</span>
-              </div>
-              <div className="flex items-center justify-between font-semibold tabular-nums">
-                <span className="text-slate-600 flex items-center gap-1.5">
-                  Bill Due
-                  <span className={`px-1.5 py-0.2 rounded-full text-[10px] font-medium capitalize ${
-                    billPayStatus === 'paid'
-                      ? 'bg-emerald-100 text-emerald-800'
-                      : billPayStatus === 'partial'
-                      ? 'bg-amber-100 text-amber-800'
-                      : 'bg-rose-100 text-rose-800'
-                  }`}>
-                    {billPayStatus}
-                  </span>
-                </span>
-                <span className={billRemainingDue > 0 ? 'text-rose-600' : 'text-emerald-600'}>
-                  ৳ {billRemainingDue.toFixed(2)}
-                </span>
-              </div>
+            </div>
+            <span className="font-bold tabular-nums">৳ {effectiveLaterPaid.toFixed(2)}</span>
+          </div>
+
+          {editingId && excessLaterPaid > 0.005 && (
+            <div className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1.5">
+              Bill unpaid balance is ৳{maxLaterApplicable.toFixed(2)} — saving moves ৳{excessLaterPaid.toFixed(2)} excess back to On Account.
             </div>
           )}
+
+          <div className="flex justify-between items-center p-2.5 rounded-lg bg-emerald-100/70 text-emerald-950 text-sm">
+            <span className="font-semibold">Total Paid</span>
+            <span className="font-bold tabular-nums">৳ {totalPaidThisBill.toFixed(2)}</span>
+          </div>
 
           <div className="flex justify-between items-center p-2.5 rounded-lg bg-rose-50 text-rose-800 text-sm">
             <span>Discount (৳)</span>
@@ -771,10 +764,28 @@ export default function PurchasesPage() {
           </div>
 
           <div className="flex justify-between items-center p-2.5 rounded-lg bg-blue-50 text-blue-900 text-sm">
-            <span className="font-semibold">
-              {dueAmount < 0 ? 'Advance Balance' : editingId && laterPaidRaw > 0 ? 'Net Account Due' : 'Due Amount'}
-            </span>
-            <span className={`font-bold ${dueAmount < 0 ? 'text-emerald-700' : ''}`}>
+            <div>
+              <div className="font-semibold flex items-center gap-1.5">
+                {dueAmount < 0 ? 'Advance Balance' : 'Current Due'}
+                {editingId && (
+                  <span className={`px-1.5 py-0.2 rounded-full text-[10px] font-medium capitalize ${
+                    billPayStatus === 'paid'
+                      ? 'bg-emerald-100 text-emerald-800'
+                      : billPayStatus === 'partial'
+                      ? 'bg-amber-100 text-amber-800'
+                      : 'bg-rose-100 text-rose-800'
+                  }`}>
+                    {billPayStatus}
+                  </span>
+                )}
+              </div>
+              {editingId && previousDue !== 0 && (
+                <div className="text-[10.5px] text-slate-500 tabular-nums">
+                  This Bill Due: ৳ {billRemainingDue.toFixed(2)}
+                </div>
+              )}
+            </div>
+            <span className={`font-bold tabular-nums ${dueAmount < 0 ? 'text-emerald-700' : ''}`}>
               {dueAmount < 0 ? `Adv ৳ ${Math.abs(dueAmount).toFixed(2)}` : `৳ ${dueAmount.toFixed(2)}`}
             </span>
           </div>
@@ -814,6 +825,198 @@ export default function PurchasesPage() {
           </div>
         </div>
       </form>
+
+      {/* Collapsible Payment History Section at Bottom of Memo */}
+      {editingId && (() => {
+        const day1AccName = accounts.find((a) => String(a.id) === String(accountId))?.name || 'Cash in Hand';
+        const totalEntries = (paid > 0 ? 1 : 0) + editLinkedPayments.length;
+        return (
+          <div className="bg-white rounded-xl border border-slate-200 overflow-hidden">
+            <div className="px-5 py-3 flex flex-wrap items-center justify-between gap-2 bg-slate-50/70">
+              <button
+                type="button"
+                onClick={() => setShowPayHist((v) => !v)}
+                className="flex items-center gap-2 text-left text-sm font-semibold text-slate-800 hover:text-slate-950"
+              >
+                {showPayHist ? <ChevronDown className="w-4 h-4 text-slate-500" /> : <ChevronRight className="w-4 h-4 text-slate-500" />}
+                <span>Payment History (Memo #{memoNo})</span>
+                <span className="text-xs font-normal text-slate-500 tabular-nums">
+                  · {totalEntries} payment{totalEntries !== 1 ? 's' : ''} · Total Paid <b className="text-emerald-700">৳ {totalPaidThisBill.toFixed(2)}</b>
+                </span>
+              </button>
+              <div className="flex items-center gap-2 print:hidden">
+                {supplierId && billRemainingDue > 0.005 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowPayHist(true);
+                      setShowQuickPay((v) => !v);
+                      setQuickPay((qp) => ({
+                        ...qp,
+                        amount: qp.amount || billRemainingDue.toFixed(2),
+                        paid_at: new Date().toISOString().slice(0, 16),
+                      }));
+                    }}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-medium"
+                  >
+                    <Plus className="w-3.5 h-3.5" /> Record Payment
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {showPayHist && (
+              <div className="p-4 border-t border-slate-200 space-y-3">
+                {showQuickPay && supplierId && (
+                  <div className="bg-slate-50 rounded-lg border border-slate-200 p-3 grid grid-cols-1 sm:grid-cols-12 gap-2 items-end print:hidden">
+                    <div className="sm:col-span-3">
+                      <label className="block text-[11px] font-medium text-slate-500 mb-1">Pay Amount (৳)</label>
+                      <input
+                        type="number"
+                        step="0.01"
+                        max={billRemainingDue}
+                        value={quickPay.amount}
+                        onChange={(e) => setQuickPay({ ...quickPay, amount: e.target.value })}
+                        className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-semibold"
+                      />
+                    </div>
+                    <div className="sm:col-span-3">
+                      <label className="block text-[11px] font-medium text-slate-500 mb-1">Account</label>
+                      <select
+                        value={quickPay.account_id}
+                        onChange={(e) => setQuickPay({ ...quickPay, account_id: e.target.value })}
+                        className="w-full px-2 py-1.5 rounded-lg border border-slate-300 bg-white text-xs"
+                      >
+                        {accounts.map((a) => (
+                          <option key={a.id} value={a.id}>{a.name}</option>
+                        ))}
+                      </select>
+                    </div>
+                    <div className="sm:col-span-3">
+                      <label className="block text-[11px] font-medium text-slate-500 mb-1">Date &amp; Time</label>
+                      <input
+                        type="datetime-local"
+                        value={quickPay.paid_at}
+                        onChange={(e) => setQuickPay({ ...quickPay, paid_at: e.target.value })}
+                        className="w-full px-2 py-1.5 rounded-lg border border-slate-300 bg-white text-xs"
+                      />
+                    </div>
+                    <div className="sm:col-span-3 flex gap-1.5">
+                      <button
+                        type="button"
+                        disabled={quickPaySaving || !quickPay.amount || Number(quickPay.amount) <= 0}
+                        onClick={async () => {
+                          const amt = Math.round(Number(quickPay.amount || 0) * 100) / 100;
+                          if (amt <= 0) return;
+                          setQuickPaySaving(true);
+                          try {
+                            await api(`/api/parties/supplier/${supplierId}/payments`, {
+                              method: 'POST',
+                              body: JSON.stringify({
+                                payment_type: 'due_payment',
+                                amount: amt,
+                                account_id: Number(quickPay.account_id || 1),
+                                paid_at: quickPay.paid_at.replace('T', ' '),
+                                note: quickPay.note,
+                                allocations: [{ memo_id: editingId, amount: Math.min(amt, billRemainingDue) }],
+                              }),
+                            });
+                            const refreshed = await api<{ linked_payments?: LinkedPaymentItem[] }>(`/api/purchases/${editingId}`);
+                            setEditLinkedPayments(refreshed.linked_payments || []);
+                            setShowQuickPay(false);
+                            setQuickPay({ amount: '', account_id: '1', paid_at: new Date().toISOString().slice(0, 16), note: '' });
+                            load();
+                          } catch (err) {
+                            alert(err instanceof Error ? err.message : 'Failed to record payment');
+                          } finally {
+                            setQuickPaySaving(false);
+                          }
+                        }}
+                        className="flex-1 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold disabled:opacity-40"
+                      >
+                        {quickPaySaving ? 'Saving...' : 'Save'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setShowQuickPay(false)}
+                        className="px-2.5 py-1.5 rounded-lg border border-slate-300 text-xs text-slate-600 hover:bg-white"
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                    <div className="sm:col-span-12">
+                      <input
+                        type="text"
+                        placeholder="Note (optional)..."
+                        value={quickPay.note}
+                        onChange={(e) => setQuickPay({ ...quickPay, note: e.target.value })}
+                        className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white text-xs"
+                      />
+                    </div>
+                  </div>
+                )}
+
+                <div className="overflow-x-auto border border-slate-200 rounded-lg">
+                  <table className="w-full text-xs text-left tabular-nums">
+                    <thead className="bg-slate-50 border-b border-slate-200 text-slate-500">
+                      <tr>
+                        <th className="px-3 py-2 font-medium">Date</th>
+                        <th className="px-3 py-2 font-medium">Type</th>
+                        <th className="px-3 py-2 font-medium">Account</th>
+                        <th className="px-3 py-2 font-medium">Note</th>
+                        <th className="px-3 py-2 font-medium text-right">Amount (৳)</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {paid > 0 && (
+                        <tr>
+                          <td className="px-3 py-2 text-slate-700">{date}</td>
+                          <td className="px-3 py-2">
+                            <span className="px-2 py-0.5 rounded-full bg-blue-50 text-blue-700 text-[10.5px] font-medium">
+                              At Memo (Day 1)
+                            </span>
+                          </td>
+                          <td className="px-3 py-2 text-slate-600">{day1AccName}</td>
+                          <td className="px-3 py-2 text-slate-400">Cash paid at purchase</td>
+                          <td className="px-3 py-2 text-right font-semibold text-emerald-700">৳ {paid.toFixed(2)}</td>
+                        </tr>
+                      )}
+                      {editLinkedPayments.map((lp) => (
+                        <tr key={lp.allocation_id}>
+                          <td className="px-3 py-2 text-slate-700">{lp.paid_at}</td>
+                          <td className="px-3 py-2">
+                            <span className="px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 text-[10.5px] font-medium">
+                              Paid Later (Khata)
+                            </span>
+                          </td>
+                          <td className="px-3 py-2 text-slate-600">{lp.account_name}</td>
+                          <td className="px-3 py-2 text-slate-500">{lp.note || '—'}</td>
+                          <td className="px-3 py-2 text-right font-semibold text-emerald-700">৳ {Number(lp.amount).toFixed(2)}</td>
+                        </tr>
+                      ))}
+                      {totalEntries === 0 && (
+                        <tr>
+                          <td colSpan={5} className="px-3 py-4 text-center text-slate-400">
+                            No payments recorded on this memo yet.
+                          </td>
+                        </tr>
+                      )}
+                    </tbody>
+                    {totalEntries > 0 && (
+                      <tfoot className="bg-slate-50 border-t border-slate-200 font-semibold text-slate-900">
+                        <tr>
+                          <td colSpan={4} className="px-3 py-2 text-right">Total Paid (This Bill)</td>
+                          <td className="px-3 py-2 text-right text-emerald-700">৳ {totalPaidThisBill.toFixed(2)}</td>
+                        </tr>
+                      </tfoot>
+                    )}
+                  </table>
+                </div>
+              </div>
+            )}
+          </div>
+        );
+      })()}
 
       {/* Purchase History */}
       <div className="bg-white rounded-xl border border-slate-200 p-5 space-y-4 print:hidden">
