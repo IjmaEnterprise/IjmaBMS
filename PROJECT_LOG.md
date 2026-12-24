@@ -332,5 +332,10 @@
   - **Remote D1 (`ijma_bms_db`)**: Applied `0012_liability_funds.sql` (`4` queries, `42` total tables).
   - **Backend (`ijma-bms-api`)**: `https://ijma-bms-api.ijma.workers.dev` (Version ID: `535a0b3e-5cf5-4d31-af56-29d922b8c5f4`, Startup: `3 ms`).
   - **Frontend (`ijma-bms-web`)**: `https://ijma-bms-web.ijma.workers.dev` (Version ID: `777a22c0-4428-4f09-9283-29d53f984932`, bundle `index-5UMMgivI.js`).
+- **Database & Backup/Restore Full Audit & Hardening (`settings.ts`, `cashBook.ts`):**
+  - Audited all `42` tables across local SQLite and remote D1 (`38` business tables + `4` system/audit tables = `100%` coverage in `BACKUP_TABLES_INSERT_ORDER`).
+  - Hardened `GET /api/settings/backup` & `POST /api/settings/restore` to auto-ensure newer extension tables (`fund_holders`, `fund_transactions`, `sale_drafts`, `daily_cash_counter`, `payment_allocations`), respect `NOT NULL` columns when healing dangling FKs (`account_id = 0` → `1` instead of `null`), and run `syncAccountBalances` immediately after restore.
+  - Aligned `cashBook.ts` `normalizeAccId` with `cashflow.ts` for `0.00` reconciliation even on invalid/zero `account_id` rows.
+  - Verified full Backup → Drop Tables → Restore cycle (`2,249 / 2,249` rows restored, `0` skipped, `0` FK violations, `0.00` Cash & P&L discrepancy).
 - **Next Steps:**
   - Pull on Home PC (`git pull --rebase origin main`) to stay in sync.

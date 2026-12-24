@@ -523,8 +523,13 @@ export async function getCashBookData(
     }
   }
 
-  const inScope = (accId: number) => (filterAccId ? accId === filterAccId : cashBankIds.has(accId));
-  const accLabel = (accId: number) => accNameMap.get(accId) || 'Cash in Hand';
+  const normalizeAccId = (accId: number | null | undefined) =>
+    accId && accNameMap.has(accId) ? accId : 1;
+  const inScope = (accId: number) => {
+    const id = normalizeAccId(accId);
+    return filterAccId ? id === filterAccId : cashBankIds.has(id);
+  };
+  const accLabel = (accId: number) => accNameMap.get(normalizeAccId(accId)) || 'Cash in Hand';
 
   const cashInEntries: CashBookEntry[] = [];
   const cashOutEntries: CashBookEntry[] = [];

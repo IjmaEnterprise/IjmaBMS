@@ -3,6 +3,8 @@ import { authMiddleware, requireRole } from '../middleware/auth';
 import { recalculateAllInventory } from '../lib/inventory';
 import { syncAccountBalances } from '../lib/cashflow';
 import { logAudit } from '../lib/audit';
+import { ensureLiabilityFundTables } from '../lib/liabilityFunds';
+import { ensureDraftAndCounterTables } from '../lib/salesDrafts';
 import type { AppVariables, Env } from '../types';
 
 const settings = new Hono<{ Bindings: Env; Variables: AppVariables }>();
@@ -136,7 +138,26 @@ const BACKUP_TABLES_INSERT_ORDER = [
   'accounting_periods',
 ];
 
+async function ensureAllExtensionTables(db: D1Database): Promise<void> {
+  await ensureLiabilityFundTables(db);
+  await ensureDraftAndCounterTables(db);
+  await db
+    .prepare(
+      `CREATE TABLE IF NOT EXISTS payment_allocations (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        payment_id INTEGER NOT NULL REFERENCES party_payments(id) ON DELETE CASCADE,
+        party_type TEXT NOT NULL CHECK(party_type IN ('customer', 'supplier')),
+        memo_id INTEGER NOT NULL,
+        memo_no TEXT NOT NULL DEFAULT '',
+        amount REAL NOT NULL,
+        created_at TEXT NOT NULL DEFAULT (datetime('now'))
+      )`
+    )
+    .run();
+}
+
 settings.get('/backup', requireRole('admin'), async (c) => {
+  await ensureAllExtensionTables(c.env.DB);
   const excluded = new Set(['users', 'audit_log', 'audit_logs', 'd1_migrations']);
   const ordered = [...BACKUP_TABLES_INSERT_ORDER];
 
@@ -180,6 +201,8 @@ settings.post('/restore', requireRole('admin'), async (c) => {
   if (!body?.tables || typeof body.tables !== 'object') {
     return c.json({ error: 'Invalid backup file' }, 400);
   }
+
+  await ensureAllExtensionTables(c.env.DB);
 
   const insertOrder = [...BACKUP_TABLES_INSERT_ORDER];
   const excludedRestore = new Set(['users', 'audit_log', 'audit_logs', 'd1_migrations']);
@@ -246,11 +269,18 @@ settings.post('/restore', requireRole('admin'), async (c) => {
     const rows = body.tables[tbl];
     if (!Array.isArray(rows) || rows.length === 0) continue;
 
-    // Inspect actual table columns so extra/legacy columns in backup JSON never break restore
+    // Inspect actual table columns (including NOT NULL constraints) so extra/legacy columns or dangling FKs never break restore
     let validCols: Set<string>;
+    const notNullCols = new Set<string>();
     try {
-      const { results: colInfo } = await c.env.DB.prepare(`PRAGMA table_info(${tbl})`).all<{ name: string }>();
+      const { results: colInfo } = await c.env.DB.prepare(`PRAGMA table_info(${tbl})`).all<{
+        name: string;
+        notnull: number;
+      }>();
       validCols = new Set(colInfo.map((col) => col.name));
+      for (const col of colInfo) {
+        if (Number(col.notnull) === 1) notNullCols.add(col.name);
+      }
     } catch (err) {
       skippedRows += rows.length;
       tableStats[tbl] = { restored: 0, skipped: rows.length };
@@ -291,12 +321,19 @@ settings.post('/restore', requireRole('admin'), async (c) => {
             val = fallbackUserId;
           }
         }
-        // Nullify dangling nullable FKs (e.g. 0 or referencing a deleted parent)
+        // Clean dangling FKs (e.g. 0 or referencing a deleted parent) while respecting NOT NULL constraints
         const refTbl = nullableFkTables[k];
         if (refTbl && val !== null && tbl !== refTbl) {
           const num = Number(val);
           if (num === 0 || (restoredIds[refTbl].size > 0 && !restoredIds[refTbl].has(num))) {
-            val = null;
+            if (notNullCols.has(k)) {
+              if (refTbl === 'accounts') {
+                const firstAcc = restoredIds.accounts.values().next().value;
+                val = firstAcc ?? 1;
+              }
+            } else {
+              val = null;
+            }
           }
         }
         return val;
@@ -336,6 +373,9 @@ settings.post('/restore', requireRole('admin'), async (c) => {
     skippedRows += tblSkipped;
     tableStats[tbl] = { restored: tblRestored, skipped: tblSkipped };
   }
+
+  // Re-sync account balances from the deterministic Forward Cash Ledger (incl. restored fund_transactions)
+  await syncAccountBalances(c.env.DB).catch(() => {});
 
   return c.json({
     ok: true,
