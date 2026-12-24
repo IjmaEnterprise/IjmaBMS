@@ -45,7 +45,23 @@ interface PurchaseRow {
   supplier_name: string;
   final_payable: number;
   paid_amount: number;
+  paid_at_memo?: number;
+  later_paid?: number;
+  total_paid?: number;
+  bill_due?: number;
+  payment_status?: 'paid' | 'partial' | 'unpaid';
   due_amount: number;
+  closing_balance?: number;
+}
+
+interface LinkedPaymentItem {
+  allocation_id: number;
+  payment_id: number;
+  paid_at: string;
+  payment_type: string;
+  account_name: string;
+  amount: number;
+  note: string;
 }
 
 interface Line {
@@ -109,6 +125,7 @@ export default function PurchasesPage() {
   const [viewMemo, setViewMemo] = useState<{
     purchase: PurchaseRow & { subtotal: number; group_discount_total: number; net_amount: number; extra_deduction_1_label: string; extra_deduction_1_amount: number; extra_deduction_2_label: string; extra_deduction_2_amount: number; previous_balance?: number; total_payable?: number; closing_balance?: number; notes: string };
     items: Array<{ id: number; product_en: string; variant_en: string; unit: string; qty: number; unit_price: number; discount_pct: number; net_value: number; exact_unit_cost: number }>;
+    linked_payments?: LinkedPaymentItem[];
   } | null>(null);
 
   const load = () => {
@@ -805,24 +822,50 @@ export default function PurchasesPage() {
                       <th className="px-4 py-2.5">Memo No</th>
                       <th className="px-4 py-2.5">Supplier</th>
                       <th className="px-4 py-2.5 text-right">Total (৳)</th>
-                      <th className="px-4 py-2.5 text-right">Paid (৳)</th>
-                      <th className="px-4 py-2.5 text-right">Due (৳)</th>
+                      <th className="px-4 py-2.5 text-right">Total Paid (৳)</th>
+                      <th className="px-4 py-2.5 text-right">Bill Due (৳)</th>
+                      <th className="px-4 py-2.5 text-right">Account Bal.</th>
                       <th className="px-4 py-2.5 text-right">Actions</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100">
-                    {pagedHist.map((p, idx) => (
+                    {pagedHist.map((p, idx) => {
+                      const later = Number(p.later_paid ?? 0);
+                      const totPaid = Number(p.total_paid ?? p.paid_amount ?? 0);
+                      const billDue = Number(p.bill_due ?? Math.max(0, p.final_payable - totPaid));
+                      const acctBal = Number(p.closing_balance ?? p.due_amount ?? 0);
+                      const st = p.payment_status || (billDue <= 0.005 ? 'paid' : totPaid > 0 ? 'partial' : 'unpaid');
+                      const badgeCls =
+                        st === 'paid'
+                          ? 'bg-emerald-100 text-emerald-800'
+                          : st === 'partial'
+                          ? 'bg-amber-100 text-amber-800'
+                          : 'bg-rose-100 text-rose-800';
+                      return (
                       <tr key={p.id} className="hover:bg-slate-50">
                         <td className="px-4 py-2.5 text-slate-400">{(histPage - 1) * histPerPage + idx + 1}</td>
                         <td className="px-4 py-2.5 text-slate-600">{p.date}</td>
                         <td className="px-4 py-2.5 font-semibold text-slate-900">{p.memo_no}</td>
                         <td className="px-4 py-2.5 text-slate-700">{p.supplier_display_name || p.supplier_name || '—'}</td>
                         <td className="px-4 py-2.5 text-right font-semibold">৳ {p.final_payable.toFixed(2)}</td>
-                        <td className="px-4 py-2.5 text-right text-emerald-600">৳ {p.paid_amount.toFixed(2)}</td>
-                        <td className={`px-4 py-2.5 text-right font-medium ${p.due_amount < 0 ? 'text-emerald-600' : 'text-rose-600'}`}>
-                          {p.due_amount < 0 ? `Adv ৳ ${Math.abs(p.due_amount).toFixed(2)}` : `৳ ${p.due_amount.toFixed(2)}`}
+                        <td className="px-4 py-2.5 text-right text-emerald-600">
+                          <div className="font-semibold">৳ {totPaid.toFixed(2)}</div>
+                          {later > 0 && (
+                            <div className="text-[10px] text-blue-600 font-medium">+৳ {later.toFixed(2)} Khata</div>
+                          )}
                         </td>
-                        <td className="px-4 py-2.5 text-right space-x-1">
+                        <td className="px-4 py-2.5 text-right">
+                          <div className={`font-semibold ${billDue > 0 ? 'text-rose-600' : 'text-emerald-600'}`}>
+                            ৳ {billDue.toFixed(2)}
+                          </div>
+                          <span className={`inline-block mt-0.5 px-1.5 py-0.2 rounded-full text-[9.5px] font-bold uppercase ${badgeCls}`}>
+                            {st}
+                          </span>
+                        </td>
+                        <td className={`px-4 py-2.5 text-right font-medium ${acctBal < 0 ? 'text-emerald-600' : 'text-slate-700'}`}>
+                          {acctBal < 0 ? `Adv ৳ ${Math.abs(acctBal).toFixed(2)}` : `৳ ${acctBal.toFixed(2)}`}
+                        </td>
+                        <td className="px-4 py-2.5 text-right space-x-1 whitespace-nowrap">
                           <button
                             type="button"
                             onClick={() =>
@@ -851,10 +894,11 @@ export default function PurchasesPage() {
                           </button>
                         </td>
                       </tr>
-                    ))}
+                      );
+                    })}
                     {pagedHist.length === 0 && (
                       <tr>
-                        <td colSpan={8} className="px-4 py-6 text-center text-slate-400">
+                        <td colSpan={9} className="px-4 py-6 text-center text-slate-400">
                           No purchases recorded yet.
                         </td>
                       </tr>
@@ -954,23 +998,64 @@ export default function PurchasesPage() {
                 </tbody>
               </table>
             </div>
-            <div className="bg-slate-50 rounded-lg p-3 grid grid-cols-2 sm:grid-cols-5 gap-2 text-xs">
+            <div className="bg-slate-50 rounded-lg p-3 grid grid-cols-2 sm:grid-cols-3 gap-2.5 text-xs">
               <div>Subtotal: <span className="font-semibold">৳ {viewMemo.purchase.subtotal.toFixed(2)}</span></div>
               <div>Final Payable: <span className="font-bold text-slate-900">৳ {viewMemo.purchase.final_payable.toFixed(2)}</span></div>
+              <div>Paid at Memo (Day 1): <span className="font-semibold text-blue-700">৳ {viewMemo.purchase.paid_amount.toFixed(2)}</span></div>
+              <div>Later Khata Paid: <span className="font-semibold text-emerald-700">+৳ {Number(viewMemo.purchase.later_paid ?? 0).toFixed(2)}</span></div>
               <div>
-                {Number(viewMemo.purchase.previous_balance || 0) < 0 ? 'Prev Advance: ' : 'Prev Due: '}
-                <span className={`font-semibold ${Number(viewMemo.purchase.previous_balance || 0) < 0 ? 'text-emerald-600' : 'text-amber-700'}`}>
-                  ৳ {Math.abs(Number(viewMemo.purchase.previous_balance || 0)).toFixed(2)}
+                Bill Remaining Due:{' '}
+                <span className={`font-semibold ${Number(viewMemo.purchase.bill_due ?? 0) > 0 ? 'text-rose-600' : 'text-emerald-600'}`}>
+                  ৳ {Number(viewMemo.purchase.bill_due ?? Math.max(0, viewMemo.purchase.final_payable - viewMemo.purchase.paid_amount)).toFixed(2)}
                 </span>
+                {viewMemo.purchase.payment_status && (
+                  <span className={`ml-1.5 px-1.5 py-0.5 rounded-full text-[9.5px] font-bold uppercase ${
+                    viewMemo.purchase.payment_status === 'paid'
+                      ? 'bg-emerald-100 text-emerald-800'
+                      : viewMemo.purchase.payment_status === 'partial'
+                      ? 'bg-amber-100 text-amber-800'
+                      : 'bg-rose-100 text-rose-800'
+                  }`}>
+                    {viewMemo.purchase.payment_status}
+                  </span>
+                )}
               </div>
-              <div>Paid: <span className="font-semibold text-emerald-600">৳ {viewMemo.purchase.paid_amount.toFixed(2)}</span></div>
               <div>
-                {Number(viewMemo.purchase.closing_balance ?? viewMemo.purchase.due_amount) < 0 ? 'Advance: ' : 'Closing Due: '}
-                <span className={`font-semibold ${Number(viewMemo.purchase.closing_balance ?? viewMemo.purchase.due_amount) < 0 ? 'text-emerald-600' : 'text-rose-600'}`}>
+                {Number(viewMemo.purchase.closing_balance ?? viewMemo.purchase.due_amount) < 0 ? 'Account Advance: ' : 'Account Closing Due: '}
+                <span className={`font-semibold ${Number(viewMemo.purchase.closing_balance ?? viewMemo.purchase.due_amount) < 0 ? 'text-emerald-600' : 'text-slate-900'}`}>
                   ৳ {Math.abs(Number(viewMemo.purchase.closing_balance ?? viewMemo.purchase.due_amount)).toFixed(2)}
                 </span>
               </div>
             </div>
+            {(viewMemo.linked_payments?.length ?? 0) > 0 && (
+              <div className="border border-emerald-200 rounded-lg overflow-hidden">
+                <div className="bg-emerald-50 px-3 py-1.5 text-xs font-semibold text-emerald-900 border-b border-emerald-200">
+                  Later Khata Payments Applied to This Memo ({viewMemo.linked_payments!.length})
+                </div>
+                <table className="w-full text-xs text-left">
+                  <thead className="bg-slate-50 border-b border-slate-200 text-slate-600">
+                    <tr>
+                      <th className="px-3 py-1.5">Payment Date</th>
+                      <th className="px-3 py-1.5">Voucher</th>
+                      <th className="px-3 py-1.5">Account</th>
+                      <th className="px-3 py-1.5">Note</th>
+                      <th className="px-3 py-1.5 text-right">Applied (৳)</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 tabular-nums">
+                    {viewMemo.linked_payments!.map((lp) => (
+                      <tr key={lp.allocation_id}>
+                        <td className="px-3 py-1.5 text-slate-600">{lp.paid_at}</td>
+                        <td className="px-3 py-1.5 font-mono font-semibold text-slate-700">PAY-{lp.payment_id}</td>
+                        <td className="px-3 py-1.5 text-slate-600">{lp.account_name}</td>
+                        <td className="px-3 py-1.5 text-slate-500">{lp.note || '—'}</td>
+                        <td className="px-3 py-1.5 text-right font-bold text-emerald-700">+৳ {Number(lp.amount).toFixed(2)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
           </div>
         </div>
       )}

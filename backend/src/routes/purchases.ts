@@ -4,6 +4,12 @@ import { recalculateVariants } from '../lib/inventory';
 import { assertPeriodOpen } from '../lib/journal';
 import { logAudit } from '../lib/audit';
 import { computeAllPartyMemosLedger, getMemoLedgerSnapshot, recalculatePartyLedger } from '../lib/partyLedger';
+import {
+  capAllocationsForMemo,
+  computeMemoAllocationSummary,
+  getLaterPaidTotalsByMemo,
+  getLinkedPaymentsForMemo,
+} from '../lib/paymentAllocations';
 import type { AppVariables, Env } from '../types';
 
 const purchases = new Hono<{ Bindings: Env; Variables: AppVariables }>();
@@ -16,25 +22,40 @@ purchases.get('/', requireRole('admin', 'accounts'), async (c) => {
      LEFT JOIN suppliers s ON s.id = p.supplier_id
      ORDER BY p.id DESC LIMIT 100`
   ).all<Record<string, unknown>>();
-  const ledgerByMemoId = await computeAllPartyMemosLedger(c.env.DB, 'supplier');
+  const [ledgerByMemoId, laterPaidByMemo] = await Promise.all([
+    computeAllPartyMemosLedger(c.env.DB, 'supplier'),
+    getLaterPaidTotalsByMemo(c.env.DB, 'purchase'),
+  ]);
   const items = results.map((r) => {
     const id = Number(r.id);
     const snap = r.supplier_id ? ledgerByMemoId.get(id) : undefined;
+    const bill = Number(r.final_payable || 0);
+    const paid = Number(r.paid_amount || 0);
+    const laterPaid = laterPaidByMemo.get(id) || 0;
+    const alloc = computeMemoAllocationSummary(bill, paid, laterPaid);
     if (snap) {
       return {
         ...r,
         previous_balance: snap.previous_balance,
         total_payable: snap.total_balance,
         closing_balance: snap.closing_balance,
+        paid_at_memo: alloc.paid_at_memo,
+        later_paid: alloc.later_paid,
+        total_paid: alloc.total_paid,
+        bill_due: alloc.bill_due,
+        payment_status: alloc.payment_status,
       };
     }
-    const bill = Number(r.final_payable || 0);
-    const paid = Number(r.paid_amount || 0);
     return {
       ...r,
       previous_balance: 0,
       total_payable: +bill.toFixed(2),
       closing_balance: +(bill - paid).toFixed(2),
+      paid_at_memo: alloc.paid_at_memo,
+      later_paid: alloc.later_paid,
+      total_paid: alloc.total_paid,
+      bill_due: alloc.bill_due,
+      payment_status: alloc.payment_status,
     };
   });
   return c.json({ items });
@@ -78,7 +99,16 @@ purchases.get('/:id', requireRole('admin', 'accounts'), async (c) => {
     .bind(id)
     .all();
 
-  return c.json({ purchase, items });
+  const linkedPayments = await getLinkedPaymentsForMemo(c.env.DB, 'purchase', id);
+  const laterPaid = Math.round(linkedPayments.reduce((s, p) => s + Number(p.amount || 0), 0) * 100) / 100;
+  const alloc = computeMemoAllocationSummary(Number(purchase.final_payable || 0), Number(purchase.paid_amount || 0), laterPaid);
+  purchase.paid_at_memo = alloc.paid_at_memo;
+  purchase.later_paid = alloc.later_paid;
+  purchase.total_paid = alloc.total_paid;
+  purchase.bill_due = alloc.bill_due;
+  purchase.payment_status = alloc.payment_status;
+
+  return c.json({ purchase, items, linked_payments: linkedPayments });
 });
 
 purchases.post('/', requireRole('admin', 'accounts'), async (c) => {
@@ -438,6 +468,8 @@ purchases.put('/:id', requireRole('admin', 'accounts'), async (c) => {
     ...computedLines.map((l) => l.variant_id),
   ];
   const recalc = await recalculateVariants(c.env.DB, affectedVariantIds);
+
+  await capAllocationsForMemo(c.env.DB, 'purchase', id, finalPayable, paidAmount);
 
   const partyRecalc = await recalculatePartyLedger(
     c.env.DB,

@@ -123,6 +123,7 @@ const BACKUP_TABLES_INSERT_ORDER = [
   'stock_batches',
   'stock_moves',
   'party_payments',
+  'payment_allocations',
   'account_transactions',
   'returns',
   'chart_of_accounts',

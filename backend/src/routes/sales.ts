@@ -5,6 +5,12 @@ import { assertPeriodOpen } from '../lib/journal';
 import { logAudit } from '../lib/audit';
 import { getGojPerCoil, resolveLinePricing, toDisplaySaleItem } from '../lib/units';
 import { computeAllPartyMemosLedger, getMemoLedgerSnapshot, getPreviousDueForMemo, recalculatePartyLedger } from '../lib/partyLedger';
+import {
+  capAllocationsForMemo,
+  computeMemoAllocationSummary,
+  getLaterPaidTotalsByMemo,
+  getLinkedPaymentsForMemo,
+} from '../lib/paymentAllocations';
 import type { AppVariables, Env } from '../types';
 
 const sales = new Hono<{ Bindings: Env; Variables: AppVariables }>();
@@ -38,26 +44,41 @@ sales.get('/', async (c) => {
      ORDER BY s.id DESC LIMIT 100`
   ).all<Record<string, unknown>>();
 
-  const ledgerByMemoId = await computeAllPartyMemosLedger(c.env.DB, 'customer');
+  const [ledgerByMemoId, laterPaidByMemo] = await Promise.all([
+    computeAllPartyMemosLedger(c.env.DB, 'customer'),
+    getLaterPaidTotalsByMemo(c.env.DB, 'sale'),
+  ]);
 
   const enriched = results.map((r) => {
     const id = Number(r.id);
     const snap = r.customer_id ? ledgerByMemoId.get(id) : undefined;
+    const net = Number(r.net_total || 0);
+    const paid = Number(r.paid_amount || 0);
+    const laterPaid = laterPaidByMemo.get(id) || 0;
+    const alloc = computeMemoAllocationSummary(net, paid, laterPaid);
     if (snap) {
       return {
         ...r,
         previous_balance: snap.previous_balance,
         total_receivable: snap.total_balance,
         closing_balance: snap.closing_balance,
+        paid_at_memo: alloc.paid_at_memo,
+        later_paid: alloc.later_paid,
+        total_paid: alloc.total_paid,
+        bill_due: alloc.bill_due,
+        payment_status: alloc.payment_status,
       };
     }
-    const net = Number(r.net_total || 0);
-    const paid = Number(r.paid_amount || 0);
     return {
       ...r,
       previous_balance: 0,
       total_receivable: +net.toFixed(2),
       closing_balance: +(net - paid).toFixed(2),
+      paid_at_memo: alloc.paid_at_memo,
+      later_paid: alloc.later_paid,
+      total_paid: alloc.total_paid,
+      bill_due: alloc.bill_due,
+      payment_status: alloc.payment_status,
     };
   });
 
@@ -351,7 +372,16 @@ sales.get('/:id', async (c) => {
       unit_factor: disp.unit_factor,
     };
   });
-  return c.json({ sale, items, goj_per_coil: gojPerCoil });
+  const linkedPayments = await getLinkedPaymentsForMemo(c.env.DB, 'sale', id);
+  const laterPaid = Math.round(linkedPayments.reduce((s, p) => s + Number(p.amount || 0), 0) * 100) / 100;
+  const alloc = computeMemoAllocationSummary(Number(sale.net_total || 0), Number(sale.paid_amount || 0), laterPaid);
+  sale.paid_at_memo = alloc.paid_at_memo;
+  sale.later_paid = alloc.later_paid;
+  sale.total_paid = alloc.total_paid;
+  sale.bill_due = alloc.bill_due;
+  sale.payment_status = alloc.payment_status;
+
+  return c.json({ sale, items, linked_payments: linkedPayments, goj_per_coil: gojPerCoil });
 });
 
 sales.put('/:id', requireRole('admin', 'sales', 'accounts'), async (c) => {
@@ -529,6 +559,8 @@ sales.put('/:id', requireRole('admin', 'sales', 'accounts'), async (c) => {
   )
     .bind(id)
     .run();
+
+  await capAllocationsForMemo(c.env.DB, 'sale', id, netTotal, paidAmount);
 
   const partyRecalc = await recalculatePartyLedger(
     c.env.DB,

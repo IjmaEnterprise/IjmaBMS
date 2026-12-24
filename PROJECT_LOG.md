@@ -247,3 +247,27 @@
   - Live smoke tests passed: `/api/health` (`200 OK`), `/api/accounting/cash-book` auth guard (`401`), live frontend (`200 OK`).
 - **Next Steps:**
   - Pull on Home PC (`git pull --rebase origin main`) to stay in sync.
+
+---
+
+## 2026-12-24 — Bill-by-Bill Payment Allocation (Tally / QuickBooks Standard) Across Khata, Sales & Purchases
+- **Accounting Architecture (Zero Double-Counting, Immutable Day-1 Cash):**
+  - Added `backend/migrations/0010_payment_allocations.sql` (`payment_allocations` table + 3 indexes, applied to both local SQLite and remote production D1 `ijma_bms_db` → `38` tables) and added `payment_allocations` to `BACKUP_TABLES_INSERT_ORDER` in `backend/src/routes/settings.ts`.
+  - Created `backend/src/lib/paymentAllocations.ts` (`computeMemoAllocationSummary`, `autoAllocateFifo`, `validateAllocations`, `getLaterPaidTotalsByMemo`, `getLinkedPaymentsForMemo`, `getAllocationsByPaymentForParty`, `getPartyOpenMemos`, `savePaymentAllocations`, `capAllocationsForMemo`) and unit test suite `backend/test_payment_allocations.ts`.
+  - Original Day-1 `sales.paid_amount` / `purchases.paid_amount` stay untouched so historical Cash Book dates and signed paper memos never break; later Khata payments stay on their true payment date and link to 1 or more open memos via `payment_allocations`.
+- **Backend & Frontend Updates:**
+  - `backend/src/routes/parties.ts`: Enhanced `GET /:type/:id/payments` & `POST /:type/:id/payments` to support explicit multi-memo `allocations[]`, `auto_fifo`, and `On Account`, plus added `POST /:type/:id/payments/:payId/allocate` to retroactively link existing unallocated payments (zero impact on Cash Book or total due).
+  - `backend/src/routes/sales.ts` & `purchases.ts`: Enriched list & detail responses with `paid_at_memo`, `later_paid`, `total_paid`, `bill_due`, `payment_status` (`paid` | `partial` | `unpaid`), and `linked_payments`, plus safe allocation capping on downward memo edits (`PUT /:id`).
+  - `frontend/src/pages/CustomersPage.tsx`: Added 3 ERP allocation mode pills (`Against Specific Memo(s)`, `Auto-Fill Oldest First (FIFO)`, `On Account / Advance`), interactive Open Memos allocation table with `Pay Full` & live allocation summary, bill-by-bill status badges in All Memos, linked memo pills in Payment History, and a 1-click **`Assign Memo` / `Edit Link`** sub-panel for existing payments.
+  - `frontend/src/pages/SalesPage.tsx` & `PurchasesPage.tsx`: History tables now show **Total Paid** (with `+৳X Khata` badge when later Khata payments exist), **Bill Due** with **`PAID` / `PARTIAL` / `UNPAID`** status badges, AND **Account Balance**; View Memo modals now show `Paid at Memo (Day 1)`, `Later Khata Paid`, `Bill Remaining Due`, and a **Later Khata Payments Applied to This Memo** receipt table.
+- **Verification:**
+  - All 7 backend unit test suites (`test_payment_allocations`, `test_cash_book`, `test_party_ledger`, `test_cashflow`, `test_units`, `test_inventory`, `test_journal`): **All passed**.
+  - Real-DB E2E verification on copied live SQLite: confirmed historical Cash Book on memo date unchanged, payment-date Cash Book decreased by exact payment amount (zero double-counting), memo `later_paid` / `linked_payments` synced, and downward-edit allocation cap verified.
+  - `backend` (`tsc --noEmit`) & `frontend` (`tsc -b && vite build`): **0 errors**.
+- **Live Production Deployment:**
+  - **Backend (`ijma-bms-api`)**: `https://ijma-bms-api.ijma.workers.dev` (Version ID: `213fa738-a0fe-4701-87a8-c1f6f68ee962`, Startup: `3 ms`).
+  - **Frontend (`ijma-bms-web`)**: `https://ijma-bms-web.ijma.workers.dev` (Version ID: `0e703d57-5659-418c-b76c-3b877ea66c9c`, bundle `index-DPaUjJ2o.js`).
+  - Live smoke tests passed: `/api/health` (`200 OK`), `/api/parties/supplier/1/payments` auth guard (`401`), live frontend (`200 OK`).
+- **Next Steps:**
+  - Open **Customers / Suppliers → Payments / Advance** on the live app and click **`Assign Memo`** on your existing `৳ 10,000` supplier payment to link it to its purchase memo in 1 click.
+  - Pull on Home PC (`git pull --rebase origin main`) to stay in sync.
