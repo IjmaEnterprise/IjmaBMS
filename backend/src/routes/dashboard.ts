@@ -14,9 +14,7 @@ dashboard.get('/', async (c) => {
   const yestDt = new Date(nowDt);
   yestDt.setDate(yestDt.getDate() - 1);
   const yesterday = yestDt.toISOString().slice(0, 10);
-  const d7 = new Date(nowDt);
-  d7.setDate(d7.getDate() - 6);
-  const chartFrom = (c.req.query('chart_from') || d7.toISOString().slice(0, 10)).slice(0, 10);
+  const chartFrom = (c.req.query('chart_from') || today).slice(0, 10);
   const chartTo = (c.req.query('chart_to') || today).slice(0, 10);
   const monthStart = today.slice(0, 7) + '-01';
   const currentMonth = today.slice(0, 7);

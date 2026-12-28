@@ -15,6 +15,7 @@ import {
   ArrowRight,
   Zap,
   FileText,
+  Calendar,
   CalendarClock,
   RefreshCw,
   CheckCircle2,
@@ -167,13 +168,10 @@ export default function DashboardPage() {
   const mask2 = (n: number, prefix = '৳ ') => (privacyMode ? '৳ •••••' : `${prefix}${fmt2(n)}`);
 
   const todayStr = new Date().toISOString().slice(0, 10);
-  const d7 = new Date();
-  d7.setDate(d7.getDate() - 6);
-  const defaultChartFrom = d7.toISOString().slice(0, 10);
 
   const [stats, setStats] = useState<DashboardStats | null>(() => {
     try {
-      const cached = sessionStorage.getItem('dash_stats_cache_v2');
+      const cached = sessionStorage.getItem('dash_stats_cache_v3');
       if (!cached) return null;
       const parsed = JSON.parse(cached) as DashboardStats;
       return parsed?.today_sales?.date === todayStr ? parsed : null;
@@ -190,7 +188,7 @@ export default function DashboardPage() {
   const [sideTab, setSideTab] = useState<'wallets' | 'dues' | 'low_stock'>('wallets');
   const [dueSide, setDueSide] = useState<'customers' | 'suppliers'>('customers');
   const [tableTab, setTableTab] = useState<'items' | 'memos'>('items');
-  const [rangePreset, setRangePreset] = useState<'7d' | '14d' | 'month' | 'custom'>('7d');
+  const [rangePreset, setRangePreset] = useState<'today' | '7d' | '14d' | 'month' | 'custom'>('today');
   const [hiddenWallets, setHiddenWallets] = useState<number[]>(() => {
     try {
       return JSON.parse(localStorage.getItem('dash_hidden_wallets') || '[]');
@@ -207,16 +205,22 @@ export default function DashboardPage() {
     });
   };
 
-  const [chartFrom, setChartFrom] = useState(defaultChartFrom);
+  const [chartFrom, setChartFrom] = useState(todayStr);
   const [chartTo, setChartTo] = useState(todayStr);
   const [soldDate, setSoldDate] = useState(todayStr);
   const [soldItems, setSoldItems] = useState<SoldItemRow[]>(() => stats?.today_sold_items || []);
   const didInitChartRef = useRef(false);
 
-  const applyRangePreset = (preset: '7d' | '14d' | 'month') => {
+  const applyRangePreset = (preset: 'today' | '7d' | '14d' | 'month' | 'custom') => {
     setRangePreset(preset);
+    if (preset === 'custom') return;
     const now = new Date();
     const to = now.toISOString().slice(0, 10);
+    if (preset === 'today') {
+      setChartFrom(to);
+      setChartTo(to);
+      return;
+    }
     if (preset === 'month') {
       setChartFrom(to.slice(0, 7) + '-01');
       setChartTo(to);
@@ -228,7 +232,7 @@ export default function DashboardPage() {
     setChartTo(to);
   };
 
-  // Single fast request loads ALL dashboard data (KPIs, cash snapshot, wallets, 7D chart, today's sold items, MFS, top products, expenses)
+  // Single fast request loads ALL dashboard data (defaults to Today only for fastest load!)
   const loadStats = useCallback(async (from = chartFrom, to = chartTo) => {
     try {
       const res = await api<DashboardStats>(`/api/dashboard?chart_from=${from}&chart_to=${to}`);
@@ -237,29 +241,31 @@ export default function DashboardPage() {
       if (soldDate === todayStr && res.today_sold_items) {
         setSoldItems(res.today_sold_items);
       }
-      try {
-        sessionStorage.setItem('dash_stats_cache_v2', JSON.stringify(res));
-      } catch {
-        // ignore quota errors
+      if (from === todayStr && to === todayStr) {
+        try {
+          sessionStorage.setItem('dash_stats_cache_v3', JSON.stringify(res));
+        } catch {
+          // ignore quota errors
+        }
       }
     } catch {
       // ignore
     }
   }, [chartFrom, chartTo, soldDate, todayStr]);
 
-  // Initial mount: strictly 1 HTTP request!
+  // Initial mount: strictly 1 HTTP request (Today's date only)!
   useEffect(() => {
-    loadStats(defaultChartFrom, todayStr);
+    loadStats(todayStr, todayStr);
   }, []);
 
-  // Only call ultra-fast /chart when user switches chart range away from initial 7D default
+  // Only call ultra-fast /chart when user switches away from Today
   useEffect(() => {
     if (!canAccounts) return;
     if (!didInitChartRef.current) {
       didInitChartRef.current = true;
       return;
     }
-    if (chartFrom === defaultChartFrom && chartTo === todayStr && stats?.chart_days) {
+    if (chartFrom === todayStr && chartTo === todayStr && stats?.chart_days && stats.chart_days.length <= 1) {
       setChartRows(stats.chart_days);
       return;
     }
@@ -309,7 +315,7 @@ export default function DashboardPage() {
   {
     const start = new Date(chartFrom + 'T00:00:00');
     const end = new Date(chartTo + 'T00:00:00');
-    for (let dt = new Date(start), count = 0; dt <= end && count < 31; dt.setDate(dt.getDate() + 1), count++) {
+    for (let dt = new Date(start), count = 0; dt <= end && count < 93; dt.setDate(dt.getDate() + 1), count++) {
       const key = dt.toISOString().slice(0, 10);
       chartDays.push(dayMap.get(key) || { date: key, sales_total: 0, purchases_total: 0, sales_profit: 0, mfs_profit: 0 });
     }
@@ -376,30 +382,60 @@ export default function DashboardPage() {
           </div>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           {canAccounts && (
-            <div className="inline-flex rounded-xl bg-white border border-[#eceef5] p-1">
-              {(
-                [
-                  { id: '7d', label: '7D' },
-                  { id: '14d', label: '14D' },
-                  { id: 'month', label: 'This Month' },
-                ] as const
-              ).map((p) => (
-                <button
-                  key={p.id}
-                  type="button"
-                  onClick={() => applyRangePreset(p.id)}
-                  className={`px-2.5 py-1 rounded-lg text-xs font-semibold transition-colors ${
-                    rangePreset === p.id
-                      ? 'bg-indigo-500 text-white shadow-xs'
-                      : 'text-slate-500 hover:text-slate-900'
-                  }`}
-                >
-                  {p.label}
-                </button>
-              ))}
-            </div>
+            <>
+              <div className="inline-flex flex-wrap rounded-xl bg-white border border-[#eceef5] p-1">
+                {(
+                  [
+                    { id: 'today', label: 'Today' },
+                    { id: '7d', label: '7D' },
+                    { id: '14d', label: '14D' },
+                    { id: 'month', label: 'This Month' },
+                    { id: 'custom', label: 'Range' },
+                  ] as const
+                ).map((p) => (
+                  <button
+                    key={p.id}
+                    type="button"
+                    onClick={() => applyRangePreset(p.id)}
+                    className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-semibold transition-colors ${
+                      rangePreset === p.id
+                        ? 'bg-indigo-500 text-white shadow-xs'
+                        : 'text-slate-500 hover:text-slate-900'
+                    }`}
+                  >
+                    {p.id === 'custom' && <Calendar className="w-3 h-3" />}
+                    <span>{p.label}</span>
+                  </button>
+                ))}
+              </div>
+              {rangePreset === 'custom' && (
+                <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl bg-white border border-indigo-200 shadow-xs">
+                  <input
+                    type="date"
+                    value={chartFrom}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setChartFrom(val);
+                      if (val > chartTo) setChartTo(val);
+                    }}
+                    className="bg-transparent text-xs font-medium text-slate-700 focus:outline-none"
+                  />
+                  <span className="text-[11px] text-slate-400">to</span>
+                  <input
+                    type="date"
+                    value={chartTo}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setChartTo(val);
+                      if (val < chartFrom) setChartFrom(val);
+                    }}
+                    className="bg-transparent text-xs font-medium text-slate-700 focus:outline-none"
+                  />
+                </div>
+              )}
+            </>
           )}
           <button
             type="button"
@@ -687,27 +723,21 @@ export default function DashboardPage() {
                 </div>
               </div>
 
-              <div className="flex flex-wrap items-center gap-1.5">
-                <input
-                  type="date"
-                  value={chartFrom}
-                  onChange={(e) => {
-                    setChartFrom(e.target.value);
-                    setRangePreset('custom');
-                  }}
-                  className="px-2.5 py-1 rounded-lg bg-[#f8f9fc] border border-[#eceef5] text-[11px] text-slate-600"
-                />
-                <span className="text-[11px] text-slate-400">to</span>
-                <input
-                  type="date"
-                  value={chartTo}
-                  onChange={(e) => {
-                    setChartTo(e.target.value);
-                    setRangePreset('custom');
-                  }}
-                  className="px-2.5 py-1 rounded-lg bg-[#f8f9fc] border border-[#eceef5] text-[11px] text-slate-600"
-                />
-              </div>
+              <button
+                type="button"
+                onClick={() => setRangePreset('custom')}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#f8f9fc] hover:bg-indigo-50 border border-[#eceef5] hover:border-indigo-200 text-[11px] font-semibold text-slate-600 hover:text-indigo-600 transition-colors tabular-nums"
+                title="Click to select custom date range"
+              >
+                <Calendar className="w-3.5 h-3.5 text-indigo-500" />
+                <span>
+                  {chartFrom === chartTo
+                    ? chartFrom === todayStr
+                      ? `Today · ${chartFrom}`
+                      : chartFrom
+                    : `${chartFrom} → ${chartTo}`}
+                </span>
+              </button>
             </div>
 
             <div className="flex flex-wrap items-center gap-1.5">
@@ -738,7 +768,77 @@ export default function DashboardPage() {
 
             {chartDays.length === 0 ? (
               <div className="h-48 flex items-center justify-center text-xs text-slate-400">No data yet.</div>
-            ) : (() => {
+            ) : chartDays.length === 1 ? (() => {
+              const d = chartDays[0];
+              const dayProfit = (d.sales_profit || 0) + (d.mfs_profit || 0);
+              const bars = [
+                {
+                  key: 'sales' as const,
+                  label: 'Sales Revenue',
+                  val: d.sales_total,
+                  display: `৳ ${fmt2(d.sales_total)}`,
+                  grad: 'from-indigo-500 to-indigo-400',
+                  dot: 'bg-indigo-500',
+                  text: 'text-indigo-600',
+                },
+                {
+                  key: 'purchases' as const,
+                  label: 'Purchases',
+                  val: d.purchases_total,
+                  display: `৳ ${fmt2(d.purchases_total)}`,
+                  grad: 'from-violet-500 to-violet-400',
+                  dot: 'bg-violet-400',
+                  text: 'text-violet-600',
+                },
+                {
+                  key: 'profit' as const,
+                  label: 'Total Profit (Sales + MFS)',
+                  val: Math.max(0, dayProfit),
+                  display: mask2(Math.abs(dayProfit), dayProfit >= 0 ? '+৳ ' : '−৳ '),
+                  grad: 'from-emerald-500 to-teal-400',
+                  dot: 'bg-emerald-500',
+                  text: 'text-emerald-600',
+                },
+              ].filter((b) => showSeries[b.key]);
+              const peak = Math.max(1, ...bars.map((b) => b.val));
+
+              return (
+                <div className="flex flex-col justify-between min-h-[192px] py-1 space-y-3">
+                  <div className="space-y-3">
+                    {bars.map((b) => {
+                      const pct = b.val > 0 ? Math.max(6, Math.round((b.val / peak) * 100)) : 0;
+                      return (
+                        <div key={b.key} className="space-y-1.5">
+                          <div className="flex items-center justify-between text-xs tabular-nums">
+                            <span className="inline-flex items-center gap-2 font-semibold text-slate-700">
+                              <span className={`w-2 h-2 rounded-full ${b.dot}`} />
+                              {b.label}
+                            </span>
+                            <span className={`font-bold ${b.text}`}>{b.display}</span>
+                          </div>
+                          <div className="h-3 w-full rounded-full bg-[#f4f5fb] overflow-hidden">
+                            <div
+                              className={`h-full rounded-full bg-gradient-to-r ${b.grad} transition-all duration-500`}
+                              style={{ width: `${pct}%` }}
+                            />
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[#f1f3f9] text-[11px] text-slate-400">
+                    <span>Showing {d.date === todayStr ? "today's" : d.date} summary</span>
+                    <button
+                      type="button"
+                      onClick={() => applyRangePreset('7d')}
+                      className="text-indigo-600 font-semibold hover:underline"
+                    >
+                      View 7D trend →
+                    </button>
+                  </div>
+                </div>
+              );
+            })() : (() => {
               const W = 560, H = 180, PAD_X = 16, PAD_Y = 18;
               const pts = (vals: number[]) => {
                 const n = vals.length;
