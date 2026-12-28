@@ -11,6 +11,9 @@ import {
   AlertTriangle,
   XCircle,
   Wallet,
+  ChevronDown,
+  FolderCog,
+  X,
 } from 'lucide-react';
 import { api } from '../api';
 import { useAuth } from '../AuthContext';
@@ -56,6 +59,9 @@ interface StockMove {
   display_unit_cost?: number;
 }
 
+const inputCls =
+  'w-full px-3 py-2 rounded-xl bg-[#f8f9fc] border border-[#eceef5] text-sm text-slate-800 placeholder:text-slate-400 focus:outline-none focus:bg-white focus:border-indigo-400 focus:ring-2 focus:ring-indigo-500/15 transition';
+
 export default function ProductsPage() {
   const { t } = useTranslation();
   const { user } = useAuth();
@@ -68,12 +74,13 @@ export default function ProductsPage() {
   const [statusFilter, setStatusFilter] = useState<'all' | 'in' | 'low' | 'out'>('all');
   const [sortBy, setSortBy] = useState<'name' | 'stock_asc' | 'stock_desc'>('name');
   const [page, setPage] = useState(1);
-  const [perPage, setPerPage] = useState(10);
+  const [perPage, setPerPage] = useState(15);
 
   const [mainCats, setMainCats] = useState<Option[]>([]);
   const [subCats, setSubCats] = useState<Option[]>([]);
   const [brands, setBrands] = useState<Option[]>([]);
   const [showManageModal, setShowManageModal] = useState(false);
+  const [showCsvMenu, setShowCsvMenu] = useState(false);
   const [newBrandName, setNewBrandName] = useState('');
   const [newCatName, setNewCatName] = useState('');
   const renameFileRef = useRef<HTMLInputElement | null>(null);
@@ -268,6 +275,81 @@ export default function ProductsPage() {
     load();
   };
 
+  const downloadRenameCsv = async () => {
+    const res = await api<{ rows: Record<string, unknown>[] }>('/api/catalog/export-rename-csv');
+    const cols = ['variant_id', 'product_id', 'brand_id', 'sub_category_id', 'company_name', 'category_name', 'product_name', 'product_name_bn', 'variant_name', 'variant_name_bn', 'unit', 'sku'];
+    const esc = (v: unknown) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+    const csv = '\uFEFF' + [cols.join(','), ...res.rows.map((r) => cols.map((c) => esc(r[c])).join(','))].join('\n');
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = `catalog-rename-${new Date().toISOString().slice(0, 10)}.csv`;
+    a.click();
+  };
+
+  const handleRenameCsvUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    const text = (await file.text()).replace(/^\uFEFF/, '');
+    const parseLine = (line: string) => {
+      const out: string[] = [];
+      let cur = '', inQ = false;
+      for (let i = 0; i < line.length; i++) {
+        const ch = line[i];
+        if (ch === '"') {
+          if (inQ && line[i + 1] === '"') { cur += '"'; i++; }
+          else inQ = !inQ;
+        } else if (ch === ',' && !inQ) { out.push(cur); cur = ''; }
+        else cur += ch;
+      }
+      out.push(cur);
+      return out;
+    };
+    const lines = text.split(/\r?\n/).filter((l) => l.trim());
+    if (lines.length < 2) return alert('CSV is empty');
+    const headers = parseLine(lines[0]).map((h) => h.trim());
+    const rows = lines.slice(1).map((l) => {
+      const vals = parseLine(l);
+      const obj: Record<string, unknown> = {};
+      headers.forEach((h, i) => { obj[h] = vals[i] ?? ''; });
+      return {
+        variant_id: Number(obj.variant_id),
+        product_id: Number(obj.product_id),
+        brand_id: obj.brand_id ? Number(obj.brand_id) : null,
+        sub_category_id: obj.sub_category_id ? Number(obj.sub_category_id) : null,
+        company_name: String(obj.company_name || ''),
+        category_name: String(obj.category_name || ''),
+        product_name: String(obj.product_name || ''),
+        product_name_bn: String(obj.product_name_bn || ''),
+        variant_name: String(obj.variant_name || ''),
+        variant_name_bn: String(obj.variant_name_bn || ''),
+        unit: String(obj.unit || 'Pcs'),
+        sku: String(obj.sku || ''),
+      };
+    });
+    const res = await api<{ needs_confirm?: boolean; duplicate_companies?: string[]; duplicate_categories?: string[]; updated_variants?: number }>('/api/catalog/import-rename-csv', {
+      method: 'POST',
+      body: JSON.stringify({ rows }),
+    });
+    if (res.needs_confirm) {
+      const msg = [
+        res.duplicate_companies?.length ? `Duplicate Companies: ${res.duplicate_companies.join(', ')}` : '',
+        res.duplicate_categories?.length ? `Duplicate Categories: ${res.duplicate_categories.join(', ')}` : '',
+        '\nClick OK to MERGE duplicates into one, or Cancel to update by ID only.',
+      ].filter(Boolean).join('\n');
+      const merge = confirm(msg);
+      const res2 = await api<{ updated_variants?: number }>('/api/catalog/import-rename-csv', {
+        method: 'POST',
+        body: JSON.stringify({ rows, merge_duplicates: merge }),
+      });
+      setImportMsg(`Updated ${res2.updated_variants ?? 0} variants!`);
+    } else {
+      setImportMsg(`Updated ${res.updated_variants ?? 0} variants!`);
+    }
+    load();
+  };
+
   const lowCount = variants.filter((v) => v.stock_qty > 0 && v.stock_qty <= v.reorder_qty).length;
   const outCount = variants.filter((v) => v.stock_qty <= 0).length;
   const totalValue = variants.reduce((s, v) => s + Math.max(0, v.stock_qty) * (v.cost_wac || 0), 0);
@@ -297,203 +379,185 @@ export default function ProductsPage() {
 
   return (
     <div className="space-y-5">
-      <div>
-        <h1 className="text-2xl font-bold text-slate-900">{t('products')}</h1>
-        <p className="text-sm text-slate-500">Manage your product list, stock and pricing</p>
-      </div>
+      {/* Header + Clean Actions */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h1 className="text-lg font-extrabold tracking-tight text-slate-900">{t('products')}</h1>
+          <p className="text-xs text-slate-400 mt-0.5">Manage catalog, stock levels, pricing &amp; categories</p>
+        </div>
 
-      {/* 4 KPI Cards */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-        <div className="bg-white rounded-xl border border-slate-200 p-4 flex items-center gap-3.5">
-          <div className="p-2.5 rounded-lg bg-blue-50 text-blue-600"><Package className="w-5 h-5" /></div>
-          <div>
-            <div className="text-xs text-slate-500">Total Products</div>
-            <div className="text-xl font-bold text-slate-900">{variants.length}</div>
-          </div>
-        </div>
-        <div className="bg-white rounded-xl border border-slate-200 p-4 flex items-center gap-3.5">
-          <div className="p-2.5 rounded-lg bg-amber-50 text-amber-600"><AlertTriangle className="w-5 h-5" /></div>
-          <div>
-            <div className="text-xs text-slate-500">Low Stock</div>
-            <div className="text-xl font-bold text-amber-600">{lowCount}</div>
-          </div>
-        </div>
-        <div className="bg-white rounded-xl border border-slate-200 p-4 flex items-center gap-3.5">
-          <div className="p-2.5 rounded-lg bg-rose-50 text-rose-600"><XCircle className="w-5 h-5" /></div>
-          <div>
-            <div className="text-xs text-slate-500">Out of Stock</div>
-            <div className="text-xl font-bold text-rose-600">{outCount}</div>
-          </div>
-        </div>
-        <div className="bg-white rounded-xl border border-slate-200 p-4 flex items-center gap-3.5">
-          <div className="p-2.5 rounded-lg bg-purple-50 text-purple-600"><Wallet className="w-5 h-5" /></div>
-          <div>
-            <div className="text-xs text-slate-500">Stock Value</div>
-            <div className="text-xl font-bold text-purple-700">৳ {totalValue.toLocaleString()}</div>
-          </div>
-        </div>
-      </div>
-
-      {/* Action Bar */}
-      {isAdmin && (
-        <div className="flex flex-wrap items-center gap-2">
-          <button
-            onClick={() => setShowAdd(!showAdd)}
-            className="flex items-center gap-1.5 px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-700 text-white font-semibold text-sm"
-          >
-            <Plus className="w-4 h-4" /> Add New Product
-          </button>
-          <button
-            onClick={() => fileRef.current?.click()}
-            className="flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-300 bg-white text-sm font-medium text-slate-700 hover:bg-slate-50"
-          >
-            <Upload className="w-4 h-4" /> Import CSV
-          </button>
-          <button
-            onClick={exportCsv}
-            className="flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-300 bg-white text-sm font-medium text-slate-700 hover:bg-slate-50"
-          >
-            <Download className="w-4 h-4" /> Export CSV
-          </button>
-          <button
-            onClick={downloadSampleCsv}
-            className="flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-300 bg-white text-sm font-medium text-slate-700 hover:bg-slate-50"
-          >
-            <Download className="w-4 h-4" /> Download Template
-          </button>
-          <button
-            type="button"
-            onClick={() => setShowManageModal(true)}
-            className="px-3 py-2 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-sm font-medium text-slate-700"
-          >
-            Manage Companies &amp; Categories
-          </button>
-          <button
-            type="button"
-            onClick={async () => {
-              const res = await api<{ rows: Record<string, unknown>[] }>('/api/catalog/export-rename-csv');
-              const cols = ['variant_id', 'product_id', 'brand_id', 'sub_category_id', 'company_name', 'category_name', 'product_name', 'product_name_bn', 'variant_name', 'variant_name_bn', 'unit', 'sku'];
-              const esc = (v: unknown) => `"${String(v ?? '').replace(/"/g, '""')}"`;
-              const csv = '\uFEFF' + [cols.join(','), ...res.rows.map((r) => cols.map((c) => esc(r[c])).join(','))].join('\n');
-              const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
-              const a = document.createElement('a');
-              a.href = URL.createObjectURL(blob);
-              a.download = `catalog-rename-${new Date().toISOString().slice(0, 10)}.csv`;
-              a.click();
-            }}
-            className="px-3 py-2 rounded-lg border border-blue-300 bg-blue-50 hover:bg-blue-100 text-sm font-medium text-blue-700"
-          >
-            Download Rename CSV
-          </button>
-          <button
-            type="button"
-            onClick={() => renameFileRef.current?.click()}
-            className="px-3 py-2 rounded-lg border border-emerald-300 bg-emerald-50 hover:bg-emerald-100 text-sm font-medium text-emerald-700"
-          >
-            Upload Rename CSV
-          </button>
-          <input
-            ref={renameFileRef}
-            type="file"
-            accept=".csv"
-            className="hidden"
-            onChange={async (e) => {
-              const file = e.target.files?.[0];
-              e.target.value = '';
-              if (!file) return;
-              const text = (await file.text()).replace(/^\uFEFF/, '');
-              const parseLine = (line: string) => {
-                const out: string[] = [];
-                let cur = '', inQ = false;
-                for (let i = 0; i < line.length; i++) {
-                  const ch = line[i];
-                  if (ch === '"') {
-                    if (inQ && line[i + 1] === '"') { cur += '"'; i++; }
-                    else inQ = !inQ;
-                  } else if (ch === ',' && !inQ) { out.push(cur); cur = ''; }
-                  else cur += ch;
-                }
-                out.push(cur);
-                return out;
-              };
-              const lines = text.split(/\r?\n/).filter((l) => l.trim());
-              if (lines.length < 2) return alert('CSV is empty');
-              const headers = parseLine(lines[0]).map((h) => h.trim());
-              const rows = lines.slice(1).map((l) => {
-                const vals = parseLine(l);
-                const obj: Record<string, unknown> = {};
-                headers.forEach((h, i) => { obj[h] = vals[i] ?? ''; });
-                return {
-                  variant_id: Number(obj.variant_id),
-                  product_id: Number(obj.product_id),
-                  brand_id: obj.brand_id ? Number(obj.brand_id) : null,
-                  sub_category_id: obj.sub_category_id ? Number(obj.sub_category_id) : null,
-                  company_name: String(obj.company_name || ''),
-                  category_name: String(obj.category_name || ''),
-                  product_name: String(obj.product_name || ''),
-                  product_name_bn: String(obj.product_name_bn || ''),
-                  variant_name: String(obj.variant_name || ''),
-                  variant_name_bn: String(obj.variant_name_bn || ''),
-                  unit: String(obj.unit || 'Pcs'),
-                  sku: String(obj.sku || ''),
-                };
-              });
-              const res = await api<{ needs_confirm?: boolean; duplicate_companies?: string[]; duplicate_categories?: string[]; updated_variants?: number }>('/api/catalog/import-rename-csv', {
-                method: 'POST',
-                body: JSON.stringify({ rows }),
-              });
-              if (res.needs_confirm) {
-                const msg = [
-                  res.duplicate_companies?.length ? `Duplicate Companies: ${res.duplicate_companies.join(', ')}` : '',
-                  res.duplicate_categories?.length ? `Duplicate Categories: ${res.duplicate_categories.join(', ')}` : '',
-                  '\nClick OK to MERGE duplicates into one, or Cancel to update by ID only.',
-                ].filter(Boolean).join('\n');
-                const merge = confirm(msg);
-                const res2 = await api<{ updated_variants?: number }>('/api/catalog/import-rename-csv', {
-                  method: 'POST',
-                  body: JSON.stringify({ rows, merge_duplicates: merge }),
-                });
-                setImportMsg(`Updated ${res2.updated_variants ?? 0} variants!`);
-              } else {
-                setImportMsg(`Updated ${res.updated_variants ?? 0} variants!`);
-              }
-              load();
-            }}
-          />
-          {mainCats.length === 0 && (
+        {isAdmin && (
+          <div className="flex flex-wrap items-center gap-2">
             <button
-              onClick={quickSetupDefaults}
-              className="px-3 py-2 rounded-lg border border-amber-300 bg-amber-50 text-sm font-medium text-amber-800"
+              type="button"
+              onClick={() => setShowAdd(!showAdd)}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-indigo-500 hover:bg-indigo-600 text-white text-xs font-semibold shadow-sm shadow-indigo-500/20 transition"
             >
-              + Seed Sample Category/Brand
+              <Plus className="w-3.5 h-3.5" /> Add Product
             </button>
-          )}
-          <input ref={fileRef} type="file" accept=".csv" className="hidden" onChange={handleCsvUpload} />
+            <button
+              type="button"
+              onClick={() => setShowManageModal(true)}
+              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-white hover:bg-slate-50 border border-[#eceef5] text-xs font-semibold text-slate-600 transition"
+            >
+              <FolderCog className="w-3.5 h-3.5 text-slate-400" /> Companies &amp; Categories
+            </button>
+
+            <div className="relative">
+              <button
+                type="button"
+                onClick={() => setShowCsvMenu((p) => !p)}
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-white hover:bg-slate-50 border border-[#eceef5] text-xs font-semibold text-slate-600 transition"
+              >
+                <Download className="w-3.5 h-3.5 text-slate-400" />
+                <span>CSV Tools</span>
+                <ChevronDown className="w-3.5 h-3.5 text-slate-400" />
+              </button>
+              {showCsvMenu && (
+                <div
+                  className="absolute right-0 mt-1.5 w-52 bg-white rounded-2xl border border-[#eef0f6] shadow-xl py-1.5 z-30 text-xs"
+                  onMouseLeave={() => setShowCsvMenu(false)}
+                >
+                  <button
+                    type="button"
+                    onClick={() => { setShowCsvMenu(false); fileRef.current?.click(); }}
+                    className="w-full px-3.5 py-2 text-left hover:bg-[#f8f9fc] flex items-center gap-2 text-slate-700 font-medium"
+                  >
+                    <Upload className="w-3.5 h-3.5 text-indigo-500" /> Import Products CSV
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => { setShowCsvMenu(false); exportCsv(); }}
+                    className="w-full px-3.5 py-2 text-left hover:bg-[#f8f9fc] flex items-center gap-2 text-slate-700 font-medium"
+                  >
+                    <Download className="w-3.5 h-3.5 text-emerald-500" /> Export Products CSV
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => { setShowCsvMenu(false); downloadSampleCsv(); }}
+                    className="w-full px-3.5 py-2 text-left hover:bg-[#f8f9fc] flex items-center gap-2 text-slate-700 font-medium"
+                  >
+                    <Download className="w-3.5 h-3.5 text-slate-400" /> Download Template
+                  </button>
+                  <div className="my-1 border-t border-[#f1f3f9]" />
+                  <button
+                    type="button"
+                    onClick={() => { setShowCsvMenu(false); downloadRenameCsv(); }}
+                    className="w-full px-3.5 py-2 text-left hover:bg-[#f8f9fc] flex items-center gap-2 text-indigo-600 font-medium"
+                  >
+                    <Download className="w-3.5 h-3.5" /> Download Rename CSV
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => { setShowCsvMenu(false); renameFileRef.current?.click(); }}
+                    className="w-full px-3.5 py-2 text-left hover:bg-[#f8f9fc] flex items-center gap-2 text-emerald-600 font-medium"
+                  >
+                    <Upload className="w-3.5 h-3.5" /> Upload Rename CSV
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {mainCats.length === 0 && (
+              <button
+                type="button"
+                onClick={quickSetupDefaults}
+                className="px-3 py-2 rounded-xl border border-amber-200 bg-amber-50 text-xs font-semibold text-amber-800"
+              >
+                + Seed Sample Category
+              </button>
+            )}
+            <input ref={fileRef} type="file" accept=".csv" className="hidden" onChange={handleCsvUpload} />
+            <input ref={renameFileRef} type="file" accept=".csv" className="hidden" onChange={handleRenameCsvUpload} />
+          </div>
+        )}
+      </div>
+
+      {/* 4 Clickable KPI Cards */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+        <button
+          type="button"
+          onClick={() => { setStatusFilter('all'); setPage(1); }}
+          className={`text-left bg-white rounded-2xl border p-5 flex items-center gap-3.5 transition-all shadow-[0_2px_10px_rgba(15,23,42,0.025)] ${
+            statusFilter === 'all' ? 'border-indigo-300 ring-2 ring-indigo-500/10' : 'border-[#eef0f6] hover:border-indigo-200'
+          }`}
+        >
+          <div className="w-10 h-10 rounded-full bg-indigo-50 text-indigo-600 flex items-center justify-center shrink-0">
+            <Package className="w-4 h-4" />
+          </div>
+          <div>
+            <div className="text-xs font-medium text-slate-400">Total Products</div>
+            <div className="text-2xl font-extrabold text-slate-900 tabular-nums mt-0.5">{variants.length}</div>
+          </div>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => { setStatusFilter('low'); setPage(1); }}
+          className={`text-left bg-white rounded-2xl border p-5 flex items-center gap-3.5 transition-all shadow-[0_2px_10px_rgba(15,23,42,0.025)] ${
+            statusFilter === 'low' ? 'border-amber-300 ring-2 ring-amber-500/10' : 'border-[#eef0f6] hover:border-amber-200'
+          }`}
+        >
+          <div className="w-10 h-10 rounded-full bg-amber-50 text-amber-600 flex items-center justify-center shrink-0">
+            <AlertTriangle className="w-4 h-4" />
+          </div>
+          <div>
+            <div className="text-xs font-medium text-slate-400">Low Stock</div>
+            <div className="text-2xl font-extrabold text-amber-600 tabular-nums mt-0.5">{lowCount}</div>
+          </div>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => { setStatusFilter('out'); setPage(1); }}
+          className={`text-left bg-white rounded-2xl border p-5 flex items-center gap-3.5 transition-all shadow-[0_2px_10px_rgba(15,23,42,0.025)] ${
+            statusFilter === 'out' ? 'border-rose-300 ring-2 ring-rose-500/10' : 'border-[#eef0f6] hover:border-rose-200'
+          }`}
+        >
+          <div className="w-10 h-10 rounded-full bg-rose-50 text-rose-600 flex items-center justify-center shrink-0">
+            <XCircle className="w-4 h-4" />
+          </div>
+          <div>
+            <div className="text-xs font-medium text-slate-400">Out of Stock</div>
+            <div className="text-2xl font-extrabold text-rose-600 tabular-nums mt-0.5">{outCount}</div>
+          </div>
+        </button>
+
+        <div className="bg-white rounded-2xl border border-[#eef0f6] shadow-[0_2px_10px_rgba(15,23,42,0.025)] p-5 flex items-center gap-3.5">
+          <div className="w-10 h-10 rounded-full bg-violet-50 text-violet-600 flex items-center justify-center shrink-0">
+            <Wallet className="w-4 h-4" />
+          </div>
+          <div>
+            <div className="text-xs font-medium text-slate-400">Stock Value</div>
+            <div className="text-2xl font-extrabold text-slate-900 tabular-nums mt-0.5">
+              ৳ {Math.round(totalValue).toLocaleString()}
+            </div>
+          </div>
         </div>
-      )}
+      </div>
 
       {importMsg && (
-        <div className="p-3 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-700 text-sm font-medium">
+        <div className="p-3.5 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-700 text-xs font-semibold">
           {importMsg}
         </div>
       )}
 
       {/* Filter Bar */}
-      <div className="bg-white rounded-xl border border-slate-200 p-3 flex flex-wrap items-center gap-3">
+      <div className="bg-white rounded-2xl border border-[#eef0f6] shadow-[0_2px_10px_rgba(15,23,42,0.025)] p-3.5 flex flex-wrap items-center gap-2.5">
         <div className="relative flex-1 min-w-[200px]">
           <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
           <input
             type="text"
             placeholder="Search product name, variant, SKU..."
             value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            className="w-full pl-9 pr-3 py-2 rounded-lg border border-slate-200 text-sm"
+            onChange={(e) => { setSearch(e.target.value); setPage(1); }}
+            className="w-full pl-9 pr-3 py-2 rounded-xl bg-[#f8f9fc] border border-[#eceef5] text-xs font-medium text-slate-700 placeholder:text-slate-400 focus:outline-none focus:bg-white focus:border-indigo-400"
           />
         </div>
         <select
           value={catFilter}
-          onChange={(e) => setCatFilter(e.target.value)}
-          className="px-3 py-2 rounded-lg border border-slate-200 text-sm"
+          onChange={(e) => { setCatFilter(e.target.value); setPage(1); }}
+          className="px-3 py-2 rounded-xl bg-[#f8f9fc] border border-[#eceef5] text-xs font-medium text-slate-700"
         >
           <option value="">All Categories</option>
           {subCats.map((s) => (
@@ -502,8 +566,8 @@ export default function ProductsPage() {
         </select>
         <select
           value={statusFilter}
-          onChange={(e) => setStatusFilter(e.target.value as 'all' | 'in' | 'low' | 'out')}
-          className="px-3 py-2 rounded-lg border border-slate-200 text-sm"
+          onChange={(e) => { setStatusFilter(e.target.value as 'all' | 'in' | 'low' | 'out'); setPage(1); }}
+          className="px-3 py-2 rounded-xl bg-[#f8f9fc] border border-[#eceef5] text-xs font-medium text-slate-700"
         >
           <option value="all">All Statuses</option>
           <option value="in">In Stock</option>
@@ -513,144 +577,96 @@ export default function ProductsPage() {
         <select
           value={sortBy}
           onChange={(e) => setSortBy(e.target.value as 'name' | 'stock_asc' | 'stock_desc')}
-          className="px-3 py-2 rounded-lg border border-slate-200 text-sm"
+          className="px-3 py-2 rounded-xl bg-[#f8f9fc] border border-[#eceef5] text-xs font-medium text-slate-700"
         >
           <option value="name">Name (A - Z)</option>
           <option value="stock_asc">Stock (Low - High)</option>
           <option value="stock_desc">Stock (High - Low)</option>
         </select>
-        <button
-          onClick={() => {
-            setSearch('');
-            setCatFilter('');
-            setStatusFilter('all');
-          }}
-          className="px-3 py-2 rounded-lg border border-slate-200 text-sm text-slate-600 hover:bg-slate-50"
-        >
-          Clear
-        </button>
+        {(search || catFilter || statusFilter !== 'all') && (
+          <button
+            type="button"
+            onClick={() => {
+              setSearch('');
+              setCatFilter('');
+              setStatusFilter('all');
+              setPage(1);
+            }}
+            className="px-3 py-2 rounded-xl bg-[#f4f5fb] hover:bg-indigo-50 text-xs font-semibold text-indigo-600 transition"
+          >
+            Reset
+          </button>
+        )}
       </div>
 
       {/* Add Product Form */}
       {showAdd && isAdmin && (
-        <form onSubmit={handleCreate} className="bg-white rounded-xl border border-slate-200 p-5 grid grid-cols-1 sm:grid-cols-3 gap-4">
-          <div>
-            <label className="block text-xs font-medium text-slate-600 mb-1">Product Name *</label>
-            <input
-              type="text"
-              required
-              placeholder="e.g. LED Bulb"
-              value={form.name_en}
-              onChange={(e) => setForm({ ...form, name_en: e.target.value })}
-              className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm"
-            />
+        <form
+          onSubmit={handleCreate}
+          className="bg-white rounded-2xl border border-indigo-200 shadow-[0_4px_20px_rgba(99,102,241,0.06)] p-5 grid grid-cols-1 sm:grid-cols-3 gap-4"
+        >
+          <div className="sm:col-span-3 flex items-center justify-between border-b border-[#f1f3f9] pb-2.5">
+            <h3 className="text-sm font-bold text-slate-900">New Product</h3>
+            <button type="button" onClick={() => setShowAdd(false)} className="p-1 rounded-lg text-slate-400 hover:bg-slate-100">
+              <X className="w-4 h-4" />
+            </button>
           </div>
           <div>
-            <label className="block text-xs font-medium text-slate-600 mb-1">Company / Brand</label>
-            <select
-              value={form.brand_id}
-              onChange={(e) => setForm({ ...form, brand_id: e.target.value })}
-              className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm"
-            >
+            <label className="block text-[11px] font-semibold text-slate-500 mb-1">Product Name *</label>
+            <input type="text" required placeholder="e.g. LED Bulb" value={form.name_en} onChange={(e) => setForm({ ...form, name_en: e.target.value })} className={inputCls} />
+          </div>
+          <div>
+            <label className="block text-[11px] font-semibold text-slate-500 mb-1">Company / Brand</label>
+            <select value={form.brand_id} onChange={(e) => setForm({ ...form, brand_id: e.target.value })} className={inputCls}>
               <option value="">Select Company / Brand</option>
-              {brands.map((b) => (
-                <option key={b.id} value={b.id}>{b.name_en}</option>
-              ))}
+              {brands.map((b) => <option key={b.id} value={b.id}>{b.name_en}</option>)}
             </select>
           </div>
           <div>
-            <label className="block text-xs font-medium text-slate-600 mb-1">Type / Category *</label>
-            <select
-              required
-              value={form.sub_category_id}
-              onChange={(e) => setForm({ ...form, sub_category_id: e.target.value })}
-              className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm"
-            >
+            <label className="block text-[11px] font-semibold text-slate-500 mb-1">Type / Category *</label>
+            <select required value={form.sub_category_id} onChange={(e) => setForm({ ...form, sub_category_id: e.target.value })} className={inputCls}>
               <option value="">Select Type (e.g. Lighting, Accessories)</option>
-              {subCats.map((s) => (
-                <option key={s.id} value={s.id}>{s.name_en}</option>
-              ))}
+              {subCats.map((s) => <option key={s.id} value={s.id}>{s.name_en}</option>)}
             </select>
           </div>
           <div>
-            <label className="block text-xs font-medium text-slate-600 mb-1">Variant *</label>
-            <input
-              type="text"
-              required
-              placeholder="e.g. 7W, 12W"
-              value={form.variant_en}
-              onChange={(e) => setForm({ ...form, variant_en: e.target.value })}
-              className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm"
-            />
+            <label className="block text-[11px] font-semibold text-slate-500 mb-1">Variant *</label>
+            <input type="text" required placeholder="e.g. 7W, 12W" value={form.variant_en} onChange={(e) => setForm({ ...form, variant_en: e.target.value })} className={inputCls} />
           </div>
           <div>
-            <label className="block text-xs font-medium text-slate-600 mb-1">Discount Group</label>
-            <select
-              value={form.discount_group_id}
-              onChange={(e) => setForm({ ...form, discount_group_id: e.target.value })}
-              className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm"
-            >
+            <label className="block text-[11px] font-semibold text-slate-500 mb-1">Discount Group</label>
+            <select value={form.discount_group_id} onChange={(e) => setForm({ ...form, discount_group_id: e.target.value })} className={inputCls}>
               <option value="">None</option>
-              {groups.map((g) => (
-                <option key={g.id} value={g.id}>{g.name} ({g.percent}%)</option>
-              ))}
+              {groups.map((g) => <option key={g.id} value={g.id}>{g.name} ({g.percent}%)</option>)}
             </select>
           </div>
           <div>
-            <label className="block text-xs font-medium text-slate-600 mb-1">SKU / Code</label>
-            <input
-              type="text"
-              placeholder="e.g. LED-7W"
-              value={form.sku}
-              onChange={(e) => setForm({ ...form, sku: e.target.value })}
-              className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm"
-            />
+            <label className="block text-[11px] font-semibold text-slate-500 mb-1">SKU / Code</label>
+            <input type="text" placeholder="e.g. LED-7W" value={form.sku} onChange={(e) => setForm({ ...form, sku: e.target.value })} className={inputCls} />
           </div>
           <div>
-            <label className="block text-xs font-medium text-slate-600 mb-1">Opening Cost / Purchase Price (৳)</label>
-            <input
-              type="number"
-              step="0.01"
-              value={form.cost_wac}
-              onChange={(e) => setForm({ ...form, cost_wac: e.target.value })}
-              className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm"
-            />
+            <label className="block text-[11px] font-semibold text-slate-500 mb-1">Opening Cost (৳)</label>
+            <input type="number" step="0.01" value={form.cost_wac} onChange={(e) => setForm({ ...form, cost_wac: e.target.value })} className={inputCls} />
           </div>
           <div>
-            <label className="block text-xs font-medium text-slate-600 mb-1">Sale Price (৳)</label>
-            <input
-              type="number"
-              step="0.01"
-              value={form.sale_price}
-              onChange={(e) => setForm({ ...form, sale_price: e.target.value })}
-              className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm"
-            />
+            <label className="block text-[11px] font-semibold text-slate-500 mb-1">Sale Price (৳)</label>
+            <input type="number" step="0.01" value={form.sale_price} onChange={(e) => setForm({ ...form, sale_price: e.target.value })} className={inputCls} />
           </div>
-          <div>
-            <label className="block text-xs font-medium text-slate-600 mb-1">Opening Stock Qty</label>
-            <input
-              type="number"
-              step="0.01"
-              value={form.stock_qty}
-              onChange={(e) => setForm({ ...form, stock_qty: e.target.value })}
-              className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm"
-            />
+          <div className="grid grid-cols-2 gap-2">
+            <div>
+              <label className="block text-[11px] font-semibold text-slate-500 mb-1">Opening Stock</label>
+              <input type="number" step="0.01" value={form.stock_qty} onChange={(e) => setForm({ ...form, stock_qty: e.target.value })} className={inputCls} />
+            </div>
+            <div>
+              <label className="block text-[11px] font-semibold text-slate-500 mb-1">Alert Qty</label>
+              <input type="number" step="0.01" value={form.reorder_qty} onChange={(e) => setForm({ ...form, reorder_qty: e.target.value })} className={inputCls} />
+            </div>
           </div>
-          <div>
-            <label className="block text-xs font-medium text-slate-600 mb-1">Low Stock Alert Qty</label>
-            <input
-              type="number"
-              step="0.01"
-              value={form.reorder_qty}
-              onChange={(e) => setForm({ ...form, reorder_qty: e.target.value })}
-              className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm"
-            />
-          </div>
-          <div className="sm:col-span-3 flex justify-end gap-2">
-            <button type="button" onClick={() => setShowAdd(false)} className="px-4 py-2 text-sm text-slate-600">
+          <div className="sm:col-span-3 flex justify-end gap-2 pt-2 border-t border-[#f1f3f9]">
+            <button type="button" onClick={() => setShowAdd(false)} className="px-4 py-2 rounded-xl text-xs font-semibold text-slate-500 hover:bg-slate-100">
               Cancel
             </button>
-            <button type="submit" className="px-4 py-2 rounded-lg bg-slate-900 text-white text-sm font-medium">
+            <button type="submit" className="px-5 py-2 rounded-xl bg-indigo-500 hover:bg-indigo-600 text-white text-xs font-semibold shadow-sm shadow-indigo-500/20">
               Save Product
             </button>
           </div>
@@ -659,134 +675,71 @@ export default function ProductsPage() {
 
       {/* Edit Modal */}
       {editing && (
-        <div className="fixed inset-0 bg-black/40 z-50 flex items-center justify-center p-4">
-          <form onSubmit={handleEditSave} className="bg-white rounded-xl border border-slate-200 shadow-xl w-full max-w-3xl max-h-[90vh] overflow-y-auto p-6 grid grid-cols-1 sm:grid-cols-3 gap-4">
-            <div className="sm:col-span-3 flex items-center justify-between border-b border-slate-100 pb-3">
-              <h3 className="font-semibold text-slate-800 text-base">Edit Product — {editing.product_en}</h3>
-              <button type="button" onClick={() => setEditing(null)} className="text-slate-400 hover:text-slate-700 text-lg leading-none">✕</button>
+        <div className="fixed inset-0 bg-slate-900/35 backdrop-blur-[2px] z-50 flex items-center justify-center p-4">
+          <form onSubmit={handleEditSave} className="bg-white rounded-2xl border border-[#eef0f6] shadow-2xl w-full max-w-3xl max-h-[90vh] overflow-y-auto p-6 grid grid-cols-1 sm:grid-cols-3 gap-4">
+            <div className="sm:col-span-3 flex items-center justify-between border-b border-[#f1f3f9] pb-3">
+              <h3 className="font-bold text-slate-900 text-base">Edit Product — {editing.product_en}</h3>
+              <button type="button" onClick={() => setEditing(null)} className="p-1 rounded-lg text-slate-400 hover:bg-slate-100 hover:text-slate-700">
+                <X className="w-4 h-4" />
+              </button>
             </div>
             <div>
-              <label className="block text-xs font-medium text-slate-600 mb-1">Product Name *</label>
-              <input
-                type="text"
-                required
-                value={editing.product_en}
-                onChange={(e) => setEditing({ ...editing, product_en: e.target.value })}
-                className="w-full px-3 py-2 rounded-lg border border-slate-300 bg-white text-sm"
-              />
+              <label className="block text-[11px] font-semibold text-slate-500 mb-1">Product Name *</label>
+              <input type="text" required value={editing.product_en} onChange={(e) => setEditing({ ...editing, product_en: e.target.value })} className={inputCls} />
             </div>
             <div>
-              <label className="block text-xs font-medium text-slate-600 mb-1">Company / Brand</label>
-              <select
-                value={editing.brand_id ?? ''}
-                onChange={(e) => setEditing({ ...editing, brand_id: e.target.value ? Number(e.target.value) : null })}
-                className="w-full px-3 py-2 rounded-lg border border-slate-300 bg-white text-sm"
-              >
+              <label className="block text-[11px] font-semibold text-slate-500 mb-1">Company / Brand</label>
+              <select value={editing.brand_id ?? ''} onChange={(e) => setEditing({ ...editing, brand_id: e.target.value ? Number(e.target.value) : null })} className={inputCls}>
                 <option value="">None</option>
-                {brands.map((b) => (
-                  <option key={b.id} value={b.id}>{b.name_en}</option>
-                ))}
+                {brands.map((b) => <option key={b.id} value={b.id}>{b.name_en}</option>)}
               </select>
             </div>
             <div>
-              <label className="block text-xs font-medium text-slate-600 mb-1">Type / Category *</label>
-              <select
-                required
-                value={editing.sub_category_id}
-                onChange={(e) => setEditing({ ...editing, sub_category_id: Number(e.target.value) })}
-                className="w-full px-3 py-2 rounded-lg border border-slate-300 bg-white text-sm"
-              >
-                {subCats.map((s) => (
-                  <option key={s.id} value={s.id}>{s.name_en}</option>
-                ))}
+              <label className="block text-[11px] font-semibold text-slate-500 mb-1">Type / Category *</label>
+              <select required value={editing.sub_category_id} onChange={(e) => setEditing({ ...editing, sub_category_id: Number(e.target.value) })} className={inputCls}>
+                {subCats.map((s) => <option key={s.id} value={s.id}>{s.name_en}</option>)}
               </select>
             </div>
             <div>
-              <label className="block text-xs font-medium text-slate-600 mb-1">Variant *</label>
-              <input
-                type="text"
-                required
-                value={editing.variant_en}
-                onChange={(e) => setEditing({ ...editing, variant_en: e.target.value })}
-                className="w-full px-3 py-2 rounded-lg border border-slate-300 bg-white text-sm"
-              />
+              <label className="block text-[11px] font-semibold text-slate-500 mb-1">Variant *</label>
+              <input type="text" required value={editing.variant_en} onChange={(e) => setEditing({ ...editing, variant_en: e.target.value })} className={inputCls} />
             </div>
             <div>
-              <label className="block text-xs font-medium text-slate-600 mb-1">Discount Group</label>
-              <select
-                value={editing.discount_group_id ?? ''}
-                onChange={(e) => setEditing({ ...editing, discount_group_id: e.target.value ? Number(e.target.value) : null })}
-                className="w-full px-3 py-2 rounded-lg border border-slate-300 bg-white text-sm"
-              >
+              <label className="block text-[11px] font-semibold text-slate-500 mb-1">Discount Group</label>
+              <select value={editing.discount_group_id ?? ''} onChange={(e) => setEditing({ ...editing, discount_group_id: e.target.value ? Number(e.target.value) : null })} className={inputCls}>
                 <option value="">None</option>
-                {groups.map((g) => (
-                  <option key={g.id} value={g.id}>{g.name} ({g.percent}%)</option>
-                ))}
+                {groups.map((g) => <option key={g.id} value={g.id}>{g.name} ({g.percent}%)</option>)}
               </select>
             </div>
             <div>
-              <label className="block text-xs font-medium text-slate-600 mb-1">Unit</label>
-              <input
-                type="text"
-                value={editing.unit || 'Pcs'}
-                onChange={(e) => setEditing({ ...editing, unit: e.target.value })}
-                className="w-full px-3 py-2 rounded-lg border border-slate-300 bg-white text-sm"
-              />
+              <label className="block text-[11px] font-semibold text-slate-500 mb-1">Unit</label>
+              <input type="text" value={editing.unit || 'Pcs'} onChange={(e) => setEditing({ ...editing, unit: e.target.value })} className={inputCls} />
             </div>
             <div>
-              <label className="block text-xs font-medium text-slate-600 mb-1">Cost / WAC (৳)</label>
-              <input
-                type="number"
-                step="0.01"
-                value={editing.cost_wac ?? 0}
-                onChange={(e) => setEditing({ ...editing, cost_wac: Number(e.target.value) })}
-                className="w-full px-3 py-2 rounded-lg border border-slate-300 bg-white text-sm"
-              />
+              <label className="block text-[11px] font-semibold text-slate-500 mb-1">Cost / WAC (৳)</label>
+              <input type="number" step="0.01" value={editing.cost_wac ?? 0} onChange={(e) => setEditing({ ...editing, cost_wac: Number(e.target.value) })} className={inputCls} />
             </div>
             <div>
-              <label className="block text-xs font-medium text-slate-600 mb-1">Sale Price (৳)</label>
-              <input
-                type="number"
-                step="0.01"
-                value={editing.sale_price}
-                onChange={(e) => setEditing({ ...editing, sale_price: Number(e.target.value) })}
-                className="w-full px-3 py-2 rounded-lg border border-slate-300 bg-white text-sm"
-              />
+              <label className="block text-[11px] font-semibold text-slate-500 mb-1">Sale Price (৳)</label>
+              <input type="number" step="0.01" value={editing.sale_price} onChange={(e) => setEditing({ ...editing, sale_price: Number(e.target.value) })} className={inputCls} />
             </div>
             <div>
-              <label className="block text-xs font-medium text-slate-600 mb-1">SKU / Code</label>
-              <input
-                type="text"
-                value={editing.sku || ''}
-                onChange={(e) => setEditing({ ...editing, sku: e.target.value })}
-                className="w-full px-3 py-2 rounded-lg border border-slate-300 bg-white text-sm"
-              />
+              <label className="block text-[11px] font-semibold text-slate-500 mb-1">SKU / Code</label>
+              <input type="text" value={editing.sku || ''} onChange={(e) => setEditing({ ...editing, sku: e.target.value })} className={inputCls} />
             </div>
             <div>
-              <label className="block text-xs font-medium text-slate-600 mb-1">Stock Qty</label>
-              <input
-                type="number"
-                step="0.01"
-                value={editing.stock_qty}
-                onChange={(e) => setEditing({ ...editing, stock_qty: Number(e.target.value) })}
-                className="w-full px-3 py-2 rounded-lg border border-slate-300 bg-white text-sm"
-              />
+              <label className="block text-[11px] font-semibold text-slate-500 mb-1">Stock Qty</label>
+              <input type="number" step="0.01" value={editing.stock_qty} onChange={(e) => setEditing({ ...editing, stock_qty: Number(e.target.value) })} className={inputCls} />
             </div>
             <div>
-              <label className="block text-xs font-medium text-slate-600 mb-1">Low Stock Alert Qty</label>
-              <input
-                type="number"
-                step="0.01"
-                value={editing.reorder_qty}
-                onChange={(e) => setEditing({ ...editing, reorder_qty: Number(e.target.value) })}
-                className="w-full px-3 py-2 rounded-lg border border-slate-300 bg-white text-sm"
-              />
+              <label className="block text-[11px] font-semibold text-slate-500 mb-1">Low Stock Alert Qty</label>
+              <input type="number" step="0.01" value={editing.reorder_qty} onChange={(e) => setEditing({ ...editing, reorder_qty: Number(e.target.value) })} className={inputCls} />
             </div>
-            <div className="sm:col-span-3 flex justify-end items-center gap-2 pt-2 border-t border-slate-100">
-              <button type="button" onClick={() => setEditing(null)} className="px-4 py-2 text-sm text-slate-600 hover:text-slate-800">
+            <div className="sm:col-span-3 flex justify-end items-center gap-2 pt-3 border-t border-[#f1f3f9]">
+              <button type="button" onClick={() => setEditing(null)} className="px-4 py-2 rounded-xl text-sm font-medium text-slate-500 hover:bg-slate-100">
                 Cancel
               </button>
-              <button type="submit" className="px-5 py-2 rounded-lg bg-slate-900 text-white text-sm font-medium hover:bg-slate-800">
+              <button type="submit" className="px-5 py-2 rounded-xl bg-indigo-500 hover:bg-indigo-600 text-white text-sm font-semibold shadow-sm shadow-indigo-500/20">
                 Save Changes
               </button>
             </div>
@@ -794,167 +747,175 @@ export default function ProductsPage() {
         </div>
       )}
 
-      {/* Table */}
-      <div className="bg-white rounded-xl border border-slate-200 overflow-x-auto">
-        <table className="w-full text-sm text-left">
-          <thead className="bg-slate-50 border-b border-slate-200 text-slate-600 text-xs uppercase">
-            <tr>
-              <th className="px-4 py-3">#</th>
-              <th className="px-4 py-3">Product Name</th>
-              <th className="px-4 py-3">Category</th>
-              <th className="px-4 py-3">Unit</th>
-              {isAdmin && <th className="px-4 py-3 text-right">Purchase Price</th>}
-              <th className="px-4 py-3 text-right">Selling Price</th>
-              <th className="px-4 py-3 text-right">Current Stock</th>
-              <th className="px-4 py-3">Status</th>
-              <th className="px-4 py-3 text-right">Actions</th>
-            </tr>
-          </thead>
-          <tbody className="divide-y divide-slate-100">
-            {filtered.slice((page - 1) * perPage, page * perPage).map((v, idx) => {
-              const status =
-                v.stock_qty <= 0
-                  ? { label: 'Out of Stock', cls: 'bg-rose-100 text-rose-700' }
-                  : v.stock_qty <= v.reorder_qty
-                  ? { label: 'Low Stock', cls: 'bg-amber-100 text-amber-700' }
-                  : { label: 'In Stock', cls: 'bg-emerald-100 text-emerald-700' };
-              return (
-                <tr key={v.id} className="hover:bg-slate-50">
-                  <td className="px-4 py-3 text-slate-400">{(page - 1) * perPage + idx + 1}</td>
-                  <td className="px-4 py-3">
-                    <div className="font-semibold text-slate-900">
-                      {v.product_en}{v.variant_en && v.variant_en !== 'Standard' ? ` — ${v.variant_en}` : ''}
-                    </div>
-                    {v.sku && <div className="text-xs text-slate-400">{v.sku}</div>}
-                  </td>
-                  <td className="px-4 py-3">
-                    <span className="px-2 py-0.5 rounded bg-blue-50 text-blue-700 text-xs font-medium">
-                      {v.sub_category_en}
-                    </span>
-                  </td>
-                  <td className="px-4 py-3 text-slate-600">{v.unit}</td>
-                  {isAdmin && <td className="px-4 py-3 text-right">৳ {(v.cost_wac ?? 0).toFixed(2)}</td>}
-                  <td className="px-4 py-3 text-right font-medium">৳ {v.sale_price.toFixed(2)}</td>
-                  <td className="px-4 py-3 text-right font-bold" title={isCoilUnit(v.unit) ? `${v.stock_qty} Coil` : undefined}>
-                    {formatStockQty(v.stock_qty, v.unit, gojPerCoil)}
-                  </td>
-                  <td className="px-4 py-3">
-                    <span className={`px-2 py-0.5 rounded-full text-xs font-medium ${status.cls}`}>
-                      {status.label}
-                    </span>
-                  </td>
-                  <td className="px-4 py-3 text-right space-x-1">
-                    <button
-                      onClick={() => openHistory(v)}
-                      title="Stock Movement History"
-                      className="p-1.5 rounded-lg text-blue-600 hover:bg-blue-50"
-                    >
-                      <History className="w-4 h-4" />
-                    </button>
-                    {isAdmin && (
+      {/* Product Table */}
+      <div className="bg-white rounded-2xl border border-[#eef0f6] shadow-[0_2px_10px_rgba(15,23,42,0.025)] overflow-hidden">
+        <div className="overflow-x-auto">
+          <table className="w-full text-[13px] text-left">
+            <thead className="bg-white border-b border-[#f1f3f9] text-[11px] font-semibold text-slate-400 uppercase tracking-wide">
+              <tr>
+                <th className="px-5 py-3">#</th>
+                <th className="px-3 py-3">Product</th>
+                <th className="px-3 py-3">Category</th>
+                <th className="px-3 py-3">Unit</th>
+                {isAdmin && <th className="px-3 py-3 text-right">Purchase Price</th>}
+                <th className="px-3 py-3 text-right">Selling Price</th>
+                <th className="px-3 py-3 text-right">Stock</th>
+                <th className="px-3 py-3">Status</th>
+                <th className="px-5 py-3 text-right">Actions</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-[#f5f6fa] tabular-nums">
+              {filtered.slice((page - 1) * perPage, page * perPage).map((v, idx) => {
+                const status =
+                  v.stock_qty <= 0
+                    ? { label: 'Out of Stock', cls: 'bg-rose-50 text-rose-600' }
+                    : v.stock_qty <= v.reorder_qty
+                    ? { label: 'Low Stock', cls: 'bg-amber-50 text-amber-600' }
+                    : { label: 'In Stock', cls: 'bg-emerald-50 text-emerald-600' };
+                return (
+                  <tr key={v.id} className="hover:bg-[#f8f9fc] transition-colors">
+                    <td className="px-5 py-3 text-slate-400 text-xs">{(page - 1) * perPage + idx + 1}</td>
+                    <td className="px-3 py-3">
+                      <div className="font-semibold text-slate-800">
+                        {v.product_en}{v.variant_en && v.variant_en !== 'Standard' ? ` — ${v.variant_en}` : ''}
+                      </div>
+                      <div className="text-[11px] text-slate-400">
+                        {[v.brand_en, v.sku].filter(Boolean).join(' · ') || '—'}
+                      </div>
+                    </td>
+                    <td className="px-3 py-3">
+                      <span className="px-2.5 py-0.5 rounded-lg bg-indigo-50 text-indigo-600 text-[11px] font-semibold">
+                        {v.sub_category_en}
+                      </span>
+                    </td>
+                    <td className="px-3 py-3 text-slate-500 text-xs">{v.unit}</td>
+                    {isAdmin && <td className="px-3 py-3 text-right text-slate-600">৳ {(v.cost_wac ?? 0).toFixed(2)}</td>}
+                    <td className="px-3 py-3 text-right font-semibold text-slate-800">৳ {v.sale_price.toFixed(2)}</td>
+                    <td className="px-3 py-3 text-right font-bold text-slate-900" title={isCoilUnit(v.unit) ? `${v.stock_qty} Coil` : undefined}>
+                      {formatStockQty(v.stock_qty, v.unit, gojPerCoil)}
+                    </td>
+                    <td className="px-3 py-3">
+                      <span className={`px-2.5 py-0.5 rounded-lg text-[11px] font-semibold ${status.cls}`}>
+                        {status.label}
+                      </span>
+                    </td>
+                    <td className="px-5 py-3 text-right space-x-1 whitespace-nowrap">
                       <button
-                        onClick={() => setEditing(v)}
-                        title="Edit"
-                        className="p-1.5 rounded-lg text-slate-600 hover:bg-slate-100"
+                        type="button"
+                        onClick={() => openHistory(v)}
+                        title="Stock Movement History"
+                        className="p-1.5 rounded-lg text-indigo-600 hover:bg-indigo-50 transition"
                       >
-                        <Edit2 className="w-4 h-4" />
+                        <History className="w-3.5 h-3.5" />
                       </button>
-                    )}
+                      {isAdmin && (
+                        <button
+                          type="button"
+                          onClick={() => setEditing(v)}
+                          title="Edit"
+                          className="p-1.5 rounded-lg text-slate-500 hover:bg-slate-100 transition"
+                        >
+                          <Edit2 className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                    </td>
+                  </tr>
+                );
+              })}
+              {filtered.length === 0 && (
+                <tr>
+                  <td colSpan={9} className="px-5 py-10 text-center text-xs text-slate-400">
+                    No products found.
                   </td>
                 </tr>
-              );
-            })}
-            {filtered.length === 0 && (
-              <tr>
-                <td colSpan={9} className="px-4 py-8 text-center text-slate-400">
-                  No products found.
-                </td>
-              </tr>
-            )}
-          </tbody>
-        </table>
-      </div>
-
-      {/* Pagination Bar */}
-      <div className="bg-white rounded-xl border border-slate-200 px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-sm text-slate-600">
-        <div className="flex items-center gap-3">
-          <span>Rows per page</span>
-          <select
-            value={perPage}
-            onChange={(e) => {
-              setPerPage(Number(e.target.value));
-              setPage(1);
-            }}
-            className="px-2 py-1 rounded-lg border border-slate-300 bg-white text-sm"
-          >
-            <option value={10}>10</option>
-            <option value={25}>25</option>
-            <option value={50}>50</option>
-          </select>
-          <span className="text-xs text-slate-500">
-            Showing {filtered.length === 0 ? 0 : (page - 1) * perPage + 1} to{' '}
-            {Math.min(page * perPage, filtered.length)} of {filtered.length} records
-          </span>
+              )}
+            </tbody>
+          </table>
         </div>
-        <div className="flex items-center gap-2">
-          <button
-            disabled={page <= 1}
-            onClick={() => setPage((p) => p - 1)}
-            className="px-2.5 py-1 rounded-lg border border-slate-200 disabled:opacity-40 hover:bg-slate-50"
-          >
-            &lt;
-          </button>
-          <span className="text-xs font-medium">
-            Page {page} of {Math.max(1, Math.ceil(filtered.length / perPage))}
-          </span>
-          <button
-            disabled={page >= Math.ceil(filtered.length / perPage)}
-            onClick={() => setPage((p) => p + 1)}
-            className="px-2.5 py-1 rounded-lg border border-slate-200 disabled:opacity-40 hover:bg-slate-50"
-          >
-            &gt;
-          </button>
+
+        {/* Pagination Footer */}
+        <div className="px-5 py-3.5 border-t border-[#f1f3f9] flex flex-wrap items-center justify-between gap-3 text-xs text-slate-500">
+          <div className="flex items-center gap-2.5">
+            <span>Rows</span>
+            <select
+              value={perPage}
+              onChange={(e) => {
+                setPerPage(Number(e.target.value));
+                setPage(1);
+              }}
+              className="px-2 py-1 rounded-lg bg-[#f8f9fc] border border-[#eceef5] text-xs font-medium text-slate-700"
+            >
+              <option value={15}>15</option>
+              <option value={25}>25</option>
+              <option value={50}>50</option>
+            </select>
+            <span>
+              Showing {filtered.length === 0 ? 0 : (page - 1) * perPage + 1}–{Math.min(page * perPage, filtered.length)} of {filtered.length}
+            </span>
+          </div>
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              disabled={page <= 1}
+              onClick={() => setPage((p) => p - 1)}
+              className="px-2.5 py-1 rounded-lg border border-[#eceef5] bg-white disabled:opacity-40 hover:bg-[#f8f9fc] font-semibold"
+            >
+              Prev
+            </button>
+            <span className="px-2 font-semibold text-slate-700 tabular-nums">
+              {page} / {Math.max(1, Math.ceil(filtered.length / perPage))}
+            </span>
+            <button
+              type="button"
+              disabled={page >= Math.ceil(filtered.length / perPage)}
+              onClick={() => setPage((p) => p + 1)}
+              className="px-2.5 py-1 rounded-lg border border-[#eceef5] bg-white disabled:opacity-40 hover:bg-[#f8f9fc] font-semibold"
+            >
+              Next
+            </button>
+          </div>
         </div>
       </div>
 
       {/* Stock Movement History Modal */}
       {historyFor && (
-        <div className="fixed inset-0 bg-black/40 z-50 flex items-center justify-center p-4">
-          <div className="w-full max-w-2xl bg-white rounded-2xl shadow-xl border border-slate-200 p-6 space-y-4 max-h-[85vh] flex flex-col">
-            <div className="flex items-center justify-between">
+        <div className="fixed inset-0 bg-slate-900/35 backdrop-blur-[2px] z-50 flex items-center justify-center p-4">
+          <div className="w-full max-w-2xl bg-white rounded-2xl shadow-2xl border border-[#eef0f6] p-6 space-y-4 max-h-[85vh] flex flex-col">
+            <div className="flex items-center justify-between border-b border-[#f1f3f9] pb-3">
               <div>
-                <h3 className="text-lg font-bold text-slate-900">
-                  Stock Movement History — {historyFor.product_en} ({historyFor.variant_en})
+                <h3 className="text-base font-bold text-slate-900">
+                  Stock History — {historyFor.product_en} ({historyFor.variant_en})
                 </h3>
-                <p className="text-xs text-slate-500">
-                  Current Stock: {formatStockQty(historyFor.stock_qty, historyFor.unit, gojPerCoil)}{isCoilUnit(historyFor.unit) ? ` (${Number(historyFor.stock_qty).toFixed(4)} Coil)` : ` ${historyFor.unit}`}
+                <p className="text-xs text-slate-400 mt-0.5 tabular-nums">
+                  Current Stock: {formatStockQty(historyFor.stock_qty, historyFor.unit, gojPerCoil)}
+                  {isCoilUnit(historyFor.unit) ? ` (${Number(historyFor.stock_qty).toFixed(4)} Coil)` : ` ${historyFor.unit}`}
                 </p>
               </div>
-              <button onClick={() => setHistoryFor(null)} className="text-slate-400 hover:text-slate-600 font-bold">
-                ✕
+              <button type="button" onClick={() => setHistoryFor(null)} className="p-1 rounded-lg text-slate-400 hover:bg-slate-100">
+                <X className="w-4 h-4" />
               </button>
             </div>
-            <div className="overflow-y-auto flex-1 border border-slate-200 rounded-lg">
-              <table className="w-full text-sm text-left">
-                <thead className="bg-slate-50 border-b border-slate-200 text-xs text-slate-600">
+            <div className="overflow-y-auto flex-1 border border-[#eef0f6] rounded-xl">
+              <table className="w-full text-xs text-left">
+                <thead className="bg-[#f8f9fc] border-b border-[#f1f3f9] text-[11px] font-semibold text-slate-400 uppercase sticky top-0">
                   <tr>
-                    <th className="px-3 py-2">Date</th>
-                    <th className="px-3 py-2">Type</th>
-                    <th className="px-3 py-2 text-right">Qty</th>
-                    <th className="px-3 py-2 text-right">Unit Cost</th>
-                    <th className="px-3 py-2">Note</th>
+                    <th className="px-3 py-2.5">Date</th>
+                    <th className="px-3 py-2.5">Type</th>
+                    <th className="px-3 py-2.5 text-right">Qty</th>
+                    <th className="px-3 py-2.5 text-right">Unit Cost</th>
+                    <th className="px-3 py-2.5">Note</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-slate-100">
+                <tbody className="divide-y divide-[#f5f6fa] tabular-nums">
                   {moves.map((m) => {
                     const qtyVal = m.display_qty_delta !== undefined ? m.display_qty_delta : m.qty_delta;
                     const unitLbl = m.display_unit ? ` ${m.display_unit}` : '';
                     const costVal = m.display_unit_cost !== undefined ? m.display_unit_cost : m.unit_cost;
                     return (
                       <tr key={m.id}>
-                        <td className="px-3 py-2 text-slate-600">{m.date}</td>
-                        <td className="px-3 py-2 uppercase text-xs font-semibold">{m.type}</td>
-                        <td className={`px-3 py-2 text-right font-semibold ${qtyVal >= 0 ? 'text-emerald-600' : 'text-rose-600'}`}>
+                        <td className="px-3 py-2 text-slate-500">{m.date}</td>
+                        <td className="px-3 py-2 uppercase font-semibold text-slate-700">{m.type}</td>
+                        <td className={`px-3 py-2 text-right font-bold ${qtyVal >= 0 ? 'text-emerald-600' : 'text-rose-500'}`}>
                           {qtyVal >= 0 ? `+${qtyVal}` : qtyVal}{unitLbl}
                         </td>
                         <td className="px-3 py-2 text-right">৳ {Number(costVal || 0).toFixed(2)}</td>
@@ -964,7 +925,7 @@ export default function ProductsPage() {
                   })}
                   {moves.length === 0 && (
                     <tr>
-                      <td colSpan={5} className="px-3 py-6 text-center text-slate-400">No stock movements yet.</td>
+                      <td colSpan={5} className="px-3 py-8 text-center text-slate-400">No stock movements yet.</td>
                     </tr>
                   )}
                 </tbody>
@@ -973,16 +934,20 @@ export default function ProductsPage() {
           </div>
         </div>
       )}
+
+      {/* Manage Companies & Categories Modal */}
       {showManageModal && (
-        <div className="fixed inset-0 bg-black/40 z-50 flex items-center justify-center p-4" onClick={() => setShowManageModal(false)}>
-          <div className="bg-white rounded-xl max-w-2xl w-full p-5 space-y-4 shadow-xl max-h-[85vh] overflow-y-auto" onClick={(e) => e.stopPropagation()}>
-            <div className="flex items-center justify-between border-b pb-2">
+        <div className="fixed inset-0 bg-slate-900/35 backdrop-blur-[2px] z-50 flex items-center justify-center p-4" onClick={() => setShowManageModal(false)}>
+          <div className="bg-white rounded-2xl border border-[#eef0f6] max-w-2xl w-full p-6 space-y-4 shadow-2xl max-h-[85vh] overflow-y-auto" onClick={(e) => e.stopPropagation()}>
+            <div className="flex items-center justify-between border-b border-[#f1f3f9] pb-3">
               <div className="font-bold text-slate-900">Manage Companies &amp; Categories</div>
-              <button type="button" onClick={() => setShowManageModal(false)} className="text-xs px-2.5 py-1 rounded bg-slate-100 hover:bg-slate-200">Close</button>
+              <button type="button" onClick={() => setShowManageModal(false)} className="p-1 rounded-lg text-slate-400 hover:bg-slate-100">
+                <X className="w-4 h-4" />
+              </button>
             </div>
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
               <div>
-                <div className="text-xs font-semibold text-slate-700 uppercase mb-2">Companies / Brands ({brands.length})</div>
+                <div className="text-[11px] font-bold text-slate-400 uppercase tracking-wide mb-2">Companies / Brands ({brands.length})</div>
                 <form
                   onSubmit={async (e) => {
                     e.preventDefault();
@@ -991,14 +956,14 @@ export default function ProductsPage() {
                     setNewBrandName('');
                     load();
                   }}
-                  className="flex gap-1.5 mb-2"
+                  className="flex gap-1.5 mb-2.5"
                 >
-                  <input type="text" placeholder="New company name..." value={newBrandName} onChange={(e) => setNewBrandName(e.target.value)} className="flex-1 px-2.5 py-1.5 rounded border border-slate-300 text-xs" />
-                  <button type="submit" className="px-3 py-1.5 rounded bg-slate-900 text-white text-xs font-semibold">+ Add</button>
+                  <input type="text" placeholder="New company name..." value={newBrandName} onChange={(e) => setNewBrandName(e.target.value)} className="flex-1 px-3 py-1.5 rounded-xl bg-[#f8f9fc] border border-[#eceef5] text-xs" />
+                  <button type="submit" className="px-3 py-1.5 rounded-xl bg-indigo-500 text-white text-xs font-semibold">+ Add</button>
                 </form>
-                <div className="divide-y divide-slate-100 border rounded-lg max-h-72 overflow-y-auto">
+                <div className="divide-y divide-[#f5f6fa] border border-[#eef0f6] rounded-xl max-h-72 overflow-y-auto">
                   {brands.map((b) => (
-                    <div key={b.id} className="flex items-center justify-between px-3 py-2 text-xs">
+                    <div key={b.id} className="flex items-center justify-between px-3 py-2 text-xs hover:bg-[#f8f9fc]">
                       <span className="font-medium text-slate-800">{b.name_en}</span>
                       <button
                         type="button"
@@ -1009,7 +974,7 @@ export default function ProductsPage() {
                             load();
                           }
                         }}
-                        className="text-blue-600 hover:underline font-medium"
+                        className="text-indigo-600 hover:underline font-semibold"
                       >
                         Edit
                       </button>
@@ -1018,7 +983,7 @@ export default function ProductsPage() {
                 </div>
               </div>
               <div>
-                <div className="text-xs font-semibold text-slate-700 uppercase mb-2">Categories ({subCats.length})</div>
+                <div className="text-[11px] font-bold text-slate-400 uppercase tracking-wide mb-2">Categories ({subCats.length})</div>
                 <form
                   onSubmit={async (e) => {
                     e.preventDefault();
@@ -1027,14 +992,14 @@ export default function ProductsPage() {
                     setNewCatName('');
                     load();
                   }}
-                  className="flex gap-1.5 mb-2"
+                  className="flex gap-1.5 mb-2.5"
                 >
-                  <input type="text" placeholder="New category name..." value={newCatName} onChange={(e) => setNewCatName(e.target.value)} className="flex-1 px-2.5 py-1.5 rounded border border-slate-300 text-xs" />
-                  <button type="submit" className="px-3 py-1.5 rounded bg-slate-900 text-white text-xs font-semibold">+ Add</button>
+                  <input type="text" placeholder="New category name..." value={newCatName} onChange={(e) => setNewCatName(e.target.value)} className="flex-1 px-3 py-1.5 rounded-xl bg-[#f8f9fc] border border-[#eceef5] text-xs" />
+                  <button type="submit" className="px-3 py-1.5 rounded-xl bg-indigo-500 text-white text-xs font-semibold">+ Add</button>
                 </form>
-                <div className="divide-y divide-slate-100 border rounded-lg max-h-72 overflow-y-auto">
+                <div className="divide-y divide-[#f5f6fa] border border-[#eef0f6] rounded-xl max-h-72 overflow-y-auto">
                   {subCats.map((s) => (
-                    <div key={s.id} className="flex items-center justify-between px-3 py-2 text-xs">
+                    <div key={s.id} className="flex items-center justify-between px-3 py-2 text-xs hover:bg-[#f8f9fc]">
                       <span className="font-medium text-slate-800">{s.name_en}</span>
                       <button
                         type="button"
@@ -1045,7 +1010,7 @@ export default function ProductsPage() {
                             load();
                           }
                         }}
-                        className="text-blue-600 hover:underline font-medium"
+                        className="text-indigo-600 hover:underline font-semibold"
                       >
                         Edit
                       </button>

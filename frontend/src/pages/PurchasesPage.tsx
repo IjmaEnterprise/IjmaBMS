@@ -405,22 +405,22 @@ export default function PurchasesPage() {
   };
 
   return (
-    <div className="space-y-6">
-      <div className="flex items-center justify-between print:hidden">
+    <div className="space-y-5">
+      <div className="flex flex-wrap items-center justify-between gap-3 print:hidden">
         <div>
-          <h1 className="text-2xl font-bold text-slate-900">Purchase Memo</h1>
-          <p className="text-sm text-slate-500">Create a new purchase invoice & auto-update product cost</p>
+          <h1 className="text-lg font-extrabold tracking-tight text-slate-900">Purchase Memo</h1>
+          <p className="text-xs text-slate-400 mt-0.5">Create or edit supplier purchase invoices &amp; auto-sync FIFO stock cost</p>
         </div>
         {savedMsg && (
-          <div className="px-4 py-2 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-700 text-sm font-medium">
+          <div className="px-4 py-2 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-700 text-xs font-semibold">
             {savedMsg}
           </div>
         )}
       </div>
 
       {/* Purchase Information */}
-      <div className="bg-white rounded-xl border border-slate-200 p-5 space-y-4">
-        <div className="text-sm font-semibold text-slate-800">Purchase Information</div>
+      <div className="bg-white rounded-2xl border border-[#eef0f6] shadow-[0_2px_10px_rgba(15,23,42,0.025)] p-5 space-y-4">
+        <div className="text-sm font-bold text-slate-900">Purchase Information</div>
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
           <div>
             <label className="block text-xs font-medium text-slate-600 mb-1">Memo No *</label>
@@ -506,11 +506,11 @@ export default function PurchasesPage() {
       </div>
 
       {/* Main 2-column POS Grid */}
-      <form onSubmit={handleSave} className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+      <form onSubmit={handleSave} className="grid grid-cols-1 lg:grid-cols-3 gap-5">
         {/* Left 2/3: Products Table */}
-        <div className="lg:col-span-2 bg-white rounded-xl border border-slate-200 p-5 space-y-4">
+        <div className="lg:col-span-2 bg-white rounded-2xl border border-[#eef0f6] shadow-[0_2px_10px_rgba(15,23,42,0.025)] p-5 space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="text-sm font-semibold text-slate-800">Products</div>
+            <div className="text-sm font-bold text-slate-900">Products</div>
             <div className="flex items-center gap-2 print:hidden">
               <select
                 value={specGroupId}
@@ -671,8 +671,8 @@ export default function PurchasesPage() {
         </div>
 
         {/* Right 1/3: Summary */}
-        <div className="bg-white rounded-xl border border-slate-200 p-5 space-y-3">
-          <div className="text-sm font-semibold text-slate-800">Summary</div>
+        <div className="bg-white rounded-2xl border border-[#eef0f6] shadow-[0_2px_10px_rgba(15,23,42,0.025)] p-5 space-y-3">
+          <div className="text-sm font-bold text-slate-900">Summary</div>
 
           <div className="flex justify-between items-center p-2.5 rounded-lg bg-blue-50 text-blue-800 text-sm">
             <span>Sub Total</span>
@@ -804,24 +804,26 @@ export default function PurchasesPage() {
           <div className="space-y-2 pt-2 print:hidden">
             <button
               type="submit"
-              className="w-full flex items-center justify-center gap-2 py-2.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white font-semibold text-sm"
+              className="w-full flex items-center justify-center gap-2 py-2.5 rounded-xl bg-indigo-500 hover:bg-indigo-600 text-white font-semibold text-sm shadow-sm shadow-indigo-500/20 transition"
             >
               <Save className="w-4 h-4" /> {editingId ? 'Update Memo' : 'Save Memo'}
             </button>
-            <button
-              type="button"
-              onClick={() => window.print()}
-              className="w-full flex items-center justify-center gap-2 py-2 rounded-lg bg-slate-600 hover:bg-slate-700 text-white font-medium text-sm"
-            >
-              <Printer className="w-4 h-4" /> Print Memo
-            </button>
-            <button
-              type="button"
-              onClick={clearAll}
-              className="w-full flex items-center justify-center gap-2 py-2 rounded-lg bg-rose-600 hover:bg-rose-700 text-white font-medium text-sm"
-            >
-              <XCircle className="w-4 h-4" /> {editingId ? 'Cancel Edit' : 'Clear All'}
-            </button>
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                onClick={() => window.print()}
+                className="flex items-center justify-center gap-1.5 py-2 rounded-xl bg-[#f4f5fb] hover:bg-indigo-50 text-slate-700 hover:text-indigo-600 font-semibold text-xs transition"
+              >
+                <Printer className="w-3.5 h-3.5" /> Print Memo
+              </button>
+              <button
+                type="button"
+                onClick={clearAll}
+                className="flex items-center justify-center gap-1.5 py-2 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-600 font-semibold text-xs transition"
+              >
+                <XCircle className="w-3.5 h-3.5" /> {editingId ? 'Cancel Edit' : 'Clear All'}
+              </button>
+            </div>
           </div>
         </div>
       </form>
@@ -1019,10 +1021,10 @@ export default function PurchasesPage() {
       })()}
 
       {/* Purchase History */}
-      <div className="bg-white rounded-xl border border-slate-200 p-5 space-y-4 print:hidden">
+      <div className="bg-white rounded-2xl border border-[#eef0f6] shadow-[0_2px_10px_rgba(15,23,42,0.025)] p-5 space-y-4 print:hidden">
         <div>
-          <div className="text-sm font-semibold text-slate-800">Purchase History</div>
-          <p className="text-xs text-slate-500">View previous purchase records</p>
+          <div className="text-sm font-bold text-slate-900">Purchase History</div>
+          <p className="text-xs text-slate-400">View, edit, or delete previous purchase memos</p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">

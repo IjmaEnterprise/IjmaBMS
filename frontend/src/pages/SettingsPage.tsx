@@ -189,14 +189,16 @@ export default function SettingsPage() {
   ];
 
   return (
-    <div className="space-y-6 max-w-5xl">
+    <div className="space-y-5 max-w-5xl">
       <div>
-        <h1 className="text-2xl font-bold text-slate-900">{t('settings')}</h1>
-        <p className="text-sm text-slate-500">Manage shop details, pricing rules, payment accounts, discount groups, and team access</p>
+        <h1 className="text-lg font-extrabold tracking-tight text-slate-900">{t('settings')}</h1>
+        <p className="text-xs text-slate-400 mt-0.5">
+          Manage shop details, backups, pricing rules, payment accounts, discount groups &amp; team access
+        </p>
       </div>
 
       {/* Section Tabs */}
-      <div className="flex flex-wrap gap-2 border-b border-slate-200 pb-3">
+      <div className="inline-flex flex-wrap rounded-xl bg-white border border-[#eceef5] p-1 gap-0.5">
         {tabs.map((item) => {
           const Icon = item.icon;
           const active = tab === item.id;
@@ -205,13 +207,13 @@ export default function SettingsPage() {
               key={item.id}
               type="button"
               onClick={() => setTab(item.id)}
-              className={`flex items-center gap-2 px-3.5 py-2 rounded-lg text-sm font-medium transition-colors ${
+              className={`flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
                 active
-                  ? 'bg-slate-900 text-white'
-                  : 'bg-white border border-slate-200 text-slate-600 hover:bg-slate-50'
+                  ? 'bg-indigo-500 text-white shadow-xs'
+                  : 'text-slate-500 hover:text-slate-900'
               }`}
             >
-              <Icon className="w-4 h-4" />
+              <Icon className="w-3.5 h-3.5" />
               <span>{item.label}</span>
             </button>
           );
@@ -220,10 +222,10 @@ export default function SettingsPage() {
 
       {/* 1. Shop & Print Memo */}
       {tab === 'shop' && (
-        <form onSubmit={saveShopSettings} className="bg-white rounded-xl border border-slate-200 p-6 space-y-5">
+        <form onSubmit={saveShopSettings} className="bg-white rounded-2xl border border-[#eef0f6] shadow-[0_2px_10px_rgba(15,23,42,0.025)] p-6 space-y-5">
           <div>
-            <h2 className="text-lg font-semibold text-slate-800">{t('shopSettings')}</h2>
-            <p className="text-xs text-slate-500">Appears on your A4 / A5 printed invoices and delivery challans</p>
+            <h2 className="text-base font-bold text-slate-900">{t('shopSettings')}</h2>
+            <p className="text-xs text-slate-400">Appears on your A4 / A5 printed invoices and delivery challans</p>
           </div>
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
             <div>
@@ -297,7 +299,7 @@ export default function SettingsPage() {
           <div className="flex flex-wrap items-center gap-2.5">
             <button
               type="submit"
-              className="px-4 py-2 rounded-lg bg-amber-500 hover:bg-amber-600 text-slate-950 font-semibold text-sm"
+              className="px-4 py-2 rounded-xl bg-indigo-500 hover:bg-indigo-600 text-white font-semibold text-xs shadow-sm shadow-indigo-500/20 transition"
             >
               {t('saveSettings')}
             </button>
@@ -416,7 +418,7 @@ export default function SettingsPage() {
 
       {/* 2. Pricing & Memo Numbering */}
       {tab === 'pricing' && (
-        <form onSubmit={saveShopSettings} className="bg-white rounded-xl border border-slate-200 p-6 space-y-5">
+        <form onSubmit={saveShopSettings} className="bg-white rounded-2xl border border-[#eef0f6] shadow-[0_2px_10px_rgba(15,23,42,0.025)] p-6 space-y-5">
           <div>
             <h2 className="text-lg font-semibold text-slate-800">Pricing & Auto Memo Numbering</h2>
             <p className="text-xs text-slate-500">Configure default profit margin for purchases and sales memo number series</p>
@@ -503,7 +505,7 @@ export default function SettingsPage() {
           <div className="flex flex-wrap items-center gap-2.5">
             <button
               type="submit"
-              className="px-4 py-2 rounded-lg bg-amber-500 hover:bg-amber-600 text-slate-950 font-semibold text-sm"
+              className="px-4 py-2 rounded-xl bg-indigo-500 hover:bg-indigo-600 text-white font-semibold text-xs shadow-sm shadow-indigo-500/20 transition"
             >
               {t('saveSettings')}
             </button>

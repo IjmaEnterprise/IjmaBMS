@@ -685,18 +685,18 @@ export default function SalesPage() {
   };
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-3 print:hidden">
         <div>
-          <h1 className="text-2xl font-bold text-slate-900">Sales Memo</h1>
-          <p className="text-sm text-slate-500">Invoices, Daily Walk-in Cash Counter &amp; Draft Quotes</p>
+          <h1 className="text-lg font-extrabold tracking-tight text-slate-900">Sales Memo</h1>
+          <p className="text-xs text-slate-400 mt-0.5">Invoices, Daily Walk-in Cash Counter &amp; Draft Quotes</p>
         </div>
-        <div className="inline-flex flex-wrap rounded-xl border border-slate-200 bg-white p-1 text-xs shadow-xs gap-0.5">
+        <div className="inline-flex flex-wrap rounded-xl border border-[#eceef5] bg-white p-1 text-xs gap-0.5">
           <button
             type="button"
             onClick={() => setSalesTab('memo')}
-            className={`px-3.5 py-1.5 rounded-lg font-semibold transition ${
-              salesTab === 'memo' ? 'bg-slate-900 text-white' : 'text-slate-600 hover:bg-slate-50'
+            className={`px-3.5 py-1.5 rounded-lg font-semibold transition-colors ${
+              salesTab === 'memo' ? 'bg-indigo-500 text-white shadow-xs' : 'text-slate-500 hover:text-slate-900'
             }`}
           >
             Sale Memo
@@ -704,8 +704,8 @@ export default function SalesPage() {
           <button
             type="button"
             onClick={() => setSalesTab('counter')}
-            className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg font-semibold transition ${
-              salesTab === 'counter' ? 'bg-emerald-700 text-white' : 'text-slate-700 hover:bg-slate-50'
+            className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg font-semibold transition-colors ${
+              salesTab === 'counter' ? 'bg-emerald-600 text-white shadow-xs' : 'text-slate-500 hover:text-slate-900'
             }`}
           >
             <Banknote className="w-3.5 h-3.5" />
@@ -713,7 +713,7 @@ export default function SalesPage() {
             {(counterData?.open_count ?? 0) > 0 && (
               <span
                 className={`px-1.5 py-0.2 rounded-full text-[10px] font-bold tabular-nums ${
-                  salesTab === 'counter' ? 'bg-emerald-500 text-white' : 'bg-emerald-100 text-emerald-800'
+                  salesTab === 'counter' ? 'bg-emerald-500 text-white' : 'bg-emerald-50 text-emerald-700'
                 }`}
               >
                 {counterData!.open_count} · ৳{Math.round(counterData!.open_total)}
@@ -723,8 +723,8 @@ export default function SalesPage() {
           <button
             type="button"
             onClick={() => setSalesTab('drafts')}
-            className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg font-semibold transition ${
-              salesTab === 'drafts' ? 'bg-amber-600 text-white' : 'text-slate-700 hover:bg-slate-50'
+            className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg font-semibold transition-colors ${
+              salesTab === 'drafts' ? 'bg-amber-500 text-white shadow-xs' : 'text-slate-500 hover:text-slate-900'
             }`}
           >
             <FileText className="w-3.5 h-3.5" />
@@ -732,7 +732,7 @@ export default function SalesPage() {
             {drafts.length > 0 && (
               <span
                 className={`px-1.5 py-0.2 rounded-full text-[10px] font-bold ${
-                  salesTab === 'drafts' ? 'bg-amber-400 text-slate-950' : 'bg-amber-100 text-amber-800'
+                  salesTab === 'drafts' ? 'bg-amber-400 text-slate-950' : 'bg-amber-50 text-amber-700'
                 }`}
               >
                 {drafts.length}
@@ -773,8 +773,8 @@ export default function SalesPage() {
             </div>
           )}
 
-          <div className="bg-white rounded-xl border border-slate-200 p-5 space-y-4">
-            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-3">
+          <div className="bg-white rounded-2xl border border-[#eef0f6] shadow-[0_2px_10px_rgba(15,23,42,0.025)] p-5 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#f1f3f9] pb-3">
               <div>
                 <div className="text-base font-bold text-slate-900 flex items-center gap-2">
                   Daily Walk-in Cash Counter (নগদ বিক্রি)
@@ -889,7 +889,7 @@ export default function SalesPage() {
                     <button
                       type="submit"
                       disabled={counterAdding || !qEntry.variant_id}
-                      className="w-full inline-flex items-center justify-center gap-1 px-3 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold disabled:opacity-40"
+                      className="w-full inline-flex items-center justify-center gap-1 px-3 py-2 rounded-xl bg-indigo-500 hover:bg-indigo-600 text-white text-xs font-semibold shadow-sm shadow-indigo-500/20 disabled:opacity-40"
                     >
                       <Plus className="w-3.5 h-3.5" /> {counterAdding ? 'Adding...' : 'Add Cash'}
                     </button>
@@ -1013,11 +1013,11 @@ export default function SalesPage() {
 
       {/* TAB 3: DRAFT MEMOS / QUOTATIONS */}
       {salesTab === 'drafts' && (
-        <div className="bg-white rounded-xl border border-slate-200 p-5 space-y-4 print:hidden">
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3">
+        <div className="bg-white rounded-2xl border border-[#eef0f6] shadow-[0_2px_10px_rgba(15,23,42,0.025)] p-5 space-y-4 print:hidden">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#f1f3f9] pb-3">
             <div>
               <div className="text-base font-bold text-slate-900">Draft Memos &amp; Quotations (খসড়া মেমো)</div>
-              <p className="text-xs text-slate-500">
+              <p className="text-xs text-slate-400 mt-0.5">
                 Drafts never affect stock, Cash Book, or Customer Due — open a draft to print a quote or convert into a final Sale Memo
               </p>
             </div>
@@ -1027,7 +1027,7 @@ export default function SalesPage() {
                 clearAll();
                 setSalesTab('memo');
               }}
-              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold"
+              className="inline-flex items-center gap-1 px-3.5 py-2 rounded-xl bg-indigo-500 hover:bg-indigo-600 text-white text-xs font-semibold shadow-sm shadow-indigo-500/20"
             >
               <Plus className="w-3.5 h-3.5" /> New Draft
             </button>
@@ -1110,8 +1110,8 @@ export default function SalesPage() {
       )}
 
       {/* Sales Information */}
-      <div className="bg-white rounded-xl border border-slate-200 p-5 space-y-4">
-        <div className="text-sm font-semibold text-slate-800">Sales Information</div>
+      <div className="bg-white rounded-2xl border border-[#eef0f6] shadow-[0_2px_10px_rgba(15,23,42,0.025)] p-5 space-y-4">
+        <div className="text-sm font-bold text-slate-900">Sales Information</div>
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
           <div>
             <label className="block text-xs font-medium text-slate-600 mb-1">Memo No *</label>
@@ -1286,10 +1286,10 @@ export default function SalesPage() {
         )}    </div>
 
       {/* Main 2-column POS Grid */}
-      <form onSubmit={handleSave} className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+      <form onSubmit={handleSave} className="grid grid-cols-1 lg:grid-cols-3 gap-5">
         {/* Left 2/3: Products Table */}
-        <div className="lg:col-span-2 bg-white rounded-xl border border-slate-200 p-5 space-y-4">
-          <div className="text-sm font-semibold text-slate-800">Products</div>
+        <div className="lg:col-span-2 bg-white rounded-2xl border border-[#eef0f6] shadow-[0_2px_10px_rgba(15,23,42,0.025)] p-5 space-y-4">
+          <div className="text-sm font-bold text-slate-900">Products</div>
           <div className="overflow-x-auto">
             <table className="w-full min-w-[640px] text-sm">
               <thead>
@@ -1440,8 +1440,8 @@ export default function SalesPage() {
             </button>    </div>    </div>
 
         {/* Right 1/3: Summary */}
-        <div className="bg-white rounded-xl border border-slate-200 p-5 space-y-3">
-          <div className="text-sm font-semibold text-slate-800">Summary</div>
+        <div className="bg-white rounded-2xl border border-[#eef0f6] shadow-[0_2px_10px_rgba(15,23,42,0.025)] p-5 space-y-3">
+          <div className="text-sm font-bold text-slate-900">Summary</div>
 
           <div className="flex justify-between items-center p-2.5 rounded-lg bg-blue-50 text-blue-800 text-sm">
             <span>Sub Total</span>
@@ -1564,7 +1564,7 @@ export default function SalesPage() {
           <div className="space-y-2 pt-2 print:hidden">
             <button
               type="submit"
-              className="w-full flex items-center justify-center gap-2 py-2.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white font-semibold text-sm"
+              className="w-full flex items-center justify-center gap-2 py-2.5 rounded-xl bg-indigo-500 hover:bg-indigo-600 text-white font-semibold text-sm shadow-sm shadow-indigo-500/20 transition"
             >
               <Save className="w-4 h-4" /> {editingId ? 'Update Memo' : editingDraftId ? 'Convert & Save Final Memo' : 'Save Memo'}
             </button>
@@ -1572,25 +1572,27 @@ export default function SalesPage() {
               <button
                 type="button"
                 onClick={handleSaveDraft}
-                className="w-full flex items-center justify-center gap-2 py-2 rounded-lg bg-amber-50 hover:bg-amber-100 border border-amber-300 text-amber-900 font-semibold text-sm"
+                className="w-full flex items-center justify-center gap-2 py-2 rounded-xl bg-amber-50 hover:bg-amber-100 border border-amber-200 text-amber-800 font-semibold text-sm transition"
               >
                 <FileText className="w-4 h-4" /> {editingDraftId ? `Update Draft (${editingDraftNo})` : 'Save as Draft (Quote)'}
               </button>
             )}
-            <button
-              type="button"
-              onClick={() => window.print()}
-              className="w-full flex items-center justify-center gap-2 py-2 rounded-lg bg-slate-600 hover:bg-slate-700 text-white font-medium text-sm"
-            >
-              <Printer className="w-4 h-4" /> {editingDraftId ? 'Print Quotation' : 'Print Memo'}
-            </button>
-            <button
-              type="button"
-              onClick={clearAll}
-              className="w-full flex items-center justify-center gap-2 py-2 rounded-lg bg-rose-600 hover:bg-rose-700 text-white font-medium text-sm"
-            >
-              <XCircle className="w-4 h-4" /> {editingId ? 'Cancel Edit' : editingDraftId ? 'Cancel Draft' : 'Clear All'}
-            </button>    </div>    </div>
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                onClick={() => window.print()}
+                className="flex items-center justify-center gap-1.5 py-2 rounded-xl bg-[#f4f5fb] hover:bg-indigo-50 text-slate-700 hover:text-indigo-600 font-semibold text-xs transition"
+              >
+                <Printer className="w-3.5 h-3.5" /> {editingDraftId ? 'Print Quote' : 'Print Memo'}
+              </button>
+              <button
+                type="button"
+                onClick={clearAll}
+                className="flex items-center justify-center gap-1.5 py-2 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-600 font-semibold text-xs transition"
+              >
+                <XCircle className="w-3.5 h-3.5" /> {editingId ? 'Cancel Edit' : editingDraftId ? 'Cancel Draft' : 'Clear All'}
+              </button>
+            </div>    </div>    </div>
       </form>
 
       {/* Collapsible Receive / Payment History Section at Bottom of Memo */}
@@ -1786,10 +1788,10 @@ export default function SalesPage() {
       })()}
 
       {/* Sales History */}
-      <div className="bg-white rounded-xl border border-slate-200 p-5 space-y-4 print:hidden">
+      <div className="bg-white rounded-2xl border border-[#eef0f6] shadow-[0_2px_10px_rgba(15,23,42,0.025)] p-5 space-y-4 print:hidden">
         <div>
-          <div className="text-sm font-semibold text-slate-800">Sales History</div>
-          <p className="text-xs text-slate-500">View previous sales records</p>
+          <div className="text-sm font-bold text-slate-900">Sales History</div>
+          <p className="text-xs text-slate-400">View, edit, print or delete previous sales memos</p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">

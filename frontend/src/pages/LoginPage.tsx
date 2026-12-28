@@ -41,35 +41,40 @@ export default function LoginPage() {
 
   if (needsSetup === null) {
     return (
-      <div className="min-h-screen flex items-center justify-center bg-slate-100">
-        <div className="text-slate-500 text-sm">Loading...</div>
+      <div className="min-h-screen flex items-center justify-center bg-[#f5f6fa]">
+        <div className="text-slate-400 text-sm font-medium">Loading...</div>
       </div>
     );
   }
 
   return (
-    <div className="min-h-screen flex items-center justify-center bg-slate-100 p-4">
-      <div className="w-full max-w-md bg-white rounded-2xl shadow-sm border border-slate-200 p-6 space-y-6">
-        <div className="flex items-center justify-between">
-          <div>
-            <h1 className="text-xl font-bold text-slate-900">
-              {needsSetup ? t('setupTitle') : t('appName')}
-            </h1>
-            <p className="text-sm text-slate-500 mt-1">
-              {needsSetup ? t('setupSubtitle') : t('login')}
-            </p>
+    <div className="min-h-screen flex items-center justify-center bg-[#f5f6fa] p-4">
+      <div className="w-full max-w-md bg-white rounded-3xl shadow-[0_12px_40px_rgba(15,23,42,0.06)] border border-[#eef0f6] p-7 space-y-6">
+        <div className="flex items-start justify-between gap-3">
+          <div className="flex items-center gap-3">
+            <div className="w-10 h-10 rounded-2xl bg-gradient-to-br from-indigo-500 to-violet-500 text-white font-extrabold text-base flex items-center justify-center shadow-sm shadow-indigo-500/25">
+              IE
+            </div>
+            <div>
+              <h1 className="text-lg font-extrabold tracking-tight text-slate-900">
+                {needsSetup ? t('setupTitle') : t('appName')}
+              </h1>
+              <p className="text-xs text-slate-400 mt-0.5">
+                {needsSetup ? t('setupSubtitle') : t('login')}
+              </p>
+            </div>
           </div>
           <button
             type="button"
             onClick={() => i18n.changeLanguage(i18n.language === 'en' ? 'bn' : 'en')}
-            className="px-2.5 py-1 rounded-md border border-slate-200 text-xs font-medium text-slate-600 hover:bg-slate-50"
+            className="px-2.5 py-1.5 rounded-xl bg-[#f8f9fc] border border-[#eceef5] text-xs font-semibold text-slate-600 hover:bg-indigo-50 hover:text-indigo-600 transition"
           >
             {i18n.language === 'en' ? 'বাংলা' : 'EN'}
           </button>
         </div>
 
         {error && (
-          <div className="p-3 rounded-lg bg-red-50 border border-red-200 text-red-700 text-sm">
+          <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-600 text-xs font-medium">
             {error}
           </div>
         )}
@@ -77,43 +82,43 @@ export default function LoginPage() {
         <form onSubmit={handleSubmit} className="space-y-4">
           {needsSetup && (
             <div>
-              <label className="block text-sm font-medium text-slate-700 mb-1">{t('name')}</label>
+              <label className="block text-xs font-semibold text-slate-600 mb-1.5">{t('name')}</label>
               <input
                 type="text"
                 required
                 value={name}
                 onChange={(e) => setName(e.target.value)}
-                className="w-full px-3 py-2 rounded-lg border border-slate-300 focus:outline-none focus:ring-2 focus:ring-amber-500"
+                className="w-full px-3.5 py-2.5 rounded-xl bg-[#f8f9fc] border border-[#eceef5] text-sm text-slate-900 focus:outline-none focus:bg-white focus:border-indigo-400 focus:ring-2 focus:ring-indigo-500/15 transition"
               />
             </div>
           )}
 
           <div>
-            <label className="block text-sm font-medium text-slate-700 mb-1">{t('username')}</label>
+            <label className="block text-xs font-semibold text-slate-600 mb-1.5">{t('username')}</label>
             <input
               type="text"
               required
               value={username}
               onChange={(e) => setUsername(e.target.value)}
-              className="w-full px-3 py-2 rounded-lg border border-slate-300 focus:outline-none focus:ring-2 focus:ring-amber-500"
+              className="w-full px-3.5 py-2.5 rounded-xl bg-[#f8f9fc] border border-[#eceef5] text-sm text-slate-900 focus:outline-none focus:bg-white focus:border-indigo-400 focus:ring-2 focus:ring-indigo-500/15 transition"
             />
           </div>
 
           <div>
-            <label className="block text-sm font-medium text-slate-700 mb-1">{t('password')}</label>
+            <label className="block text-xs font-semibold text-slate-600 mb-1.5">{t('password')}</label>
             <input
               type="password"
               required
               value={password}
               onChange={(e) => setPassword(e.target.value)}
-              className="w-full px-3 py-2 rounded-lg border border-slate-300 focus:outline-none focus:ring-2 focus:ring-amber-500"
+              className="w-full px-3.5 py-2.5 rounded-xl bg-[#f8f9fc] border border-[#eceef5] text-sm text-slate-900 focus:outline-none focus:bg-white focus:border-indigo-400 focus:ring-2 focus:ring-indigo-500/15 transition"
             />
           </div>
 
           <button
             type="submit"
             disabled={submitting}
-            className="w-full py-2.5 px-4 rounded-lg bg-amber-500 hover:bg-amber-600 text-slate-950 font-semibold text-sm transition-colors disabled:opacity-50"
+            className="w-full py-2.5 px-4 rounded-xl bg-indigo-500 hover:bg-indigo-600 text-white font-semibold text-sm shadow-sm shadow-indigo-500/25 transition-colors disabled:opacity-50"
           >
             {needsSetup ? t('createAdminBtn') : t('signInBtn')}
           </button>

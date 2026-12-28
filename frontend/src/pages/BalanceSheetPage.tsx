@@ -366,23 +366,23 @@ export default function BalanceSheetPage() {
     : 0;
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-3 print:hidden">
         <div>
-          <h1 className="text-2xl font-bold text-slate-900">Capital &amp; Balance Sheet</h1>
-          <p className="text-sm text-slate-500">
+          <h1 className="text-lg font-extrabold tracking-tight text-slate-900">Capital &amp; Balance Sheet</h1>
+          <p className="text-xs text-slate-400 mt-0.5">
             Track owner capital, returnable member deposits &amp; loans (liabilities), and complete Balance Sheet
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          <div className="inline-flex rounded-lg border border-slate-200 bg-slate-100 p-1">
+          <div className="inline-flex rounded-xl border border-[#eceef5] bg-white p-1">
             <button
               type="button"
               onClick={() => setActiveTab('balance')}
-              className={`px-3 py-1.5 rounded-md text-xs font-semibold transition ${
+              className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
                 activeTab === 'balance'
-                  ? 'bg-white text-slate-900 shadow-sm'
-                  : 'text-slate-600 hover:text-slate-900'
+                  ? 'bg-indigo-500 text-white shadow-xs'
+                  : 'text-slate-500 hover:text-slate-900'
               }`}
             >
               Balance Sheet &amp; Capital
@@ -390,23 +390,27 @@ export default function BalanceSheetPage() {
             <button
               type="button"
               onClick={() => setActiveTab('funds')}
-              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-semibold transition ${
+              className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
                 activeTab === 'funds'
-                  ? 'bg-white text-slate-900 shadow-sm'
-                  : 'text-slate-600 hover:text-slate-900'
+                  ? 'bg-indigo-500 text-white shadow-xs'
+                  : 'text-slate-500 hover:text-slate-900'
               }`}
             >
-              <Wallet className="w-3.5 h-3.5 text-amber-600" />
+              <Wallet className={`w-3.5 h-3.5 ${activeTab === 'funds' ? 'text-white' : 'text-amber-500'}`} />
               Member Deposits &amp; Loans
               {fundsData.summary.total_liability > 0 && (
-                <span className="px-1.5 py-0.5 rounded-full text-[10px] font-bold bg-amber-100 text-amber-800">
+                <span className={`px-1.5 py-0.5 rounded-full text-[10px] font-bold ${activeTab === 'funds' ? 'bg-indigo-400 text-white' : 'bg-amber-50 text-amber-700'}`}>
                   ৳ {fundsData.summary.total_liability.toLocaleString()}
                 </span>
               )}
             </button>
           </div>
-          <button type="button" onClick={() => window.print()} className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-slate-900 text-white text-sm font-medium print:hidden">
-            <Printer className="w-4 h-4" /> Print
+          <button
+            type="button"
+            onClick={() => window.print()}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-white hover:bg-slate-50 border border-[#eceef5] text-slate-600 text-xs font-semibold print:hidden"
+          >
+            <Printer className="w-3.5 h-3.5 text-slate-400" /> Print
           </button>
         </div>
       </div>
@@ -728,7 +732,7 @@ export default function BalanceSheetPage() {
             </div>
 
             {/* All Transaction Records (Always Visible & Filterable by Person) */}
-            <div className="bg-white rounded-xl border border-slate-200 overflow-hidden">
+            <div className="bg-white rounded-2xl border border-[#eef0f6] shadow-[0_2px_10px_rgba(15,23,42,0.025)] overflow-hidden">
               <div className="px-4 py-3 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
                   <span className="text-xs font-bold uppercase text-slate-700">
@@ -835,24 +839,24 @@ export default function BalanceSheetPage() {
         <div className="space-y-6">
 
       {/* Nafisa Enterprise Receivable Progress Card */}
-      <div className="bg-white rounded-xl border border-slate-200 p-5 space-y-3 print:hidden">
+      <div className="bg-white rounded-2xl border border-[#eef0f6] shadow-[0_2px_10px_rgba(15,23,42,0.025)] p-5 space-y-3 print:hidden">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
-            <h2 className="text-sm font-bold text-slate-800 uppercase">Nafisa Enterprise (Cement) — Investment Receivable</h2>
-            <p className="text-xs text-slate-500">Total Investment: ৳ 672,000</p>
+            <h2 className="text-sm font-bold text-slate-900">Nafisa Enterprise (Cement) — Investment Receivable</h2>
+            <p className="text-xs text-slate-400">Total Investment: ৳ 672,000</p>
           </div>
-          <div className="flex gap-4 text-sm">
-            <div><span className="text-slate-500 text-xs block">Received</span><b className="text-emerald-600">৳ {nafisaReceived.toLocaleString()}</b></div>
-            <div><span className="text-slate-500 text-xs block">Remaining</span><b className="text-rose-600">৳ {nafisaRemaining.toLocaleString()}</b></div>
+          <div className="flex gap-5 text-sm tabular-nums">
+            <div><span className="text-slate-400 text-[11px] block">Received</span><b className="text-emerald-600">৳ {nafisaReceived.toLocaleString()}</b></div>
+            <div><span className="text-slate-400 text-[11px] block">Remaining</span><b className="text-rose-600">৳ {nafisaRemaining.toLocaleString()}</b></div>
           </div>
         </div>
-        <div className="w-full h-2.5 bg-slate-100 rounded-full overflow-hidden">
-          <div style={{ width: `${nafisaPct}%` }} className="h-full bg-emerald-600 rounded-full transition-all" />
+        <div className="w-full h-2.5 bg-[#f4f5fb] rounded-full overflow-hidden">
+          <div style={{ width: `${nafisaPct}%` }} className="h-full bg-gradient-to-r from-indigo-500 to-emerald-500 rounded-full transition-all" />
         </div>
       </div>
 
       {/* Add Capital Form */}
-      <form onSubmit={handleAddCapital} className="bg-white rounded-xl border border-slate-200 p-5 grid grid-cols-1 sm:grid-cols-6 gap-3 items-end print:hidden">
+      <form onSubmit={handleAddCapital} className="bg-white rounded-2xl border border-[#eef0f6] shadow-[0_2px_10px_rgba(15,23,42,0.025)] p-5 grid grid-cols-1 sm:grid-cols-6 gap-3 items-end print:hidden">
         <div>
           <label className="block text-xs font-medium text-slate-600 mb-1">Date</label>
           <input type="date" value={form.date} onChange={(e) => setForm({ ...form, date: e.target.value })} className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm" />

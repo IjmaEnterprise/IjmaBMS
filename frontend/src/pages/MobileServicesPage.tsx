@@ -293,32 +293,39 @@ export default function MobileServicesPage() {
   };
 
   return (
-    <div className="space-y-6">
-      <div className="flex items-center justify-between">
+    <div className="space-y-5">
+      <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h1 className="text-2xl font-bold text-slate-900">Flexiload & MFS</h1>
-          <p className="text-sm text-slate-500">SIMs, bKash, Nagad, Rocket, Bill Pay & Transfers</p>
+          <h1 className="text-lg font-extrabold tracking-tight text-slate-900">Flexiload &amp; MFS</h1>
+          <p className="text-xs text-slate-400 mt-0.5">SIM balances, bKash, Nagad, Rocket, Bill Pay, Cards &amp; Transfers</p>
         </div>
-        <button onClick={loadData} className="p-2 rounded-lg border border-slate-200 hover:bg-slate-50">
-          <RefreshCw className="w-4 h-4 text-slate-600" />
+        <button
+          type="button"
+          onClick={loadData}
+          className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-white hover:bg-slate-50 border border-[#eceef5] text-xs font-semibold text-slate-600 transition"
+        >
+          <RefreshCw className="w-3.5 h-3.5 text-slate-400" />
+          <span>Refresh</span>
         </button>
       </div>
 
-      {msg && <div className="p-3 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-700 text-sm">{msg}</div>}
-      {err && <div className="p-3 rounded-lg bg-rose-50 border border-rose-200 text-rose-700 text-sm">{err}</div>}
+      {msg && <div className="p-3.5 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-700 text-xs font-semibold">{msg}</div>}
+      {err && <div className="p-3.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 text-xs font-semibold">{err}</div>}
 
       {/* Live Wallet Cards */}
       <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
         {accounts.map((a) => (
-          <div key={a.id} className="bg-white rounded-xl border border-slate-200 p-3.5">
-            <div className="flex items-center justify-between text-xs text-slate-500 mb-1">
-              <span className="font-medium uppercase">{a.type}</span>
-              {a.type === 'sim' || a.type === 'flexiload' ? <Smartphone className="w-3.5 h-3.5 text-blue-500" /> : <Wallet className="w-3.5 h-3.5 text-emerald-500" />}
+          <div key={a.id} className="bg-white rounded-2xl border border-[#eef0f6] shadow-[0_2px_10px_rgba(15,23,42,0.025)] p-4">
+            <div className="flex items-center justify-between text-[10.5px] text-slate-400 mb-1.5">
+              <span className="font-semibold uppercase tracking-wide">{a.type}</span>
+              <span className={`w-6 h-6 rounded-full flex items-center justify-center ${a.type === 'sim' || a.type === 'flexiload' ? 'bg-indigo-50 text-indigo-600' : 'bg-emerald-50 text-emerald-600'}`}>
+                {a.type === 'sim' || a.type === 'flexiload' ? <Smartphone className="w-3 h-3" /> : <Wallet className="w-3 h-3" />}
+              </span>
             </div>
-            <div className="font-semibold text-slate-800 text-sm truncate">{a.name}</div>
-            <div className="text-lg font-bold text-slate-900 mt-1">৳ {Number(a.opening_balance || 0).toFixed(2)}</div>
+            <div className="font-semibold text-slate-700 text-xs truncate">{a.name}</div>
+            <div className="text-lg font-extrabold text-slate-900 mt-0.5 tabular-nums">৳ {Number(a.opening_balance || 0).toFixed(2)}</div>
             {a.cost_ratio && a.cost_ratio !== 1 && (
-              <div className="text-[11px] text-slate-400">Cost Ratio: {Number(a.cost_ratio).toFixed(4)}</div>
+              <div className="text-[10.5px] text-slate-400 tabular-nums">Ratio: {Number(a.cost_ratio).toFixed(4)}</div>
             )}
           </div>
         ))}
@@ -326,20 +333,20 @@ export default function MobileServicesPage() {
 
       {/* Today's Summary */}
       {summary && (
-        <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-3 bg-slate-900 text-white rounded-xl p-4 text-xs">
-          <div><div className="text-slate-400">Today Recharge</div><div className="text-sm font-bold">৳ {summary.recharge.toFixed(2)}</div></div>
-          <div><div className="text-slate-400">Bill Pay</div><div className="text-sm font-bold">৳ {summary.bill_pay.toFixed(2)}</div></div>
-          <div><div className="text-slate-400">Cash-In</div><div className="text-sm font-bold">৳ {summary.cash_in.toFixed(2)}</div></div>
-          <div><div className="text-slate-400">Cash-Out</div><div className="text-sm font-bold">৳ {summary.cash_out.toFixed(2)}</div></div>
-          <div><div className="text-slate-400">Load Charges</div><div className="text-sm font-bold text-rose-300">৳ {summary.load_charges.toFixed(2)}</div></div>
-          <div><div className="text-slate-400">Today Profit</div><div className="text-sm font-bold text-emerald-400">৳ {summary.profit.toFixed(2)}</div></div>
-          <div><div className="text-slate-400">Pending Dues</div><div className="text-sm font-bold text-amber-300">৳ {summary.total_due.toFixed(2)}</div></div>
+        <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-3 bg-white rounded-2xl border border-[#eef0f6] shadow-[0_2px_10px_rgba(15,23,42,0.025)] px-5 py-4 text-xs tabular-nums">
+          <div><div className="text-[11px] text-slate-400 font-medium">Today Recharge</div><div className="text-sm font-extrabold text-slate-900 mt-0.5">৳ {summary.recharge.toFixed(2)}</div></div>
+          <div><div className="text-[11px] text-slate-400 font-medium">Bill Pay</div><div className="text-sm font-extrabold text-slate-900 mt-0.5">৳ {summary.bill_pay.toFixed(2)}</div></div>
+          <div><div className="text-[11px] text-slate-400 font-medium">Cash-In</div><div className="text-sm font-extrabold text-slate-900 mt-0.5">৳ {summary.cash_in.toFixed(2)}</div></div>
+          <div><div className="text-[11px] text-slate-400 font-medium">Cash-Out</div><div className="text-sm font-extrabold text-slate-900 mt-0.5">৳ {summary.cash_out.toFixed(2)}</div></div>
+          <div><div className="text-[11px] text-slate-400 font-medium">Load Charges</div><div className="text-sm font-extrabold text-rose-500 mt-0.5">৳ {summary.load_charges.toFixed(2)}</div></div>
+          <div><div className="text-[11px] text-slate-400 font-medium">Today Profit</div><div className="text-sm font-extrabold text-emerald-600 mt-0.5">+৳ {summary.profit.toFixed(2)}</div></div>
+          <div><div className="text-[11px] text-slate-400 font-medium">Pending Dues</div><div className="text-sm font-extrabold text-amber-600 mt-0.5">৳ {summary.total_due.toFixed(2)}</div></div>
         </div>
       )}
 
       {/* Action Tabs */}
-      <div className="bg-white rounded-xl border border-slate-200 p-5 space-y-4">
-        <div className="flex flex-wrap gap-2 border-b border-slate-200 pb-3">
+      <div className="bg-white rounded-2xl border border-[#eef0f6] shadow-[0_2px_10px_rgba(15,23,42,0.025)] p-5 space-y-4">
+        <div className="inline-flex flex-wrap rounded-xl bg-[#f4f5fb] p-1 gap-0.5">
           {[
             { id: 'tx', label: 'Customer Transaction' },
             { id: 'load', label: 'Load Balance (SIM / MFS)' },
@@ -351,7 +358,9 @@ export default function MobileServicesPage() {
               key={t.id}
               type="button"
               onClick={() => setTab(t.id as typeof tab)}
-              className={`px-3.5 py-1.5 rounded-lg text-sm font-medium ${tab === t.id ? 'bg-blue-600 text-white' : 'bg-slate-100 text-slate-700 hover:bg-slate-200'}`}
+              className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
+                tab === t.id ? 'bg-indigo-500 text-white shadow-xs' : 'text-slate-500 hover:text-slate-900'
+              }`}
             >
               {t.label}
             </button>
@@ -411,7 +420,7 @@ export default function MobileServicesPage() {
               </div>
             </div>
             <div className="sm:col-span-2 lg:col-span-4 flex justify-end">
-              <button type="submit" className="px-5 py-2 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-sm font-semibold">
+              <button type="submit" className="px-5 py-2 rounded-xl bg-indigo-500 hover:bg-indigo-600 text-white text-sm font-semibold shadow-sm shadow-indigo-500/20">
                 Save Transaction
               </button>
             </div>
