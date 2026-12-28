@@ -1496,7 +1496,15 @@ export default function DashboardPage() {
           const cats = stats?.month_expenses?.by_category || [];
           const totalOpex = stats?.month_expenses?.total_operating ?? 0;
           const denom = Math.max(1, totalOpex);
-          const palette = ['bg-indigo-500', 'bg-violet-400', 'bg-amber-400', 'bg-rose-400', 'bg-slate-400'];
+          const palette = [
+            'bg-indigo-500',
+            'bg-violet-400',
+            'bg-amber-400',
+            'bg-rose-400',
+            'bg-emerald-400',
+            'bg-sky-400',
+            'bg-slate-400',
+          ];
           return (
             <div className="bg-white rounded-2xl border border-[#eef0f6] shadow-[0_2px_12px_rgba(15,23,42,0.03)] hover:shadow-[0_6px_20px_rgba(99,102,241,0.06)] hover:border-indigo-100 p-5 flex flex-col justify-between gap-4 transition-all">
               <div className="flex items-start justify-between gap-2">
@@ -1506,7 +1514,9 @@ export default function DashboardPage() {
                   </span>
                   <div>
                     <div className="text-[13px] font-bold text-slate-800">Month Expenses</div>
-                    <div className="text-[11px] text-slate-400">Operating cost mix</div>
+                    <div className="text-[11px] text-slate-400">
+                      {cats.length} categor{cats.length === 1 ? 'y' : 'ies'} · {cats.reduce((s, c) => s + c.cnt, 0)} entries
+                    </div>
                   </div>
                 </div>
                 <Link
@@ -1522,19 +1532,18 @@ export default function DashboardPage() {
                   <span className="text-2xl font-extrabold tracking-tight text-slate-900">
                     {mask0(totalOpex)}
                   </span>
-                  <span className="text-[11px] text-slate-400">
-                    across {cats.reduce((s, c) => s + c.cnt, 0)} entries
-                  </span>
+                  <span className="text-[11px] text-slate-400">operating total</span>
                 </div>
 
-                {/* Segmented Category Mix Bar */}
+                {/* Segmented Category Mix Bar (all categories) */}
                 <div className="mt-3 h-2 w-full rounded-full bg-[#f1f3f9] overflow-hidden flex gap-0.5">
                   {cats.length > 0 ? (
                     cats.map((c, idx) => (
                       <div
                         key={c.category}
+                        title={`${c.category}: ৳${fmt0(c.total)}`}
                         className={`h-full ${palette[idx % palette.length]} ${idx === 0 ? 'rounded-l-full' : ''} ${idx === cats.length - 1 ? 'rounded-r-full' : ''}`}
-                        style={{ width: `${Math.max(4, Math.round((c.total / denom) * 100))}%` }}
+                        style={{ width: `${Math.max(2, (c.total / denom) * 100)}%` }}
                       />
                     ))
                   ) : (
@@ -1543,7 +1552,7 @@ export default function DashboardPage() {
                 </div>
               </div>
 
-              <div className="space-y-2 text-xs tabular-nums flex-1">
+              <div className="space-y-2 text-xs tabular-nums flex-1 max-h-[175px] overflow-y-auto pr-1">
                 {cats.length === 0 ? (
                   <div className="py-6 text-center text-xs text-slate-400">No operating expenses this month.</div>
                 ) : (
@@ -1554,6 +1563,7 @@ export default function DashboardPage() {
                         <span className="inline-flex items-center gap-2 text-slate-600 min-w-0">
                           <span className={`w-2 h-2 rounded-full shrink-0 ${palette[idx % palette.length]}`} />
                           <span className="truncate font-medium">{c.category}</span>
+                          <span className="text-[10px] text-slate-400 shrink-0">({c.cnt})</span>
                         </span>
                         <span className="shrink-0 flex items-center gap-1.5">
                           <span className="font-bold text-slate-900">{mask0(c.total)}</span>

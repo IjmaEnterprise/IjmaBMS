@@ -259,7 +259,7 @@ dashboard.get('/', async (c) => {
        WHERE date >= ? AND date <= ?
          AND COALESCE(accounting_type, 'operating_expense') NOT IN ('fixed_asset', 'security_deposit', 'owner_capital', 'owner_drawing')
        GROUP BY category
-       ORDER BY total DESC LIMIT 5`
+       ORDER BY total DESC`
     )
       .bind(monthStart, today)
       .all<{ category: string; cnt: number; total: number }>()
