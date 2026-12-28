@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import { RefreshCw, Plus, Trash2, Printer, Save, XCircle, UserPlus, Edit2, Eye, ChevronDown, ChevronRight, FileText, Banknote, CheckCircle2 } from 'lucide-react';
 import { api } from '../api';
 import { useAuth } from '../AuthContext';
@@ -116,6 +117,7 @@ const emptyLine = (): Line => ({ variant_id: '', qty: 0, unit_price: 0, discount
 
 export default function SalesPage() {
   const { user } = useAuth();
+  const [searchParams] = useSearchParams();
   const showProfit = user?.role !== 'sales';
 
   const [variants, setVariants] = useState<VariantOption[]>([]);
@@ -142,7 +144,15 @@ export default function SalesPage() {
   const [marginPct, setMarginPct] = useState(10);
   const [gojPerCoil, setGojPerCoil] = useState(108);
   const [editingId, setEditingId] = useState<number | null>(null);
-  const [salesTab, setSalesTab] = useState<'memo' | 'counter' | 'drafts'>('memo');
+  const initialSalesTab = searchParams.get('tab');
+  const [salesTab, setSalesTab] = useState<'memo' | 'counter' | 'drafts'>(
+    initialSalesTab === 'counter' || initialSalesTab === 'drafts' ? initialSalesTab : 'memo'
+  );
+
+  useEffect(() => {
+    const t = searchParams.get('tab');
+    if (t === 'counter' || t === 'drafts' || t === 'memo') setSalesTab(t);
+  }, [searchParams]);
   const [editingDraftId, setEditingDraftId] = useState<number | null>(null);
   const [editingDraftNo, setEditingDraftNo] = useState('');
   const [drafts, setDrafts] = useState<SaleDraftRow[]>([]);

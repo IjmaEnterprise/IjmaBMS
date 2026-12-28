@@ -32,26 +32,144 @@ dashboard.get('/', async (c) => {
   ).first<{ total: number }>();
 
   // Deterministic Forward Cash Ledger (from Capital & Fund Sources + all real cash transactions)
-  const cashLedger = await syncAccountBalances(c.env.DB);
-  const currentCash = cashLedger.cash_and_bank_total;
+  const today = new Date().toISOString().slice(0, 10);
+  const monthStart = today.slice(0, 7) + '-01';
+  const currentMonth = today.slice(0, 7);
 
-  const { results: supplierDues } = await c.env.DB.prepare(
-    `SELECT s.id, s.name,
-       ROUND(
-         COALESCE(s.opening_due, 0)
-         + COALESCE((SELECT SUM(final_payable - paid_amount) FROM purchases WHERE supplier_id = s.id), 0)
-         - COALESCE((SELECT SUM(amount) FROM party_payments WHERE party_type = 'supplier' AND party_id = s.id AND payment_type != 'cash_paid'), 0),
-         2
-       ) as due
-     FROM suppliers s
-     WHERE ROUND(
-         COALESCE(s.opening_due, 0)
-         + COALESCE((SELECT SUM(final_payable - paid_amount) FROM purchases WHERE supplier_id = s.id), 0)
-         - COALESCE((SELECT SUM(amount) FROM party_payments WHERE party_type = 'supplier' AND party_id = s.id AND payment_type != 'cash_paid'), 0),
-         2
-       ) != 0
-     ORDER BY due DESC`
-  ).all<{ id: number; name: string; due: number }>();
+  const [
+    cashLedger,
+    openingTodayLedger,
+    supplierDuesRes,
+    customerDuesRes,
+    fundLiabRow,
+    monthSalesRow,
+    monthRetRow,
+    monthMfsRow,
+    monthCardRow,
+    monthOpexRow,
+    todaySalesRow,
+    openCounterRow,
+    draftsRow,
+    unpaidBillsRes,
+  ] = await Promise.all([
+    syncAccountBalances(c.env.DB),
+    computeForwardCashLedger(c.env.DB, { beforeDate: today }),
+    c.env.DB.prepare(
+      `SELECT s.id, s.name,
+         ROUND(
+           COALESCE(s.opening_due, 0)
+           + COALESCE((SELECT SUM(final_payable - paid_amount) FROM purchases WHERE supplier_id = s.id), 0)
+           - COALESCE((SELECT SUM(amount) FROM party_payments WHERE party_type = 'supplier' AND party_id = s.id AND payment_type != 'cash_paid'), 0),
+           2
+         ) as due
+       FROM suppliers s
+       WHERE ROUND(
+           COALESCE(s.opening_due, 0)
+           + COALESCE((SELECT SUM(final_payable - paid_amount) FROM purchases WHERE supplier_id = s.id), 0)
+           - COALESCE((SELECT SUM(amount) FROM party_payments WHERE party_type = 'supplier' AND party_id = s.id AND payment_type != 'cash_paid'), 0),
+           2
+         ) > 0.01
+       ORDER BY due DESC LIMIT 8`
+    ).all<{ id: number; name: string; due: number }>(),
+    c.env.DB.prepare(
+      `SELECT c.id, c.name,
+         ROUND(
+           COALESCE(c.opening_due, 0)
+           + COALESCE((SELECT SUM(net_total - paid_amount) FROM sales WHERE customer_id = c.id), 0)
+           - COALESCE((SELECT SUM(amount) FROM party_payments WHERE party_type = 'customer' AND party_id = c.id AND payment_type != 'cash_paid'), 0),
+           2
+         ) as due
+       FROM customers c
+       WHERE ROUND(
+           COALESCE(c.opening_due, 0)
+           + COALESCE((SELECT SUM(net_total - paid_amount) FROM sales WHERE customer_id = c.id), 0)
+           - COALESCE((SELECT SUM(amount) FROM party_payments WHERE party_type = 'customer' AND party_id = c.id AND payment_type != 'cash_paid'), 0),
+           2
+         ) > 0.01
+       ORDER BY due DESC LIMIT 8`
+    ).all<{ id: number; name: string; due: number }>(),
+    c.env.DB.prepare(
+      `SELECT COALESCE(SUM(CASE WHEN direction = 'in' THEN amount ELSE -amount END), 0) as total FROM fund_transactions`
+    )
+      .first<{ total: number }>()
+      .catch(() => ({ total: 0 })),
+    c.env.DB.prepare(
+      `SELECT COUNT(*) as cnt, COALESCE(SUM(net_total), 0) as revenue, COALESCE(SUM(total_profit), 0) as profit
+       FROM sales WHERE date >= ? AND date <= ?`
+    )
+      .bind(monthStart, today)
+      .first<{ cnt: number; revenue: number; profit: number }>(),
+    c.env.DB.prepare(
+      `SELECT COALESCE(SUM(r.total_amount), 0) as ret_rev,
+              COALESCE(SUM(r.total_amount - r.qty * COALESCE(NULLIF(v.cost_wac, 0), v.last_purchase_cost, r.unit_price, 0)), 0) as ret_prof
+       FROM returns r
+       LEFT JOIN variants v ON v.id = r.variant_id
+       WHERE r.return_type = 'sale_return' AND r.date >= ? AND r.date <= ?`
+    )
+      .bind(monthStart, today)
+      .first<{ ret_rev: number; ret_prof: number }>()
+      .catch(() => ({ ret_rev: 0, ret_prof: 0 })),
+    c.env.DB.prepare(
+      `SELECT COALESCE(SUM(profit_amount), 0) as profit
+       FROM mobile_transactions
+       WHERE date >= ? AND date <= ? AND status = 'completed' AND COALESCE(sub_type, '') != 'reversal'`
+    )
+      .bind(monthStart, today)
+      .first<{ profit: number }>()
+      .catch(() => ({ profit: 0 })),
+    c.env.DB.prepare(
+      `SELECT COALESCE(SUM(profit_amount), 0) as profit
+       FROM card_transactions
+       WHERE date >= ? AND date <= ? AND tx_type = 'sell'`
+    )
+      .bind(monthStart, today)
+      .first<{ profit: number }>()
+      .catch(() => ({ profit: 0 })),
+    c.env.DB.prepare(
+      `SELECT COALESCE(SUM(amount), 0) as opex
+       FROM expenses
+       WHERE date >= ? AND date <= ?
+         AND COALESCE(accounting_type, 'operating_expense') NOT IN ('fixed_asset', 'security_deposit', 'owner_capital', 'owner_drawing')`
+    )
+      .bind(monthStart, today)
+      .first<{ opex: number }>(),
+    c.env.DB.prepare(
+      `SELECT COUNT(*) as cnt, COALESCE(SUM(net_total), 0) as total, COALESCE(SUM(total_profit), 0) as profit
+       FROM sales WHERE date = ?`
+    )
+      .bind(today)
+      .first<{ cnt: number; total: number; profit: number }>(),
+    c.env.DB.prepare(
+      `SELECT COUNT(*) as cnt, COALESCE(SUM(line_total), 0) as total FROM daily_cash_counter WHERE status = 'open'`
+    )
+      .first<{ cnt: number; total: number }>()
+      .catch(() => ({ cnt: 0, total: 0 })),
+    c.env.DB.prepare(`SELECT COUNT(*) as cnt FROM sale_drafts`)
+      .first<{ cnt: number }>()
+      .catch(() => ({ cnt: 0 })),
+    c.env.DB.prepare(
+      `SELECT name, amount FROM recurring_bills WHERE COALESCE(last_paid_month, '') != ? ORDER BY due_day ASC LIMIT 5`
+    )
+      .bind(currentMonth)
+      .all<{ name: string; amount: number }>()
+      .catch(() => ({ results: [] as Array<{ name: string; amount: number }> })),
+  ]);
+
+  const currentCash = cashLedger.cash_and_bank_total;
+  const openCashToday = openingTodayLedger.cash_and_bank_total;
+  const todayCashIn = +(cashLedger.cash_breakdown.total_in - openingTodayLedger.cash_breakdown.total_in).toFixed(2);
+  const todayCashOut = +(cashLedger.cash_breakdown.total_out - openingTodayLedger.cash_breakdown.total_out).toFixed(2);
+
+  const mNetSales = +(Number(monthSalesRow?.revenue || 0) - Number(monthRetRow?.ret_rev || 0)).toFixed(2);
+  const mGrossProfit = +(
+    Number(monthSalesRow?.profit || 0) -
+    Number(monthRetRow?.ret_prof || 0) +
+    Number(monthMfsRow?.profit || 0) +
+    Number(monthCardRow?.profit || 0)
+  ).toFixed(2);
+  const mOpex = +Number(monthOpexRow?.opex || 0).toFixed(2);
+  const mNetProfit = +(mGrossProfit - mOpex).toFixed(2);
+  const mNetMarginPct = mNetSales > 0 ? +((mNetProfit / mNetSales) * 100).toFixed(1) : 0;
 
   return c.json({
     total_items: stockStats?.total_items ?? 0,
@@ -59,10 +177,42 @@ dashboard.get('/', async (c) => {
     low_stock_count: stockStats?.low_stock_count ?? 0,
     customer_due: +Number(custDue?.total ?? 0).toFixed(2),
     supplier_due: +Number(supDue?.total ?? 0).toFixed(2),
+    member_deposits_payable: +Number(fundLiabRow?.total ?? 0).toFixed(2),
     current_cash: +currentCash.toFixed(2),
     mfs_balance: cashLedger.mfs_total,
     cash_breakdown: cashLedger.cash_breakdown,
-    supplier_dues: supplierDues,
+    supplier_dues: supplierDuesRes.results,
+    customer_dues: customerDuesRes.results,
+    today_sales: {
+      date: today,
+      count: Number(todaySalesRow?.cnt || 0),
+      total: +Number(todaySalesRow?.total || 0).toFixed(2),
+      profit: +Number(todaySalesRow?.profit || 0).toFixed(2),
+    },
+    today_cash_snapshot: {
+      date: today,
+      opening_cash: +openCashToday.toFixed(2),
+      cash_in: Math.max(0, todayCashIn),
+      cash_out: Math.max(0, todayCashOut),
+      closing_cash: +currentCash.toFixed(2),
+    },
+    month_profit: {
+      from: monthStart,
+      to: today,
+      sales_count: Number(monthSalesRow?.cnt || 0),
+      net_sales: mNetSales,
+      gross_profit: mGrossProfit,
+      operating_expenses: mOpex,
+      net_profit: mNetProfit,
+      net_margin_pct: mNetMarginPct,
+    },
+    alerts: {
+      open_cash_counter_count: Number(openCounterRow?.cnt || 0),
+      open_cash_counter_total: +Number(openCounterRow?.total || 0).toFixed(2),
+      drafts_count: Number(draftsRow?.cnt || 0),
+      unpaid_bills_count: unpaidBillsRes.results.length,
+      unpaid_bills: unpaidBillsRes.results,
+    },
   });
 });
 

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 import {
   BookOpen,
   Calendar,
@@ -157,21 +157,28 @@ function getBangladeshWeekRange() {
 
 export default function CashBookPage() {
   const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
   const today = new Date().toISOString().slice(0, 10);
-  const initialWeek = useMemo(() => {
+  const initialView = searchParams.get('view');
+  const initialRange = useMemo(() => {
+    if (initialView === 'profit') {
+      return { from: today.slice(0, 7) + '-01', to: today };
+    }
     const d = new Date();
     d.setDate(d.getDate() - 6);
     return { from: d.toISOString().slice(0, 10), to: today };
-  }, [today]);
+  }, [today, initialView]);
 
-  const [from, setFrom] = useState(initialWeek.from);
-  const [to, setTo] = useState(initialWeek.to);
+  const [from, setFrom] = useState(initialRange.from);
+  const [to, setTo] = useState(initialRange.to);
   const [accountId, setAccountId] = useState('');
   const [data, setData] = useState<CashBookData | null>(null);
   const [loading, setLoading] = useState(false);
   const [err, setErr] = useState('');
 
-  const [viewMode, setViewMode] = useState<'summary' | 'book' | 'profit' | 'all'>('book');
+  const [viewMode, setViewMode] = useState<'summary' | 'book' | 'profit' | 'all'>(
+    initialView === 'profit' || initialView === 'summary' || initialView === 'all' ? initialView : 'book'
+  );
   const [paperTheme, setPaperTheme] = useState<'khata' | 'clean'>('khata');
   const [showEmptyDays, setShowEmptyDays] = useState(false);
   const [showProfitCol, setShowProfitCol] = useState(true);
