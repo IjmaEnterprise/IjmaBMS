@@ -1,5 +1,5 @@
-import { useEffect, useState } from 'react';
-import { Link } from 'react-router-dom';
+import { useCallback, useEffect, useState } from 'react';
+import { Link, useOutletContext } from 'react-router-dom';
 import {
   Wallet,
   ShoppingCart,
@@ -16,9 +16,34 @@ import {
   Zap,
   FileText,
   CalendarClock,
+  RefreshCw,
+  CheckCircle2,
+  Package,
 } from 'lucide-react';
 import { api } from '../api';
 import { useAuth } from '../AuthContext';
+import { formatStockQty } from '../lib/units';
+
+interface RecentSaleRow {
+  id: number;
+  date: string;
+  memo_no: string;
+  customer_name: string;
+  net_total: number;
+  total_paid: number;
+  bill_due: number;
+  payment_status: 'paid' | 'partial' | 'unpaid';
+  total_profit?: number;
+}
+
+interface LowStockRow {
+  id: number;
+  product_name: string;
+  variant_name: string;
+  unit: string;
+  stock_qty: number;
+  reorder_qty: number;
+}
 
 interface DashboardStats {
   total_items: number;
@@ -32,6 +57,10 @@ interface DashboardStats {
   supplier_dues?: Array<{ id: number; name: string; due: number }>;
   customer_dues?: Array<{ id: number; name: string; due: number }>;
   today_sales?: { date: string; count: number; total: number; profit: number };
+  yesterday_sales?: { date: string; count: number; total: number };
+  recent_sales?: RecentSaleRow[];
+  low_stock_items?: LowStockRow[];
+  goj_per_coil?: number;
   today_cash_snapshot?: {
     date: string;
     opening_cash: number;
@@ -80,18 +109,43 @@ interface SoldItemRow {
 const fmt0 = (n: number) => Number(n || 0).toLocaleString(undefined, { maximumFractionDigits: 0 });
 const fmt2 = (n: number) => Number(n || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 
+function getGreeting(): string {
+  const hr = new Date().getHours();
+  if (hr < 12) return 'Good Morning';
+  if (hr < 17) return 'Good Afternoon';
+  return 'Good Evening';
+}
+
+function formatPrettyDate(): string {
+  return new Date().toLocaleDateString('en-GB', {
+    weekday: 'short',
+    day: '2-digit',
+    month: 'short',
+    year: 'numeric',
+  });
+}
+
 export default function DashboardPage() {
   const { user } = useAuth();
+  const outletCtx = useOutletContext<{ privacyMode?: boolean } | null>();
+  const privacyMode = Boolean(outletCtx?.privacyMode);
   const canAccounts = user?.role === 'admin' || user?.role === 'accounts';
+
+  const mask0 = (n: number, prefix = '৳ ') => (privacyMode ? '৳ •••••' : `${prefix}${fmt0(n)}`);
+  const mask2 = (n: number, prefix = '৳ ') => (privacyMode ? '৳ •••••' : `${prefix}${fmt2(n)}`);
 
   const [stats, setStats] = useState<DashboardStats | null>(null);
   const [daybook, setDaybook] = useState<DaybookSummary | null>(null);
+  const [refreshing, setRefreshing] = useState(false);
   const [showSeries, setShowSeries] = useState({ sales: true, purchases: true, profit: true });
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
   const [showWalletConfig, setShowWalletConfig] = useState(false);
   const [hideZeroWallets, setHideZeroWallets] = useState(true);
-  const [sideTab, setSideTab] = useState<'wallets' | 'dues'>('wallets');
+  const [sideTab, setSideTab] = useState<'wallets' | 'dues' | 'low_stock'>('wallets');
   const [dueSide, setDueSide] = useState<'customers' | 'suppliers'>('customers');
+  const [tableTab, setTableTab] = useState<'items' | 'memos'>('items');
+  const [tableTabTouched, setTableTabTouched] = useState(false);
+  const [rangePreset, setRangePreset] = useState<'7d' | '14d' | 'month' | 'custom'>('14d');
   const [hiddenWallets, setHiddenWallets] = useState<number[]>(() => {
     try {
       return JSON.parse(localStorage.getItem('dash_hidden_wallets') || '[]');
@@ -109,34 +163,94 @@ export default function DashboardPage() {
   };
 
   const todayStr = new Date().toISOString().slice(0, 10);
-  const d10 = new Date();
-  d10.setDate(d10.getDate() - 9);
-  const [chartFrom, setChartFrom] = useState(d10.toISOString().slice(0, 10));
+  const d14 = new Date();
+  d14.setDate(d14.getDate() - 13);
+  const [chartFrom, setChartFrom] = useState(d14.toISOString().slice(0, 10));
   const [chartTo, setChartTo] = useState(todayStr);
   const [soldDate, setSoldDate] = useState(todayStr);
   const [soldItems, setSoldItems] = useState<SoldItemRow[]>([]);
 
-  useEffect(() => {
-    api<DashboardStats>('/api/dashboard').then(setStats).catch(() => {});
+  const applyRangePreset = (preset: '7d' | '14d' | 'month') => {
+    setRangePreset(preset);
+    const now = new Date();
+    const to = now.toISOString().slice(0, 10);
+    if (preset === 'month') {
+      setChartFrom(to.slice(0, 7) + '-01');
+      setChartTo(to);
+      return;
+    }
+    const start = new Date(now);
+    start.setDate(start.getDate() - (preset === '7d' ? 6 : 13));
+    setChartFrom(start.toISOString().slice(0, 10));
+    setChartTo(to);
+  };
+
+  const loadStats = useCallback(async () => {
+    try {
+      const res = await api<DashboardStats>('/api/dashboard');
+      setStats(res);
+    } catch {
+      // ignore
+    }
   }, []);
 
-  useEffect(() => {
+  const loadDaybook = useCallback(async () => {
     if (!canAccounts) return;
-    api<DaybookSummary>(`/api/dashboard/daybook?from=${chartFrom}&to=${chartTo}`).then(setDaybook).catch(() => {});
+    try {
+      const res = await api<DaybookSummary>(`/api/dashboard/daybook?from=${chartFrom}&to=${chartTo}`);
+      setDaybook(res);
+    } catch {
+      // ignore
+    }
   }, [chartFrom, chartTo, canAccounts]);
 
+  const loadSoldItems = useCallback(async () => {
+    try {
+      const res = await api<{ days: Array<{ sold_items: SoldItemRow[] }> }>(
+        `/api/dashboard/daily-board?from=${soldDate}&to=${soldDate}`
+      );
+      const list = res.days?.[0]?.sold_items || [];
+      setSoldItems(list);
+      // Smart fallback: if today has 0 sold items and user hasn't manually picked a tab, show Latest 10 Memos so dashboard isn't empty in the morning
+      if (!tableTabTouched && soldDate === todayStr && list.length === 0) {
+        setTableTab('memos');
+      }
+    } catch {
+      setSoldItems([]);
+    }
+  }, [soldDate, tableTabTouched, todayStr]);
+
   useEffect(() => {
-    api<{ days: Array<{ sold_items: SoldItemRow[] }> }>(`/api/dashboard/daily-board?from=${soldDate}&to=${soldDate}`)
-      .then((res) => setSoldItems(res.days?.[0]?.sold_items || []))
-      .catch(() => setSoldItems([]));
-  }, [soldDate]);
+    loadStats();
+  }, [loadStats]);
+
+  useEffect(() => {
+    loadDaybook();
+  }, [loadDaybook]);
+
+  useEffect(() => {
+    loadSoldItems();
+  }, [loadSoldItems]);
+
+  const handleRefreshAll = async () => {
+    setRefreshing(true);
+    await Promise.all([loadStats(), loadDaybook(), loadSoldItems()]);
+    setRefreshing(false);
+  };
 
   const todaySalesTotal = stats?.today_sales?.total ?? daybook?.days?.find((d) => d.date === todayStr)?.sales_total ?? 0;
   const todaySalesCount = stats?.today_sales?.count ?? 0;
   const todaySalesProfit = stats?.today_sales?.profit ?? 0;
+  const yestSalesTotal = stats?.yesterday_sales?.total ?? 0;
+  const salesDeltaPct =
+    yestSalesTotal > 0 ? Math.round(((todaySalesTotal - yestSalesTotal) / yestSalesTotal) * 100) : null;
+
   const monthNetProfit = stats?.month_profit?.net_profit ?? 0;
+  const monthGrossProfit = stats?.month_profit?.gross_profit ?? 0;
+  const monthOpex = stats?.month_profit?.operating_expenses ?? 0;
   const monthMargin = stats?.month_profit?.net_margin_pct ?? 0;
   const cashSnap = stats?.today_cash_snapshot;
+  const gojPerCoil = stats?.goj_per_coil ?? 108;
 
   const dayMap = new Map((daybook?.days || []).map((d) => [d.date, d]));
   const chartDays: Array<{ date: string; sales_total: number; purchases_total: number; sales_profit?: number; mfs_profit?: number }> = [];
@@ -176,7 +290,7 @@ export default function DashboardPage() {
   const mfsPos = Math.max(0, Number(stats?.mfs_balance ?? 0));
   const stockPos = Math.max(0, Number(stats?.total_stock_value ?? 0));
   const assetTotal = Math.max(1, cashPos + mfsPos + stockPos);
-  const circ = 2 * Math.PI * 50; // ~314.16
+  const circ = 2 * Math.PI * 50;
   const stockDash = (stockPos / assetTotal) * circ;
   const cashDash = (cashPos / assetTotal) * circ;
   const mfsDash = (mfsPos / assetTotal) * circ;
@@ -190,6 +304,63 @@ export default function DashboardPage() {
 
   return (
     <div className="space-y-5">
+      {/* Compact Executive Greeting + Quick Range & Refresh Row */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h1 className="text-lg font-extrabold tracking-tight text-slate-900">
+            {getGreeting()}, {user?.name || 'Admin'}
+          </h1>
+          <div className="flex flex-wrap items-center gap-2 text-xs text-slate-400 mt-0.5">
+            <span>{formatPrettyDate()}</span>
+            {canAccounts && (
+              <>
+                <span>·</span>
+                <span className="inline-flex items-center gap-1 text-emerald-600 font-medium">
+                  <CheckCircle2 className="w-3.5 h-3.5" /> All Ledgers Synced
+                </span>
+              </>
+            )}
+          </div>
+        </div>
+
+        <div className="flex items-center gap-2">
+          {canAccounts && (
+            <div className="inline-flex rounded-xl bg-white border border-[#eceef5] p-1">
+              {(
+                [
+                  { id: '7d', label: '7D' },
+                  { id: '14d', label: '14D' },
+                  { id: 'month', label: 'This Month' },
+                ] as const
+              ).map((p) => (
+                <button
+                  key={p.id}
+                  type="button"
+                  onClick={() => applyRangePreset(p.id)}
+                  className={`px-2.5 py-1 rounded-lg text-xs font-semibold transition-colors ${
+                    rangePreset === p.id
+                      ? 'bg-indigo-500 text-white shadow-xs'
+                      : 'text-slate-500 hover:text-slate-900'
+                  }`}
+                >
+                  {p.label}
+                </button>
+              ))}
+            </div>
+          )}
+          <button
+            type="button"
+            onClick={handleRefreshAll}
+            disabled={refreshing}
+            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-white hover:bg-slate-50 border border-[#eceef5] text-xs font-semibold text-slate-600 transition-colors disabled:opacity-60"
+            title="Refresh live balances & stats"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? 'animate-spin text-indigo-500' : 'text-slate-400'}`} />
+            <span className="hidden sm:inline">Refresh</span>
+          </button>
+        </div>
+      </div>
+
       {/* Smart Attention Bar — only appears when something needs action */}
       {hasAlerts && (
         <div className="flex flex-wrap items-center gap-2">
@@ -200,7 +371,7 @@ export default function DashboardPage() {
             >
               <Zap className="w-3.5 h-3.5 text-amber-600" />
               <span>
-                {stats!.alerts!.open_cash_counter_count} Open Cash Counter (৳ {fmt0(stats!.alerts!.open_cash_counter_total)}) — Close Day
+                {stats!.alerts!.open_cash_counter_count} Open Cash Counter ({mask0(stats!.alerts!.open_cash_counter_total)}) — Close Day
               </span>
               <ArrowRight className="w-3 h-3" />
             </Link>
@@ -216,14 +387,15 @@ export default function DashboardPage() {
             </Link>
           )}
           {(stats?.low_stock_count ?? 0) > 0 && (
-            <Link
-              to="/products"
+            <button
+              type="button"
+              onClick={() => setSideTab('low_stock')}
               className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-rose-50 hover:bg-rose-100 border border-rose-200/80 text-rose-700 text-xs font-semibold transition-colors"
             >
               <AlertTriangle className="w-3.5 h-3.5" />
               <span>{stats?.low_stock_count} Low Stock</span>
               <ArrowRight className="w-3 h-3" />
-            </Link>
+            </button>
           )}
           {canAccounts && (stats?.alerts?.unpaid_bills_count ?? 0) > 0 && (
             <Link
@@ -241,25 +413,30 @@ export default function DashboardPage() {
         </div>
       )}
 
-      {/* 4 Crisp KPI Cards (SalesPilot Airy Style) */}
+      {/* 4 Crisp KPI Cards with Real Comparison Context */}
       <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
         <Link
           to={canAccounts ? '/cash' : '/sales'}
           className="bg-white rounded-2xl border border-[#eef0f6] shadow-[0_2px_10px_rgba(15,23,42,0.025)] hover:border-indigo-200 p-5 flex flex-col gap-3.5 transition-all"
         >
-          <div className="flex items-center gap-2.5">
-            <span className="w-9 h-9 rounded-full bg-indigo-50 text-indigo-600 flex items-center justify-center">
-              <Wallet className="w-4 h-4" />
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2.5">
+              <span className="w-9 h-9 rounded-full bg-indigo-50 text-indigo-600 flex items-center justify-center">
+                <Wallet className="w-4 h-4" />
+              </span>
+              <span className="text-[13px] font-semibold text-slate-600">Current Cash</span>
+            </div>
+            <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-600">
+              Synced ✓
             </span>
-            <span className="text-[13px] font-semibold text-slate-600">Current Cash</span>
           </div>
           <div className="flex items-end justify-between gap-2">
             <div>
               <div className={`text-2xl font-extrabold tracking-tight tabular-nums ${(stats?.current_cash ?? 0) < 0 ? 'text-rose-600' : 'text-slate-900'}`}>
-                ৳ {fmt0(stats?.current_cash ?? 0)}
+                {mask0(stats?.current_cash ?? 0)}
               </div>
               <div className="text-[11px] text-slate-400 mt-1 tabular-nums">
-                Cash &amp; Bank · MFS <span className="text-slate-600 font-semibold">৳ {fmt0(stats?.mfs_balance ?? 0)}</span>
+                Cash &amp; Bank · MFS <span className="text-slate-600 font-semibold">{mask0(stats?.mfs_balance ?? 0)}</span>
               </div>
             </div>
             <div className="flex items-end gap-1 h-8 shrink-0">
@@ -275,11 +452,22 @@ export default function DashboardPage() {
           to="/sales"
           className="bg-white rounded-2xl border border-[#eef0f6] shadow-[0_2px_10px_rgba(15,23,42,0.025)] hover:border-indigo-200 p-5 flex flex-col gap-3.5 transition-all"
         >
-          <div className="flex items-center gap-2.5">
-            <span className="w-9 h-9 rounded-full bg-emerald-50 text-emerald-600 flex items-center justify-center">
-              <ShoppingCart className="w-4 h-4" />
-            </span>
-            <span className="text-[13px] font-semibold text-slate-600">Today&apos;s Sales</span>
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2.5">
+              <span className="w-9 h-9 rounded-full bg-emerald-50 text-emerald-600 flex items-center justify-center">
+                <ShoppingCart className="w-4 h-4" />
+              </span>
+              <span className="text-[13px] font-semibold text-slate-600">Today&apos;s Sales</span>
+            </div>
+            {salesDeltaPct !== null && (
+              <span
+                className={`text-[10px] font-semibold px-2 py-0.5 rounded-full tabular-nums ${
+                  salesDeltaPct >= 0 ? 'bg-emerald-50 text-emerald-600' : 'bg-rose-50 text-rose-600'
+                }`}
+              >
+                {salesDeltaPct >= 0 ? `↑ +${salesDeltaPct}%` : `↓ ${salesDeltaPct}%`}
+              </span>
+            )}
           </div>
           <div className="flex items-end justify-between gap-2">
             <div>
@@ -288,7 +476,11 @@ export default function DashboardPage() {
               </div>
               <div className="text-[11px] text-slate-400 mt-1 tabular-nums">
                 <span className="text-indigo-600 font-semibold">{todaySalesCount} memo{todaySalesCount === 1 ? '' : 's'}</span>
-                {canAccounts && todaySalesProfit > 0 ? ` · +৳${fmt0(todaySalesProfit)} profit` : ' today'}
+                {canAccounts && todaySalesProfit > 0
+                  ? ` · ${privacyMode ? '৳ •••' : `+৳${fmt0(todaySalesProfit)}`} profit`
+                  : yestSalesTotal > 0
+                  ? ` · Yest ৳${fmt0(yestSalesTotal)}`
+                  : ' today'}
               </div>
             </div>
             <div className="flex items-end gap-1 h-8 shrink-0">
@@ -305,19 +497,24 @@ export default function DashboardPage() {
             to="/cash?view=profit"
             className="bg-white rounded-2xl border border-[#eef0f6] shadow-[0_2px_10px_rgba(15,23,42,0.025)] hover:border-indigo-200 p-5 flex flex-col gap-3.5 transition-all"
           >
-            <div className="flex items-center gap-2.5">
-              <span className="w-9 h-9 rounded-full bg-violet-50 text-violet-600 flex items-center justify-center">
-                <TrendingUp className="w-4 h-4" />
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2.5">
+                <span className="w-9 h-9 rounded-full bg-violet-50 text-violet-600 flex items-center justify-center">
+                  <TrendingUp className="w-4 h-4" />
+                </span>
+                <span className="text-[13px] font-semibold text-slate-600">Month Net Profit</span>
+              </div>
+              <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-violet-50 text-violet-600 tabular-nums">
+                {privacyMode ? '••%' : `${monthMargin}%`}
               </span>
-              <span className="text-[13px] font-semibold text-slate-600">This Month Net Profit</span>
             </div>
             <div className="flex items-end justify-between gap-2">
               <div>
                 <div className={`text-2xl font-extrabold tracking-tight tabular-nums ${monthNetProfit >= 0 ? 'text-emerald-600' : 'text-rose-600'}`}>
-                  {monthNetProfit >= 0 ? '+' : '−'}৳ {fmt0(Math.abs(monthNetProfit))}
+                  {privacyMode ? '৳ •••••' : `${monthNetProfit >= 0 ? '+' : '−'}৳ ${fmt0(Math.abs(monthNetProfit))}`}
                 </div>
                 <div className="text-[11px] text-slate-400 mt-1 tabular-nums">
-                  {monthMargin}% net margin · Open P&amp;L →
+                  {privacyMode ? 'Open P&L →' : `Gross ৳${fmt0(monthGrossProfit)} − Exp ৳${fmt0(monthOpex)}`}
                 </div>
               </div>
               <div className="flex items-end gap-1 h-8 shrink-0">
@@ -375,7 +572,7 @@ export default function DashboardPage() {
         </Link>
       </div>
 
-      {/* Compact Today's Cash Snapshot Strip (replaces long duplicate T-Account Cash Book) */}
+      {/* Compact Today's Cash Snapshot Strip */}
       {canAccounts && cashSnap && (
         <div className="bg-white rounded-2xl border border-[#eef0f6] shadow-[0_2px_10px_rgba(15,23,42,0.025)] px-5 py-4 flex flex-wrap items-center justify-between gap-4">
           <div>
@@ -385,23 +582,23 @@ export default function DashboardPage() {
           <div className="flex flex-wrap items-center gap-5 sm:gap-7 tabular-nums">
             <div>
               <div className="text-[11px] text-slate-400 font-medium">Opening</div>
-              <div className="text-sm font-bold text-slate-700 mt-0.5">৳ {fmt2(cashSnap.opening_cash)}</div>
+              <div className="text-sm font-bold text-slate-700 mt-0.5">{mask2(cashSnap.opening_cash)}</div>
             </div>
             <div className="hidden sm:block w-px h-7 bg-[#eef0f6]" />
             <div>
               <div className="text-[11px] text-slate-400 font-medium">+ Cash In</div>
-              <div className="text-sm font-bold text-emerald-600 mt-0.5">+৳ {fmt2(cashSnap.cash_in)}</div>
+              <div className="text-sm font-bold text-emerald-600 mt-0.5">{mask2(cashSnap.cash_in, '+৳ ')}</div>
             </div>
             <div className="hidden sm:block w-px h-7 bg-[#eef0f6]" />
             <div>
               <div className="text-[11px] text-slate-400 font-medium">− Cash Out</div>
-              <div className="text-sm font-bold text-rose-500 mt-0.5">−৳ {fmt2(cashSnap.cash_out)}</div>
+              <div className="text-sm font-bold text-rose-500 mt-0.5">{mask2(cashSnap.cash_out, '−৳ ')}</div>
             </div>
             <div className="hidden sm:block w-px h-7 bg-[#eef0f6]" />
             <div>
               <div className="text-[11px] text-slate-400 font-medium">Closing Cash</div>
               <div className={`text-sm font-extrabold mt-0.5 ${cashSnap.closing_cash < 0 ? 'text-rose-600' : 'text-indigo-600'}`}>
-                ৳ {fmt2(cashSnap.closing_cash)}
+                {mask2(cashSnap.closing_cash)}
               </div>
             </div>
           </div>
@@ -429,7 +626,7 @@ export default function DashboardPage() {
                     ৳ {fmt2(rangeSalesSum)}
                   </span>
                   <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold bg-indigo-500 text-white tabular-nums">
-                    Profit +৳ {fmt0(rangeProfitSum)}
+                    {privacyMode ? 'Profit •••' : `Profit +৳ ${fmt0(rangeProfitSum)}`}
                   </span>
                   <span className="text-xs text-slate-400 tabular-nums">
                     Purchases ৳ {fmt0(rangePurchasesSum)}
@@ -441,14 +638,20 @@ export default function DashboardPage() {
                 <input
                   type="date"
                   value={chartFrom}
-                  onChange={(e) => setChartFrom(e.target.value)}
+                  onChange={(e) => {
+                    setChartFrom(e.target.value);
+                    setRangePreset('custom');
+                  }}
                   className="px-2.5 py-1 rounded-lg bg-[#f8f9fc] border border-[#eceef5] text-[11px] text-slate-600"
                 />
                 <span className="text-[11px] text-slate-400">to</span>
                 <input
                   type="date"
                   value={chartTo}
-                  onChange={(e) => setChartTo(e.target.value)}
+                  onChange={(e) => {
+                    setChartTo(e.target.value);
+                    setRangePreset('custom');
+                  }}
                   className="px-2.5 py-1 rounded-lg bg-[#f8f9fc] border border-[#eceef5] text-[11px] text-slate-600"
                 />
               </div>
@@ -529,7 +732,7 @@ export default function DashboardPage() {
                         <div className="flex justify-between gap-4">
                           <span className="text-emerald-600 font-medium">Profit</span>
                           <span className="font-bold">
-                            ৳ {fmt2((chartDays[hoverIdx].sales_profit || 0) + (chartDays[hoverIdx].mfs_profit || 0))}
+                            {mask2((chartDays[hoverIdx].sales_profit || 0) + (chartDays[hoverIdx].mfs_profit || 0))}
                           </span>
                         </div>
                       )}
@@ -542,10 +745,9 @@ export default function DashboardPage() {
                         <stop offset="100%" stopColor="#6366f1" stopOpacity="0.03" />
                       </linearGradient>
                     </defs>
-                    {/* Soft vertical day columns (SalesPilot signature) */}
                     {chartDays.map((_, i) => {
                       const cx = salesPts[i].x;
-                      const barW = Math.min(34, Math.max(10, colW * 0.56));
+                      const barW = Math.min(34, Math.max(8, colW * 0.56));
                       const isHov = hoverIdx === i;
                       return (
                         <rect
@@ -595,11 +797,15 @@ export default function DashboardPage() {
                     ))}
                   </svg>
                   <div className="flex justify-between px-2 text-[10px] text-slate-400 tabular-nums">
-                    {chartDays.map((d, i) => (
-                      <span key={d.date} className={hoverIdx === i ? 'text-indigo-600 font-bold' : ''}>
-                        {d.date.slice(5)}
-                      </span>
-                    ))}
+                    {chartDays.map((d, i) => {
+                      const step = chartDays.length > 16 ? 3 : chartDays.length > 10 ? 2 : 1;
+                      const show = i === 0 || i === chartDays.length - 1 || i % step === 0 || hoverIdx === i;
+                      return (
+                        <span key={d.date} className={hoverIdx === i ? 'text-indigo-600 font-bold' : ''}>
+                          {show ? d.date.slice(5) : ''}
+                        </span>
+                      );
+                    })}
                   </div>
                 </div>
               );
@@ -655,7 +861,7 @@ export default function DashboardPage() {
                   transform="rotate(-90 70 70)"
                 />
                 <text x="70" y="67" textAnchor="middle" className="fill-slate-900 text-[14px] font-extrabold">
-                  {liquidPct}%
+                  {privacyMode ? '••%' : `${liquidPct}%`}
                 </text>
                 <text x="70" y="82" textAnchor="middle" className="fill-slate-400 text-[10px]">
                   Liquid
@@ -664,13 +870,13 @@ export default function DashboardPage() {
 
               <div className="flex flex-wrap justify-center gap-x-4 gap-y-1.5 mt-3 text-[11.5px] text-slate-600 tabular-nums">
                 <span className="inline-flex items-center gap-1.5">
-                  <span className="w-2.5 h-2.5 rounded-full bg-amber-400" /> Stock ৳{fmt0(stockPos)}
+                  <span className="w-2.5 h-2.5 rounded-full bg-amber-400" /> Stock {mask0(stockPos)}
                 </span>
                 <span className="inline-flex items-center gap-1.5">
-                  <span className="w-2.5 h-2.5 rounded-full bg-indigo-500" /> Cash ৳{fmt0(cashPos)}
+                  <span className="w-2.5 h-2.5 rounded-full bg-indigo-500" /> Cash {mask0(cashPos)}
                 </span>
                 <span className="inline-flex items-center gap-1.5">
-                  <span className="w-2.5 h-2.5 rounded-full bg-emerald-500" /> MFS ৳{fmt0(mfsPos)}
+                  <span className="w-2.5 h-2.5 rounded-full bg-emerald-500" /> MFS {mask0(mfsPos)}
                 </span>
               </div>
             </div>
@@ -682,7 +888,7 @@ export default function DashboardPage() {
               </div>
               <div className="flex items-center justify-between">
                 <span className="text-slate-500">Member Deposits (Liability)</span>
-                <span className="font-bold text-amber-600">৳ {fmt0(stats?.member_deposits_payable ?? 0)}</span>
+                <span className="font-bold text-amber-600">{mask0(stats?.member_deposits_payable ?? 0)}</span>
               </div>
             </div>
 
@@ -696,90 +902,177 @@ export default function DashboardPage() {
         </div>
       )}
 
-      {/* Bottom Row: 65% Products Sold + 35% Tabbed Side Card (Live Wallets | Top Dues) */}
+      {/* Bottom Row: 65% Activity Table (Today's Items | Latest 10 Memos) + 35% 3-Tab Side Card (Wallets | Top Dues | Low Stock) */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
-        {/* Left: Products Sold */}
+        {/* Left: Activity Table */}
         <div className="lg:col-span-8 bg-white rounded-2xl border border-[#eef0f6] shadow-[0_2px_10px_rgba(15,23,42,0.025)] overflow-hidden">
           <div className="px-5 py-4 border-b border-[#f1f3f9] flex flex-wrap items-center justify-between gap-2">
-            <div>
-              <h2 className="text-[15px] font-bold text-slate-900">Products Sold</h2>
-              <p className="text-[11.5px] text-slate-400">
-                {soldItems.length} item{soldItems.length === 1 ? '' : 's'} on {soldDate}
-              </p>
+            <div className="inline-flex rounded-xl bg-[#f4f5fb] p-1">
+              <button
+                type="button"
+                onClick={() => {
+                  setTableTab('items');
+                  setTableTabTouched(true);
+                }}
+                className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition ${
+                  tableTab === 'items' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-500 hover:text-slate-800'
+                }`}
+              >
+                Products Sold ({soldItems.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setTableTab('memos');
+                  setTableTabTouched(true);
+                }}
+                className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition ${
+                  tableTab === 'memos' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-500 hover:text-slate-800'
+                }`}
+              >
+                Latest 10 Memos
+              </button>
             </div>
-            <input
-              type="date"
-              value={soldDate}
-              onChange={(e) => setSoldDate(e.target.value)}
-              className="px-3 py-1.5 rounded-xl bg-[#f8f9fc] border border-[#eceef5] text-xs font-medium text-slate-600"
-            />
+
+            {tableTab === 'items' ? (
+              <input
+                type="date"
+                value={soldDate}
+                onChange={(e) => {
+                  setSoldDate(e.target.value);
+                  setTableTabTouched(true);
+                }}
+                className="px-3 py-1.5 rounded-xl bg-[#f8f9fc] border border-[#eceef5] text-xs font-medium text-slate-600"
+              />
+            ) : (
+              <Link to="/sales" className="text-xs font-semibold text-indigo-600 hover:underline">
+                All Sales →
+              </Link>
+            )}
           </div>
-          <div className="overflow-x-auto max-h-[340px] overflow-y-auto">
-            <table className="w-full text-[13px] text-left">
-              <thead className="sticky top-0 bg-white border-b border-[#f1f3f9] text-[11px] font-medium text-slate-400 uppercase tracking-wide">
-                <tr>
-                  <th className="px-5 py-3">Memo</th>
-                  <th className="px-3 py-3">Product</th>
-                  <th className="px-3 py-3">Customer</th>
-                  <th className="px-3 py-3">Status</th>
-                  <th className="px-3 py-3 text-right">Amount</th>
-                  {canAccounts && <th className="px-5 py-3 text-right">Profit</th>}
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-[#f5f6fa] tabular-nums">
-                {soldItems.map((it, idx) => (
-                  <tr key={idx} className="hover:bg-[#f8f9fc] transition-colors">
-                    <td className="px-5 py-3 font-mono text-xs font-semibold text-indigo-600 whitespace-nowrap">
-                      #{it.memo_no}
-                    </td>
-                    <td className="px-3 py-3">
-                      <div className="font-semibold text-slate-800">{it.product_name}</div>
-                      <div className="text-[11px] text-slate-400">
-                        {it.variant_name} · {it.qty} {it.unit} @ ৳{Number(it.rate).toFixed(2)}
-                      </div>
-                    </td>
-                    <td className="px-3 py-3 text-slate-600 text-xs">{it.customer_name}</td>
-                    <td className="px-3 py-3">
-                      <span
-                        className={`inline-block px-2.5 py-1 rounded-lg text-[11px] font-semibold ${
-                          it.payment_mode === 'Due'
-                            ? 'bg-amber-50 text-amber-600'
-                            : 'bg-emerald-50 text-emerald-600'
-                        }`}
-                      >
-                        {it.payment_mode === 'Due' ? 'Due' : 'Paid'}
-                      </span>
-                    </td>
-                    <td className="px-3 py-3 text-right font-bold text-slate-900">
-                      ৳ {fmt2(it.amount)}
-                    </td>
-                    {canAccounts && (
-                      <td className="px-5 py-3 text-right font-semibold text-emerald-600">
-                        +৳ {fmt2(Number(it.profit || 0))}
-                      </td>
-                    )}
-                  </tr>
-                ))}
-                {soldItems.length === 0 && (
+
+          <div className="overflow-x-auto max-h-[345px] overflow-y-auto">
+            {tableTab === 'items' ? (
+              <table className="w-full text-[13px] text-left">
+                <thead className="sticky top-0 bg-white border-b border-[#f1f3f9] text-[11px] font-medium text-slate-400 uppercase tracking-wide">
                   <tr>
-                    <td colSpan={canAccounts ? 6 : 5} className="px-5 py-10 text-center text-xs text-slate-400">
-                      No products sold on {soldDate}.
-                    </td>
+                    <th className="px-5 py-3">Memo</th>
+                    <th className="px-3 py-3">Product</th>
+                    <th className="px-3 py-3">Customer</th>
+                    <th className="px-3 py-3">Status</th>
+                    <th className="px-3 py-3 text-right">Amount</th>
+                    {canAccounts && <th className="px-5 py-3 text-right">Profit</th>}
                   </tr>
-                )}
-              </tbody>
-            </table>
+                </thead>
+                <tbody className="divide-y divide-[#f5f6fa] tabular-nums">
+                  {soldItems.map((it, idx) => (
+                    <tr key={idx} className="hover:bg-[#f8f9fc] transition-colors">
+                      <td className="px-5 py-3 font-mono text-xs font-semibold text-indigo-600 whitespace-nowrap">
+                        #{it.memo_no}
+                      </td>
+                      <td className="px-3 py-3">
+                        <div className="font-semibold text-slate-800">{it.product_name}</div>
+                        <div className="text-[11px] text-slate-400">
+                          {it.variant_name} · {it.qty} {it.unit} @ ৳{Number(it.rate).toFixed(2)}
+                        </div>
+                      </td>
+                      <td className="px-3 py-3 text-slate-600 text-xs">{it.customer_name}</td>
+                      <td className="px-3 py-3">
+                        <span
+                          className={`inline-block px-2.5 py-1 rounded-lg text-[11px] font-semibold ${
+                            it.payment_mode === 'Due'
+                              ? 'bg-amber-50 text-amber-600'
+                              : 'bg-emerald-50 text-emerald-600'
+                          }`}
+                        >
+                          {it.payment_mode === 'Due' ? 'Due' : 'Paid'}
+                        </span>
+                      </td>
+                      <td className="px-3 py-3 text-right font-bold text-slate-900">
+                        ৳ {fmt2(it.amount)}
+                      </td>
+                      {canAccounts && (
+                        <td className="px-5 py-3 text-right font-semibold text-emerald-600">
+                          {mask2(Number(it.profit || 0), '+৳ ')}
+                        </td>
+                      )}
+                    </tr>
+                  ))}
+                  {soldItems.length === 0 && (
+                    <tr>
+                      <td colSpan={canAccounts ? 6 : 5} className="px-5 py-10 text-center text-xs text-slate-400">
+                        No products sold on {soldDate}. Switch to <b>Latest 10 Memos</b> to see recent sales.
+                      </td>
+                    </tr>
+                  )}
+                </tbody>
+              </table>
+            ) : (
+              <table className="w-full text-[13px] text-left">
+                <thead className="sticky top-0 bg-white border-b border-[#f1f3f9] text-[11px] font-medium text-slate-400 uppercase tracking-wide">
+                  <tr>
+                    <th className="px-5 py-3">Memo</th>
+                    <th className="px-3 py-3">Date</th>
+                    <th className="px-3 py-3">Customer</th>
+                    <th className="px-3 py-3">Status</th>
+                    <th className="px-3 py-3 text-right">Bill</th>
+                    <th className="px-3 py-3 text-right">Due</th>
+                    {canAccounts && <th className="px-5 py-3 text-right">Profit</th>}
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#f5f6fa] tabular-nums">
+                  {(stats?.recent_sales || []).map((m) => (
+                    <tr key={m.id} className="hover:bg-[#f8f9fc] transition-colors">
+                      <td className="px-5 py-3 font-mono text-xs font-semibold text-indigo-600 whitespace-nowrap">
+                        #{m.memo_no}
+                      </td>
+                      <td className="px-3 py-3 text-xs text-slate-500 whitespace-nowrap">{m.date}</td>
+                      <td className="px-3 py-3 font-medium text-slate-800 text-xs">{m.customer_name}</td>
+                      <td className="px-3 py-3">
+                        <span
+                          className={`inline-block px-2.5 py-1 rounded-lg text-[11px] font-semibold ${
+                            m.payment_status === 'paid'
+                              ? 'bg-emerald-50 text-emerald-600'
+                              : m.payment_status === 'partial'
+                              ? 'bg-indigo-50 text-indigo-600'
+                              : 'bg-amber-50 text-amber-600'
+                          }`}
+                        >
+                          {m.payment_status === 'paid' ? 'Paid' : m.payment_status === 'partial' ? 'Partial' : 'Due'}
+                        </span>
+                      </td>
+                      <td className="px-3 py-3 text-right font-bold text-slate-900">৳ {fmt2(m.net_total)}</td>
+                      <td className={`px-3 py-3 text-right text-xs font-semibold ${m.bill_due > 0 ? 'text-rose-600' : 'text-slate-400'}`}>
+                        {m.bill_due > 0 ? `৳ ${fmt2(m.bill_due)}` : '—'}
+                      </td>
+                      {canAccounts && (
+                        <td className="px-5 py-3 text-right font-semibold text-emerald-600">
+                          {mask2(Number(m.total_profit || 0), '+৳ ')}
+                        </td>
+                      )}
+                    </tr>
+                  ))}
+                  {(stats?.recent_sales?.length ?? 0) === 0 && (
+                    <tr>
+                      <td colSpan={canAccounts ? 7 : 6} className="px-5 py-10 text-center text-xs text-slate-400">
+                        No sales memos yet.
+                      </td>
+                    </tr>
+                  )}
+                </tbody>
+              </table>
+            )}
           </div>
         </div>
 
-        {/* Right: 2-Tab Compact Side Card (Live Wallets & Cards | Top Dues Khata) */}
+        {/* Right: 3-Tab Compact Side Card (Wallets | Top Dues | Low Stock) */}
         <div className="lg:col-span-4 bg-white rounded-2xl border border-[#eef0f6] shadow-[0_2px_10px_rgba(15,23,42,0.025)] p-5 flex flex-col gap-3.5">
           <div className="flex items-center justify-between gap-2">
             <div className="inline-flex rounded-xl bg-[#f4f5fb] p-1">
               <button
                 type="button"
                 onClick={() => setSideTab('wallets')}
-                className={`px-3 py-1 rounded-lg text-xs font-semibold transition ${
+                className={`px-2.5 py-1 rounded-lg text-xs font-semibold transition ${
                   sideTab === 'wallets' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-500 hover:text-slate-800'
                 }`}
               >
@@ -788,11 +1081,25 @@ export default function DashboardPage() {
               <button
                 type="button"
                 onClick={() => setSideTab('dues')}
-                className={`px-3 py-1 rounded-lg text-xs font-semibold transition ${
+                className={`px-2.5 py-1 rounded-lg text-xs font-semibold transition ${
                   sideTab === 'dues' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-500 hover:text-slate-800'
                 }`}
               >
-                Top Dues
+                Dues
+              </button>
+              <button
+                type="button"
+                onClick={() => setSideTab('low_stock')}
+                className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-semibold transition ${
+                  sideTab === 'low_stock' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-500 hover:text-slate-800'
+                }`}
+              >
+                Stock
+                {(stats?.low_stock_count ?? 0) > 0 && (
+                  <span className="px-1.5 py-0.2 rounded-full text-[10px] bg-rose-100 text-rose-600">
+                    {stats?.low_stock_count}
+                  </span>
+                )}
               </button>
             </div>
 
@@ -814,9 +1121,13 @@ export default function DashboardPage() {
                   <SlidersHorizontal className="w-3.5 h-3.5" />
                 </button>
               </div>
-            ) : (
+            ) : sideTab === 'dues' ? (
               <Link to="/customers" className="text-[11px] font-semibold text-indigo-600 hover:underline">
-                Open Khata →
+                Khata →
+              </Link>
+            ) : (
+              <Link to="/purchases" className="text-[11px] font-semibold text-indigo-600 hover:underline">
+                Buy →
               </Link>
             )}
           </div>
@@ -838,7 +1149,7 @@ export default function DashboardPage() {
                 </div>
               )}
 
-              <div className="space-y-2 max-h-[280px] overflow-y-auto pr-0.5 tabular-nums">
+              <div className="space-y-2 max-h-[285px] overflow-y-auto pr-0.5 tabular-nums">
                 {accounts
                   .filter((a) => {
                     if (hiddenWallets.includes(a.id)) return false;
@@ -881,7 +1192,7 @@ export default function DashboardPage() {
                           </div>
                         </div>
                         <div className={`text-sm font-bold shrink-0 ${bal < 0 ? 'text-rose-600' : 'text-slate-900'}`}>
-                          ৳ {fmt0(bal)}
+                          {mask0(bal)}
                         </div>
                       </div>
                     );
@@ -891,7 +1202,7 @@ export default function DashboardPage() {
                 )}
               </div>
             </>
-          ) : (
+          ) : sideTab === 'dues' ? (
             <div className="space-y-2.5">
               <div className="flex gap-1.5 text-xs">
                 <button
@@ -940,6 +1251,38 @@ export default function DashboardPage() {
                   </div>
                 )}
               </div>
+            </div>
+          ) : (
+            <div className="space-y-2 max-h-[285px] overflow-y-auto pr-0.5 tabular-nums">
+              {(stats?.low_stock_items || []).map((item) => (
+                <Link
+                  key={item.id}
+                  to={canAccounts ? '/purchases' : '/products'}
+                  className="flex items-center justify-between gap-2 px-3 py-2.5 rounded-xl bg-[#f8f9fc] hover:bg-rose-50/60 transition-colors"
+                >
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <span className="w-8 h-8 rounded-xl bg-rose-50 text-rose-500 flex items-center justify-center shrink-0">
+                      <Package className="w-4 h-4" />
+                    </span>
+                    <div className="min-w-0">
+                      <div className="text-xs font-semibold text-slate-800 truncate">{item.product_name}</div>
+                      <div className="text-[10.5px] text-slate-400 truncate">{item.variant_name}</div>
+                    </div>
+                  </div>
+                  <span
+                    className={`px-2 py-0.5 rounded-lg text-[11px] font-bold shrink-0 ${
+                      item.stock_qty <= 0 ? 'bg-rose-100 text-rose-700' : 'bg-amber-100 text-amber-800'
+                    }`}
+                  >
+                    {formatStockQty(item.stock_qty, item.unit, gojPerCoil)}
+                  </span>
+                </Link>
+              ))}
+              {(stats?.low_stock_items?.length ?? 0) === 0 && (
+                <div className="py-8 text-center text-xs text-emerald-600 font-medium">
+                  ✓ All products are well stocked!
+                </div>
+              )}
             </div>
           )}
         </div>

@@ -32,9 +32,15 @@ dashboard.get('/', async (c) => {
   ).first<{ total: number }>();
 
   // Deterministic Forward Cash Ledger (from Capital & Fund Sources + all real cash transactions)
-  const today = new Date().toISOString().slice(0, 10);
+  const nowDt = new Date();
+  const today = nowDt.toISOString().slice(0, 10);
+  const yestDt = new Date(nowDt);
+  yestDt.setDate(yestDt.getDate() - 1);
+  const yesterday = yestDt.toISOString().slice(0, 10);
   const monthStart = today.slice(0, 7) + '-01';
   const currentMonth = today.slice(0, 7);
+  const user = c.get('user');
+  const hideCost = user.role === 'sales';
 
   const [
     cashLedger,
@@ -48,9 +54,13 @@ dashboard.get('/', async (c) => {
     monthCardRow,
     monthOpexRow,
     todaySalesRow,
+    yesterdaySalesRow,
     openCounterRow,
     draftsRow,
     unpaidBillsRes,
+    recentSalesRes,
+    lowStockRes,
+    gojPerCoil,
   ] = await Promise.all([
     syncAccountBalances(c.env.DB),
     computeForwardCashLedger(c.env.DB, { beforeDate: today }),
@@ -140,6 +150,12 @@ dashboard.get('/', async (c) => {
       .bind(today)
       .first<{ cnt: number; total: number; profit: number }>(),
     c.env.DB.prepare(
+      `SELECT COUNT(*) as cnt, COALESCE(SUM(net_total), 0) as total
+       FROM sales WHERE date = ?`
+    )
+      .bind(yesterday)
+      .first<{ cnt: number; total: number }>(),
+    c.env.DB.prepare(
       `SELECT COUNT(*) as cnt, COALESCE(SUM(line_total), 0) as total FROM daily_cash_counter WHERE status = 'open'`
     )
       .first<{ cnt: number; total: number }>()
@@ -153,6 +169,38 @@ dashboard.get('/', async (c) => {
       .bind(currentMonth)
       .all<{ name: string; amount: number }>()
       .catch(() => ({ results: [] as Array<{ name: string; amount: number }> })),
+    c.env.DB.prepare(
+      `SELECT s.id, s.date, s.memo_no,
+              COALESCE(NULLIF(s.customer_name, ''), c.name, 'Walk-in') as customer_name,
+              s.net_total, s.paid_amount,
+              COALESCE(s.total_profit, 0) as total_profit,
+              COALESCE((SELECT SUM(pa.amount) FROM payment_allocations pa WHERE pa.party_type = 'customer' AND pa.memo_id = s.id), 0) as later_paid
+       FROM sales s
+       LEFT JOIN customers c ON c.id = s.customer_id
+       ORDER BY s.date DESC, s.id DESC LIMIT 10`
+    )
+      .all<{
+        id: number;
+        date: string;
+        memo_no: string;
+        customer_name: string;
+        net_total: number;
+        paid_amount: number;
+        total_profit: number;
+        later_paid: number;
+      }>()
+      .catch(() => ({ results: [] as Array<{ id: number; date: string; memo_no: string; customer_name: string; net_total: number; paid_amount: number; total_profit: number; later_paid: number }> })),
+    c.env.DB.prepare(
+      `SELECT v.id, p.name_en as product_name, v.name_en as variant_name,
+              COALESCE(v.unit, 'Pcs') as unit, v.stock_qty, v.reorder_qty
+       FROM variants v
+       JOIN products p ON p.id = v.product_id
+       WHERE v.is_active = 1 AND v.stock_qty <= v.reorder_qty
+       ORDER BY v.stock_qty ASC, v.id ASC LIMIT 10`
+    )
+      .all<{ id: number; product_name: string; variant_name: string; unit: string; stock_qty: number; reorder_qty: number }>()
+      .catch(() => ({ results: [] as Array<{ id: number; product_name: string; variant_name: string; unit: string; stock_qty: number; reorder_qty: number }> })),
+    getGojPerCoil(c.env.DB),
   ]);
 
   const currentCash = cashLedger.cash_and_bank_total;
@@ -187,8 +235,31 @@ dashboard.get('/', async (c) => {
       date: today,
       count: Number(todaySalesRow?.cnt || 0),
       total: +Number(todaySalesRow?.total || 0).toFixed(2),
-      profit: +Number(todaySalesRow?.profit || 0).toFixed(2),
+      profit: hideCost ? 0 : +Number(todaySalesRow?.profit || 0).toFixed(2),
     },
+    yesterday_sales: {
+      date: yesterday,
+      count: Number(yesterdaySalesRow?.cnt || 0),
+      total: +Number(yesterdaySalesRow?.total || 0).toFixed(2),
+    },
+    recent_sales: recentSalesRes.results.map((r) => {
+      const totalPaid = +(Number(r.paid_amount || 0) + Number(r.later_paid || 0)).toFixed(2);
+      const billDue = +Math.max(0, Number(r.net_total || 0) - totalPaid).toFixed(2);
+      const payment_status = billDue <= 0.01 ? 'paid' : totalPaid > 0.01 ? 'partial' : 'unpaid';
+      return {
+        id: r.id,
+        date: r.date,
+        memo_no: r.memo_no,
+        customer_name: r.customer_name,
+        net_total: +Number(r.net_total || 0).toFixed(2),
+        total_paid: totalPaid,
+        bill_due: billDue,
+        payment_status,
+        total_profit: hideCost ? undefined : +Number(r.total_profit || 0).toFixed(2),
+      };
+    }),
+    low_stock_items: lowStockRes.results,
+    goj_per_coil: gojPerCoil,
     today_cash_snapshot: {
       date: today,
       opening_cash: +openCashToday.toFixed(2),
