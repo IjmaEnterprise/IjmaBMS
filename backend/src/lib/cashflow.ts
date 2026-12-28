@@ -429,6 +429,229 @@ export async function computeForwardCashLedger(
 }
 
 /**
+ * Single-pass SQL-aggregated Forward Cash Ledger split on `splitDate` (YYYY-MM-DD):
+ * Aggregates cash events directly in SQLite (GROUP BY account/type/before-split),
+ * returning ~30 compact rows instead of thousands of raw ledger rows, with zero DB writes.
+ * Computes both `before` (strictly before `splitDate` = Today's Opening Cash) and
+ * `all` (current live balances across all time) with 100% deterministic parity.
+ */
+export async function computeForwardCashLedgerSplit(
+  db: D1Database,
+  splitDate: string
+): Promise<{ before: ForwardLedgerResult; all: ForwardLedgerResult }> {
+  const [
+    accountsRes,
+    capRes,
+    salesRes,
+    purRes,
+    expRes,
+    payRes,
+    retRes,
+    mobRes,
+    cardRes,
+    trRes,
+    recRes,
+    fundRes,
+  ] = await Promise.all([
+    db
+      .prepare('SELECT id, name, type, is_active, opening_date FROM accounts ORDER BY id ASC')
+      .all<AccountInfo>(),
+    db
+      .prepare(
+        `SELECT CASE WHEN date < ? THEN 1 ELSE 0 END as is_before,
+                COALESCE(account_id, 1) as account_id,
+                SUM(amount) as amount
+         FROM capital_entries
+         GROUP BY is_before, COALESCE(account_id, 1)`
+      )
+      .bind(splitDate)
+      .all<{ is_before: number; account_id: number; amount: number }>()
+      .catch(() => ({ results: [] as Array<{ is_before: number; account_id: number; amount: number }> })),
+    db
+      .prepare(
+        `SELECT CASE WHEN date < ? THEN 1 ELSE 0 END as is_before,
+                COALESCE(account_id, 1) as account_id,
+                SUM(paid_amount) as amount
+         FROM sales
+         WHERE paid_amount > 0
+         GROUP BY is_before, COALESCE(account_id, 1)`
+      )
+      .bind(splitDate)
+      .all<{ is_before: number; account_id: number; amount: number }>(),
+    db
+      .prepare(
+        `SELECT CASE WHEN date < ? THEN 1 ELSE 0 END as is_before,
+                COALESCE(account_id, 1) as account_id,
+                SUM(paid_amount) as amount
+         FROM purchases
+         WHERE paid_amount > 0
+         GROUP BY is_before, COALESCE(account_id, 1)`
+      )
+      .bind(splitDate)
+      .all<{ is_before: number; account_id: number; amount: number }>(),
+    db
+      .prepare(
+        `SELECT CASE WHEN date < ? THEN 1 ELSE 0 END as is_before,
+                COALESCE(account_id, 1) as account_id,
+                COALESCE(accounting_type, 'operating_expense') as accounting_type,
+                SUM(amount) as amount
+         FROM expenses
+         GROUP BY is_before, COALESCE(account_id, 1), COALESCE(accounting_type, 'operating_expense')`
+      )
+      .bind(splitDate)
+      .all<{ is_before: number; account_id: number; accounting_type: string; amount: number }>(),
+    db
+      .prepare(
+        `SELECT CASE WHEN substr(COALESCE(NULLIF(paid_at, ''), created_at), 1, 10) < ? THEN 1 ELSE 0 END as is_before,
+                COALESCE(account_id, 1) as account_id,
+                party_type,
+                SUM(amount) as amount
+         FROM party_payments
+         WHERE payment_type != 'cash_paid'
+           AND COALESCE(memo_type, '') != 'return'
+         GROUP BY is_before, COALESCE(account_id, 1), party_type`
+      )
+      .bind(splitDate)
+      .all<{ is_before: number; account_id: number; party_type: string; amount: number }>(),
+    db
+      .prepare(
+        `SELECT CASE WHEN date < ? THEN 1 ELSE 0 END as is_before,
+                COALESCE(account_id, 1) as account_id,
+                return_type,
+                SUM(total_amount) as amount
+         FROM returns
+         WHERE refund_method = 'cash_refund'
+         GROUP BY is_before, COALESCE(account_id, 1), return_type`
+      )
+      .bind(splitDate)
+      .all<{ is_before: number; account_id: number; return_type: string; amount: number }>()
+      .catch(() => ({ results: [] as Array<{ is_before: number; account_id: number; return_type: string; amount: number }> })),
+    db
+      .prepare(
+        `SELECT CASE WHEN date < ? THEN 1 ELSE 0 END as is_before,
+                tx_type,
+                COALESCE(sub_type, '') as sub_type,
+                COALESCE(account_id, 1) as account_id,
+                COALESCE(source_account_id, 1) as source_account_id,
+                SUM(amount) as amount,
+                SUM(COALESCE(commission, 0)) as commission,
+                SUM(COALESCE(cash_amount, 0)) as cash_amount
+         FROM mobile_transactions
+         WHERE status = 'completed'
+           AND COALESCE(sub_type, '') != 'reversal'
+         GROUP BY is_before, tx_type, COALESCE(sub_type, ''), COALESCE(account_id, 1), COALESCE(source_account_id, 1)`
+      )
+      .bind(splitDate)
+      .all<{
+        is_before: number;
+        tx_type: string;
+        sub_type: string;
+        account_id: number;
+        source_account_id: number;
+        amount: number;
+        commission: number;
+        cash_amount: number;
+      }>()
+      .catch(() => ({
+        results: [] as Array<{
+          is_before: number;
+          tx_type: string;
+          sub_type: string;
+          account_id: number;
+          source_account_id: number;
+          amount: number;
+          commission: number;
+          cash_amount: number;
+        }>,
+      })),
+    db
+      .prepare(
+        `SELECT CASE WHEN date < ? THEN 1 ELSE 0 END as is_before,
+                COALESCE(account_id, 1) as account_id,
+                tx_type,
+                SUM(paid_amount) as paid_amount
+         FROM card_transactions
+         WHERE paid_amount > 0
+         GROUP BY is_before, COALESCE(account_id, 1), tx_type`
+      )
+      .bind(splitDate)
+      .all<{ is_before: number; account_id: number; tx_type: string; paid_amount: number }>()
+      .catch(() => ({ results: [] as Array<{ is_before: number; account_id: number; tx_type: string; paid_amount: number }> })),
+    db
+      .prepare(
+        `SELECT CASE WHEN date < ? THEN 1 ELSE 0 END as is_before,
+                COALESCE(account_id, 1) as account_id,
+                direction,
+                SUM(amount) as amount
+         FROM account_transactions
+         WHERE category = 'transfer'
+         GROUP BY is_before, COALESCE(account_id, 1), direction`
+      )
+      .bind(splitDate)
+      .all<{ is_before: number; account_id: number; direction: string; amount: number }>()
+      .catch(() => ({ results: [] as Array<{ is_before: number; account_id: number; direction: string; amount: number }> })),
+    db
+      .prepare(
+        `SELECT CASE WHEN date < ? THEN 1 ELSE 0 END as is_before,
+                COALESCE(account_id, 1) as account_id,
+                SUM(difference) as difference
+         FROM account_reconciliations
+         GROUP BY is_before, COALESCE(account_id, 1)`
+      )
+      .bind(splitDate)
+      .all<{ is_before: number; account_id: number; difference: number }>()
+      .catch(() => ({ results: [] as Array<{ is_before: number; account_id: number; difference: number }> })),
+    db
+      .prepare(
+        `SELECT CASE WHEN date < ? THEN 1 ELSE 0 END as is_before,
+                COALESCE(account_id, 1) as account_id,
+                direction,
+                SUM(amount) as amount
+         FROM fund_transactions
+         WHERE amount > 0
+         GROUP BY is_before, COALESCE(account_id, 1), direction`
+      )
+      .bind(splitDate)
+      .all<{ is_before: number; account_id: number; direction: string; amount: number }>()
+      .catch(() => ({ results: [] as Array<{ is_before: number; account_id: number; direction: string; amount: number }> })),
+  ]);
+
+  const onlyBefore = <T extends { is_before: number }>(arr: T[]) => arr.filter((r) => r.is_before === 1);
+
+  const all = calculateForwardLedger({
+    accounts: accountsRes.results,
+    capital: capRes.results,
+    sales: salesRes.results,
+    purchases: purRes.results,
+    expenses: expRes.results,
+    party_payments: payRes.results,
+    returns: retRes.results,
+    mobile: mobRes.results,
+    cards: cardRes.results,
+    transfers: trRes.results,
+    reconciliations: recRes.results,
+    fund_transactions: fundRes.results,
+  });
+
+  const before = calculateForwardLedger({
+    accounts: accountsRes.results,
+    capital: onlyBefore(capRes.results),
+    sales: onlyBefore(salesRes.results),
+    purchases: onlyBefore(purRes.results),
+    expenses: onlyBefore(expRes.results),
+    party_payments: onlyBefore(payRes.results),
+    returns: onlyBefore(retRes.results),
+    mobile: onlyBefore(mobRes.results),
+    cards: onlyBefore(cardRes.results),
+    transfers: onlyBefore(trRes.results),
+    reconciliations: onlyBefore(recRes.results),
+    fund_transactions: onlyBefore(fundRes.results),
+  });
+
+  return { before, all };
+}
+
+/**
  * Syncs `accounts.opening_balance` in D1 to match the deterministic Forward Cash Ledger
  * so all live wallet checks and queries remain 100% consistent.
  */

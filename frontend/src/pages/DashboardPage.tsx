@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Link, useOutletContext } from 'react-router-dom';
 import {
   Wallet,
@@ -111,12 +111,18 @@ interface DashboardStats {
     unpaid_bills_count: number;
     unpaid_bills: Array<{ name: string; amount: number }>;
   };
+  accounts?: { id: number; name: string; type: string; opening_balance: number }[];
+  cards_by_operator?: Record<string, { qty: number; face_value: number; cost_value: number }>;
+  chart_days?: Array<{ date: string; sales_total: number; purchases_total: number; sales_profit?: number; mfs_profit?: number }>;
+  today_sold_items?: SoldItemRow[];
 }
 
-interface DaybookSummary {
-  accounts: { id: number; name: string; type: string; opening_balance: number }[];
-  cards_by_operator?: Record<string, { qty: number; face_value: number; cost_value: number }>;
-  days: { date: string; sales_total: number; purchases_total: number; sales_profit?: number; mfs_profit?: number }[];
+interface ChartDayRow {
+  date: string;
+  sales_total: number;
+  purchases_total: number;
+  sales_profit?: number;
+  mfs_profit?: number;
 }
 
 interface SoldItemRow {
@@ -160,8 +166,22 @@ export default function DashboardPage() {
   const mask0 = (n: number, prefix = '৳ ') => (privacyMode ? '৳ •••••' : `${prefix}${fmt0(n)}`);
   const mask2 = (n: number, prefix = '৳ ') => (privacyMode ? '৳ •••••' : `${prefix}${fmt2(n)}`);
 
-  const [stats, setStats] = useState<DashboardStats | null>(null);
-  const [daybook, setDaybook] = useState<DaybookSummary | null>(null);
+  const todayStr = new Date().toISOString().slice(0, 10);
+  const d7 = new Date();
+  d7.setDate(d7.getDate() - 6);
+  const defaultChartFrom = d7.toISOString().slice(0, 10);
+
+  const [stats, setStats] = useState<DashboardStats | null>(() => {
+    try {
+      const cached = sessionStorage.getItem('dash_stats_cache_v2');
+      if (!cached) return null;
+      const parsed = JSON.parse(cached) as DashboardStats;
+      return parsed?.today_sales?.date === todayStr ? parsed : null;
+    } catch {
+      return null;
+    }
+  });
+  const [chartRows, setChartRows] = useState<ChartDayRow[]>(() => stats?.chart_days || []);
   const [refreshing, setRefreshing] = useState(false);
   const [showSeries, setShowSeries] = useState({ sales: true, purchases: true, profit: true });
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
@@ -170,8 +190,7 @@ export default function DashboardPage() {
   const [sideTab, setSideTab] = useState<'wallets' | 'dues' | 'low_stock'>('wallets');
   const [dueSide, setDueSide] = useState<'customers' | 'suppliers'>('customers');
   const [tableTab, setTableTab] = useState<'items' | 'memos'>('items');
-  const [tableTabTouched, setTableTabTouched] = useState(false);
-  const [rangePreset, setRangePreset] = useState<'7d' | '14d' | 'month' | 'custom'>('14d');
+  const [rangePreset, setRangePreset] = useState<'7d' | '14d' | 'month' | 'custom'>('7d');
   const [hiddenWallets, setHiddenWallets] = useState<number[]>(() => {
     try {
       return JSON.parse(localStorage.getItem('dash_hidden_wallets') || '[]');
@@ -188,13 +207,11 @@ export default function DashboardPage() {
     });
   };
 
-  const todayStr = new Date().toISOString().slice(0, 10);
-  const d14 = new Date();
-  d14.setDate(d14.getDate() - 13);
-  const [chartFrom, setChartFrom] = useState(d14.toISOString().slice(0, 10));
+  const [chartFrom, setChartFrom] = useState(defaultChartFrom);
   const [chartTo, setChartTo] = useState(todayStr);
   const [soldDate, setSoldDate] = useState(todayStr);
-  const [soldItems, setSoldItems] = useState<SoldItemRow[]>([]);
+  const [soldItems, setSoldItems] = useState<SoldItemRow[]>(() => stats?.today_sold_items || []);
+  const didInitChartRef = useRef(false);
 
   const applyRangePreset = (preset: '7d' | '14d' | 'month') => {
     setRangePreset(preset);
@@ -211,60 +228,69 @@ export default function DashboardPage() {
     setChartTo(to);
   };
 
-  const loadStats = useCallback(async () => {
+  // Single fast request loads ALL dashboard data (KPIs, cash snapshot, wallets, 7D chart, today's sold items, MFS, top products, expenses)
+  const loadStats = useCallback(async (from = chartFrom, to = chartTo) => {
     try {
-      const res = await api<DashboardStats>('/api/dashboard');
+      const res = await api<DashboardStats>(`/api/dashboard?chart_from=${from}&chart_to=${to}`);
       setStats(res);
-    } catch {
-      // ignore
-    }
-  }, []);
-
-  const loadDaybook = useCallback(async () => {
-    if (!canAccounts) return;
-    try {
-      const res = await api<DaybookSummary>(`/api/dashboard/daybook?from=${chartFrom}&to=${chartTo}`);
-      setDaybook(res);
-    } catch {
-      // ignore
-    }
-  }, [chartFrom, chartTo, canAccounts]);
-
-  const loadSoldItems = useCallback(async () => {
-    try {
-      const res = await api<{ days: Array<{ sold_items: SoldItemRow[] }> }>(
-        `/api/dashboard/daily-board?from=${soldDate}&to=${soldDate}`
-      );
-      const list = res.days?.[0]?.sold_items || [];
-      setSoldItems(list);
-      // Smart fallback: if today has 0 sold items and user hasn't manually picked a tab, show Latest 10 Memos so dashboard isn't empty in the morning
-      if (!tableTabTouched && soldDate === todayStr && list.length === 0) {
-        setTableTab('memos');
+      if (res.chart_days) setChartRows(res.chart_days);
+      if (soldDate === todayStr && res.today_sold_items) {
+        setSoldItems(res.today_sold_items);
+      }
+      try {
+        sessionStorage.setItem('dash_stats_cache_v2', JSON.stringify(res));
+      } catch {
+        // ignore quota errors
       }
     } catch {
-      setSoldItems([]);
+      // ignore
     }
-  }, [soldDate, tableTabTouched, todayStr]);
+  }, [chartFrom, chartTo, soldDate, todayStr]);
 
+  // Initial mount: strictly 1 HTTP request!
   useEffect(() => {
-    loadStats();
-  }, [loadStats]);
+    loadStats(defaultChartFrom, todayStr);
+  }, []);
 
+  // Only call ultra-fast /chart when user switches chart range away from initial 7D default
   useEffect(() => {
-    loadDaybook();
-  }, [loadDaybook]);
+    if (!canAccounts) return;
+    if (!didInitChartRef.current) {
+      didInitChartRef.current = true;
+      return;
+    }
+    if (chartFrom === defaultChartFrom && chartTo === todayStr && stats?.chart_days) {
+      setChartRows(stats.chart_days);
+      return;
+    }
+    api<{ days: ChartDayRow[] }>(`/api/dashboard/chart?from=${chartFrom}&to=${chartTo}`)
+      .then((res) => setChartRows(res.days || []))
+      .catch(() => {});
+  }, [chartFrom, chartTo, canAccounts]);
 
+  // Only call /daily-board when user picks a past date (today's items already arrived in the 1st call!)
   useEffect(() => {
-    loadSoldItems();
-  }, [loadSoldItems]);
+    if (soldDate === todayStr) {
+      if (stats?.today_sold_items) setSoldItems(stats.today_sold_items);
+      return;
+    }
+    api<{ days: Array<{ sold_items: SoldItemRow[] }> }>(`/api/dashboard/daily-board?from=${soldDate}&to=${soldDate}`)
+      .then((res) => setSoldItems(res.days?.[0]?.sold_items || []))
+      .catch(() => setSoldItems([]));
+  }, [soldDate, todayStr]);
 
   const handleRefreshAll = async () => {
     setRefreshing(true);
-    await Promise.all([loadStats(), loadDaybook(), loadSoldItems()]);
+    await loadStats(chartFrom, chartTo);
+    if (soldDate !== todayStr) {
+      await api<{ days: Array<{ sold_items: SoldItemRow[] }> }>(`/api/dashboard/daily-board?from=${soldDate}&to=${soldDate}`)
+        .then((res) => setSoldItems(res.days?.[0]?.sold_items || []))
+        .catch(() => {});
+    }
     setRefreshing(false);
   };
 
-  const todaySalesTotal = stats?.today_sales?.total ?? daybook?.days?.find((d) => d.date === todayStr)?.sales_total ?? 0;
+  const todaySalesTotal = stats?.today_sales?.total ?? 0;
   const todaySalesCount = stats?.today_sales?.count ?? 0;
   const todaySalesProfit = stats?.today_sales?.profit ?? 0;
   const yestSalesTotal = stats?.yesterday_sales?.total ?? 0;
@@ -278,7 +304,7 @@ export default function DashboardPage() {
   const cashSnap = stats?.today_cash_snapshot;
   const gojPerCoil = stats?.goj_per_coil ?? 108;
 
-  const dayMap = new Map((daybook?.days || []).map((d) => [d.date, d]));
+  const dayMap = new Map(chartRows.map((d) => [d.date, d]));
   const chartDays: Array<{ date: string; sales_total: number; purchases_total: number; sales_profit?: number; mfs_profit?: number }> = [];
   {
     const start = new Date(chartFrom + 'T00:00:00');
@@ -296,7 +322,8 @@ export default function DashboardPage() {
   const rangePurchasesSum = chartDays.reduce((s, d) => s + d.purchases_total, 0);
   const rangeProfitSum = chartDays.reduce((s, d) => s + (d.sales_profit || 0) + (d.mfs_profit || 0), 0);
 
-  const accounts = daybook?.accounts || [];
+  const accounts = stats?.accounts || [];
+  const cardsByOp = stats?.cards_by_operator || {};
 
   const getWalletBrand = (name: string) => {
     const n = name.toLowerCase();
@@ -936,22 +963,16 @@ export default function DashboardPage() {
             <div className="inline-flex rounded-xl bg-[#f4f5fb] p-1">
               <button
                 type="button"
-                onClick={() => {
-                  setTableTab('items');
-                  setTableTabTouched(true);
-                }}
+                onClick={() => setTableTab('items')}
                 className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition ${
                   tableTab === 'items' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-500 hover:text-slate-800'
                 }`}
               >
-                Products Sold ({soldItems.length})
+                {soldDate === todayStr ? 'Today Sold' : 'Products Sold'} ({soldItems.length})
               </button>
               <button
                 type="button"
-                onClick={() => {
-                  setTableTab('memos');
-                  setTableTabTouched(true);
-                }}
+                onClick={() => setTableTab('memos')}
                 className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition ${
                   tableTab === 'memos' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-500 hover:text-slate-800'
                 }`}
@@ -961,15 +982,23 @@ export default function DashboardPage() {
             </div>
 
             {tableTab === 'items' ? (
-              <input
-                type="date"
-                value={soldDate}
-                onChange={(e) => {
-                  setSoldDate(e.target.value);
-                  setTableTabTouched(true);
-                }}
-                className="px-3 py-1.5 rounded-xl bg-[#f8f9fc] border border-[#eceef5] text-xs font-medium text-slate-600"
-              />
+              <div className="flex items-center gap-1.5">
+                {soldDate !== todayStr && (
+                  <button
+                    type="button"
+                    onClick={() => setSoldDate(todayStr)}
+                    className="px-2.5 py-1.5 rounded-xl bg-indigo-50 hover:bg-indigo-100 text-indigo-600 text-[11px] font-semibold transition-colors"
+                  >
+                    Today
+                  </button>
+                )}
+                <input
+                  type="date"
+                  value={soldDate}
+                  onChange={(e) => setSoldDate(e.target.value)}
+                  className="px-3 py-1.5 rounded-xl bg-[#f8f9fc] border border-[#eceef5] text-xs font-medium text-slate-600"
+                />
+              </div>
             ) : (
               <Link to="/sales" className="text-xs font-semibold text-indigo-600 hover:underline">
                 All Sales →
@@ -1181,14 +1210,14 @@ export default function DashboardPage() {
                     if (hiddenWallets.includes(a.id)) return false;
                     const bal = Number(a.opening_balance || 0);
                     const opKey = a.name.split(' ')[0].toUpperCase();
-                    const opCard = daybook?.cards_by_operator?.[opKey];
+                    const opCard = cardsByOp[opKey];
                     if (hideZeroWallets && bal === 0 && !(opCard && opCard.qty > 0)) return false;
                     return true;
                   })
                   .map((a) => {
                     const bal = Number(a.opening_balance || 0);
                     const opKey = a.name.split(' ')[0].toUpperCase();
-                    const opCard = daybook?.cards_by_operator?.[opKey];
+                    const opCard = cardsByOp[opKey];
                     const brand = getWalletBrand(a.name);
                     const Icon = a.type === 'bank' ? Landmark : a.type === 'mfs' ? Smartphone : Wallet;
                     return (
