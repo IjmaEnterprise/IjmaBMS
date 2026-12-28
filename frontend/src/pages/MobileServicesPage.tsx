@@ -934,7 +934,16 @@ export default function MobileServicesPage() {
                     )}
                     {t.status === 'completed' && t.sub_type !== 'reversal' && t.sub_type !== 'transfer' && (
                       <button
-                        onClick={() => setEditTx({ ...t })}
+                        onClick={() =>
+                          setEditTx({
+                            ...t,
+                            paid_amount: Number(t.paid_amount ?? t.cash_amount ?? 0),
+                            fee_amount: Number(t.fee_amount ?? 0),
+                            customer_name: t.customer_name || '',
+                            customer_phone: t.customer_phone || '',
+                            note: t.note || '',
+                          })
+                        }
                         title="Edit Transaction"
                         className="p-1 rounded text-amber-600 hover:bg-amber-50"
                       >
@@ -975,12 +984,12 @@ export default function MobileServicesPage() {
                   method: 'PUT',
                   body: JSON.stringify({
                     date: editTx.date,
-                    amount: editTx.amount,
-                    fee_amount: editTx.fee_amount,
-                    paid_amount: editTx.paid_amount,
-                    customer_name: editTx.customer_name,
-                    customer_phone: editTx.customer_phone,
-                    note: editTx.note,
+                    amount: Number(editTx.amount || 0),
+                    fee_amount: Number(editTx.fee_amount || 0),
+                    paid_amount: Number(editTx.paid_amount ?? editTx.cash_amount ?? 0),
+                    customer_name: editTx.customer_name || '',
+                    customer_phone: editTx.customer_phone || '',
+                    note: editTx.note || '',
                   }),
                 });
                 setEditTx(null);
@@ -1003,7 +1012,11 @@ export default function MobileServicesPage() {
                 <input type="date" value={editTx.date} onChange={(e) => setEditTx({ ...editTx, date: e.target.value })} className="w-full px-2.5 py-1.5 rounded border border-slate-300" />
               </div>
               <div>
-                <label className="block text-slate-600 mb-1">Amount (৳)</label>
+                <label className="block text-slate-600 mb-1">
+                  {editTx.sub_type === 'sim_load' || editTx.sub_type === 'mfs_load'
+                    ? 'Received in Wallet (৳)'
+                    : 'Amount (৳)'}
+                </label>
                 <NumInput min={0} value={editTx.amount} onChange={(v) => setEditTx({ ...editTx, amount: v })} className="w-full px-2.5 py-1.5 rounded border border-slate-300" />
               </div>
               <div>
@@ -1011,7 +1024,11 @@ export default function MobileServicesPage() {
                 <NumInput min={0} value={editTx.fee_amount} onChange={(v) => setEditTx({ ...editTx, fee_amount: v })} className="w-full px-2.5 py-1.5 rounded border border-slate-300" />
               </div>
               <div>
-                <label className="block text-slate-600 mb-1">Cash Paid / Recv (৳)</label>
+                <label className="block text-slate-600 mb-1">
+                  {editTx.sub_type === 'sim_load' || editTx.sub_type === 'mfs_load'
+                    ? 'Cash Paid (৳)'
+                    : 'Cash Paid / Recv (৳)'}
+                </label>
                 <NumInput min={0} value={editTx.paid_amount} onChange={(v) => setEditTx({ ...editTx, paid_amount: v })} className="w-full px-2.5 py-1.5 rounded border border-slate-300" />
               </div>
               <div>

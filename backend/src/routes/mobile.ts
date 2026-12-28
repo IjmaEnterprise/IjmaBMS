@@ -286,83 +286,93 @@ mobile.put('/tx/:id', async (c) => {
 
   const b = await c.req.json<{
     date?: string;
+    account_id?: number;
+    source_account_id?: number;
     amount?: number;
     fee_amount?: number;
     paid_amount?: number;
-    customer_name?: string;
-    customer_phone?: string;
-    note?: string;
+    customer_name?: string | null;
+    customer_phone?: string | null;
+    note?: string | null;
   }>();
 
   const subType = String(old.sub_type || 'recharge');
-  const accountId = Number(old.account_id);
-  const sourceId = Number(old.source_account_id || 1);
-  const oldAmt = Number(old.amount || 0);
-  const oldCash = Number(old.cash_amount || 0);
+  const oldAccountId = Number(old.account_id);
+  const oldSourceId = Number(old.source_account_id || 1);
+  const newAccountId = b.account_id ? Number(b.account_id) : oldAccountId;
+  const newSourceId = b.source_account_id ? Number(b.source_account_id) : oldSourceId;
 
-  // 1. Revert old balance impact
-  if (subType === 'sim_load' || subType === 'mfs_load') {
-    await c.env.DB.prepare('UPDATE accounts SET opening_balance = ROUND(opening_balance + ?, 2) WHERE id = ?').bind(oldCash, sourceId).run();
-    await c.env.DB.prepare('UPDATE accounts SET opening_balance = ROUND(opening_balance - ?, 2) WHERE id = ?').bind(oldAmt, accountId).run();
-  } else if (subType === 'cash_out') {
-    await c.env.DB.prepare('UPDATE accounts SET opening_balance = ROUND(opening_balance - ?, 2) WHERE id = ?').bind(oldAmt, accountId).run();
-    await c.env.DB.prepare('UPDATE accounts SET opening_balance = ROUND(opening_balance + ?, 2) WHERE id = ?').bind(oldCash, sourceId).run();
-  } else {
-    await c.env.DB.prepare('UPDATE accounts SET opening_balance = ROUND(opening_balance + ?, 2) WHERE id = ?').bind(oldAmt, accountId).run();
-    if (oldCash > 0) {
-      await c.env.DB.prepare('UPDATE accounts SET opening_balance = ROUND(opening_balance - ?, 2) WHERE id = ?').bind(oldCash, sourceId).run();
-    }
+  let newAccountName = String(old.account_name || '');
+  if (newAccountId !== oldAccountId) {
+    const accRow = await c.env.DB.prepare('SELECT id, name FROM accounts WHERE id = ?')
+      .bind(newAccountId)
+      .first<{ id: number; name: string }>();
+    if (!accRow) return c.json({ error: 'Selected wallet account not found' }, 404);
+    newAccountName = accRow.name;
   }
 
-  // 2. Compute new values
-  const newAmt = b.amount !== undefined ? round2(b.amount) : oldAmt;
-  const newFee = b.fee_amount !== undefined ? round2(b.fee_amount) : Number(old.fee_amount || 0);
+  const oldAmt = Number(old.amount || 0);
+  const oldCash = Number(old.cash_amount || 0);
+  const newAmt = b.amount !== undefined && b.amount !== null ? round2(b.amount) : oldAmt;
+  if (!Number.isFinite(newAmt) || newAmt <= 0) {
+    return c.json({ error: 'Amount must be greater than 0' }, 400);
+  }
+  const newFee = b.fee_amount !== undefined && b.fee_amount !== null ? round2(b.fee_amount) : Number(old.fee_amount || 0);
   const costRatio = Number(old.cost_ratio_snapshot || 1);
   let newCash = oldCash;
   let newProfit = Number(old.profit_amount || 0);
   let newDue = Number(old.due_amount || 0);
+  let newCommission = newFee;
 
   if (subType === 'sim_load' || subType === 'mfs_load') {
-    newCash = b.paid_amount !== undefined ? round2(b.paid_amount) : oldCash;
-    await c.env.DB.prepare('UPDATE accounts SET opening_balance = ROUND(opening_balance - ?, 2) WHERE id = ?').bind(newCash, sourceId).run();
-    await c.env.DB.prepare('UPDATE accounts SET opening_balance = ROUND(opening_balance + ?, 2) WHERE id = ?').bind(newAmt, accountId).run();
+    newCash = b.paid_amount !== undefined && b.paid_amount !== null ? round2(b.paid_amount) : oldCash;
+    if (newCash <= 0) return c.json({ error: 'Cash paid must be greater than 0' }, 400);
+    newCommission = subType === 'sim_load' ? round2(newAmt - newCash) : newFee;
+    newProfit = 0;
+    newDue = 0;
   } else if (subType === 'cash_out') {
     newCash = round2(Math.max(0, newAmt - newFee));
     newProfit = newFee;
-    await c.env.DB.prepare('UPDATE accounts SET opening_balance = ROUND(opening_balance + ?, 2) WHERE id = ?').bind(newAmt, accountId).run();
-    await c.env.DB.prepare('UPDATE accounts SET opening_balance = ROUND(opening_balance - ?, 2) WHERE id = ?').bind(newCash, sourceId).run();
+    newCommission = newFee;
+    newDue = 0;
   } else {
     const expected = round2(newAmt + newFee);
-    newCash = b.paid_amount !== undefined ? round2(b.paid_amount) : expected;
+    newCash = b.paid_amount !== undefined && b.paid_amount !== null ? round2(b.paid_amount) : expected;
     newDue = round2(Math.max(0, expected - newCash));
     newProfit = subType === 'recharge' ? round2(newAmt - newAmt * costRatio + newFee) : newFee;
-    await c.env.DB.prepare('UPDATE accounts SET opening_balance = ROUND(opening_balance - ?, 2) WHERE id = ?').bind(newAmt, accountId).run();
-    if (newCash > 0) {
-      await c.env.DB.prepare('UPDATE accounts SET opening_balance = ROUND(opening_balance + ?, 2) WHERE id = ?').bind(newCash, sourceId).run();
-    }
+    newCommission = newFee;
   }
+
+  const safeDate = (b.date && String(b.date).trim()) || String(old.date || '');
+  const safeCustName = b.customer_name !== undefined ? String(b.customer_name ?? '').trim() : String(old.customer_name ?? '');
+  const safeCustPhone = b.customer_phone !== undefined ? String(b.customer_phone ?? '').trim() : String(old.customer_phone ?? '');
+  const safeNote = b.note !== undefined ? String(b.note ?? '').trim() : String(old.note ?? '');
 
   await c.env.DB.prepare(
     `UPDATE mobile_transactions
-     SET date = ?, amount = ?, fee_amount = ?, commission = ?, cash_amount = ?, profit_amount = ?, paid_amount = ?, due_amount = ?, customer_name = ?, customer_phone = ?, note = ?
+     SET date = ?, account_id = ?, account_name = ?, source_account_id = ?, amount = ?, fee_amount = ?, commission = ?, cash_amount = ?, profit_amount = ?, paid_amount = ?, due_amount = ?, customer_name = ?, customer_phone = ?, note = ?
      WHERE id = ?`
   )
     .bind(
-      b.date || String(old.date),
+      safeDate,
+      newAccountId,
+      newAccountName,
+      newSourceId,
       newAmt,
       newFee,
-      newFee,
+      newCommission,
       newCash,
       newProfit,
       newCash,
       newDue,
-      b.customer_name !== undefined ? b.customer_name.trim() : String(old.customer_name || ''),
-      b.customer_phone !== undefined ? b.customer_phone.trim() : String(old.customer_phone || ''),
-      b.note !== undefined ? b.note.trim() : String(old.note || ''),
+      safeCustName,
+      safeCustPhone,
+      safeNote,
       id
     )
     .run();
 
+  await syncAccountBalances(c.env.DB);
   return c.json({ ok: true });
 });
 
@@ -423,6 +433,7 @@ mobile.post('/tx/:id/reverse', requireRole('admin', 'accounts'), async (c) => {
     )
     .run();
 
+  await syncAccountBalances(c.env.DB);
   return c.json({ ok: true });
 });
 
@@ -451,6 +462,7 @@ mobile.post('/tx/:id/collect-due', async (c) => {
     .bind(collectAmt, cashAccountId)
     .run();
 
+  await syncAccountBalances(c.env.DB);
   return c.json({ ok: true });
 });
 

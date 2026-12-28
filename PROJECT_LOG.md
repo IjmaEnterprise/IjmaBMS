@@ -339,3 +339,15 @@
   - Verified full Backup → Drop Tables → Restore cycle (`2,249 / 2,249` rows restored, `0` skipped, `0` FK violations, `0.00` Cash & P&L discrepancy).
 - **Next Steps:**
   - Pull on Home PC (`git pull --rebase origin main`) to stay in sync.
+
+---
+
+## 2026-12-28 — Fix Flexiload & MFS Transaction History Edit 500 Error
+- **Root Cause Found:**
+  - `PUT /api/mobile/tx/:id` (`backend/src/routes/mobile.ts`) called `.trim()` directly on `b.customer_name`, `b.customer_phone`, and `b.note` whenever `!== undefined`. Because `POST /load` leaves `customer_phone` as `NULL` in D1 and `MobileServicesPage.tsx` passed raw `{ ...t }` values (sending `null` in JSON), `null !== undefined` evaluated to `true` and threw `TypeError: Cannot read properties of null (reading 'trim')` (HTTP 500).
+  - Also fixed `sim_load` edits overwriting `commission` with `fee_amount` (`0`) instead of `received - cash_paid`, added `syncAccountBalances(c.env.DB)` across `PUT /tx/:id`, `POST /tx/:id/reverse`, and `POST /tx/:id/collect-due`, and updated `MobileServicesPage.tsx` Edit modal to normalize nullable fields and display clear `Received in Wallet (৳)` / `Cash Paid (৳)` labels for loads.
+- **Live Deployment:**
+  - **Backend (`ijma-bms-api`)**: Version `3fbb0d59-b847-48d6-ba8f-b52d9573959e` (`200 OK`).
+  - **Frontend (`ijma-bms-web`)**: Version `5e1dea94-33b5-454e-9453-ce76d28481c0` (bundle `index-CuLI7HAU.js`).
+- **Next Steps:**
+  - Pull on Home PC (`git pull --rebase origin main`).
