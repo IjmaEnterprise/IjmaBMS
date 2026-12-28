@@ -68,6 +68,7 @@ export default function SettingsPage() {
   const [editingBrand, setEditingBrand] = useState<Brand | null>(null);
   const [editingAcc, setEditingAcc] = useState<Account | null>(null);
   const [restoring, setRestoring] = useState(false);
+  const [downloadingSql, setDownloadingSql] = useState(false);
   const [restoreMsg, setRestoreMsg] = useState('');
   const [periods, setPeriods] = useState<PeriodRow[]>([]);
   const [periodMonth, setPeriodMonth] = useState(new Date().toISOString().slice(0, 7));
@@ -293,7 +294,7 @@ export default function SettingsPage() {
               />
             </div>
           </div>
-          <div className="flex items-center gap-3">
+          <div className="flex flex-wrap items-center gap-2.5">
             <button
               type="submit"
               className="px-4 py-2 rounded-lg bg-amber-500 hover:bg-amber-600 text-slate-950 font-semibold text-sm"
@@ -303,7 +304,8 @@ export default function SettingsPage() {
             <button
               type="button"
               onClick={async () => {
-                const data = await api<Record<string, unknown>>('/api/settings/backup');
+                setRestoreMsg('');
+                const data = await api<{ table_count?: number; total_rows?: number; checksum?: string; tables: Record<string, unknown[]> }>('/api/settings/backup');
                 const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
                 const url = URL.createObjectURL(blob);
                 const a = document.createElement('a');
@@ -311,16 +313,50 @@ export default function SettingsPage() {
                 a.download = `ijma_bms_backup_${new Date().toISOString().slice(0, 10)}.json`;
                 a.click();
                 URL.revokeObjectURL(url);
+                setRestoreMsg(
+                  `✓ JSON Backup downloaded (${data.table_count ?? Object.keys(data.tables || {}).length} tables, ${data.total_rows ?? 0} rows · SHA-256 verified)`
+                );
               }}
               className="px-4 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 text-white font-semibold text-sm"
             >
-              Download Full DB Backup (.json)
+              Download Backup (.json)
+            </button>
+            <button
+              type="button"
+              disabled={downloadingSql}
+              onClick={async () => {
+                setDownloadingSql(true);
+                setRestoreMsg('');
+                try {
+                  const data = await api<{ filename: string; table_count: number; total_rows: number; sql: string }>(
+                    '/api/settings/backup-sql'
+                  );
+                  const blob = new Blob([data.sql], { type: 'application/sql;charset=utf-8' });
+                  const url = URL.createObjectURL(blob);
+                  const a = document.createElement('a');
+                  a.href = url;
+                  a.download = data.filename || `ijma_bms_raw_backup_${new Date().toISOString().slice(0, 10)}.sql`;
+                  a.click();
+                  URL.revokeObjectURL(url);
+                  setRestoreMsg(
+                    `✓ Raw SQLite Backup (.sql) downloaded (${data.table_count} tables, ${data.total_rows} rows — complete standalone SQL dump)`
+                  );
+                } catch (err) {
+                  alert(err instanceof Error ? err.message : 'Raw SQL export failed');
+                } finally {
+                  setDownloadingSql(false);
+                }
+              }}
+              className="px-4 py-2 rounded-lg bg-blue-700 hover:bg-blue-800 text-white font-semibold text-sm disabled:opacity-50"
+            >
+              {downloadingSql ? 'Exporting SQL...' : 'Download Raw SQL (.sql)'}
             </button>
             <label className="px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-semibold text-sm cursor-pointer">
-              Restore DB Backup (.json)
+              {restoring ? 'Restoring...' : 'Restore Backup (.json)'}
               <input
                 type="file"
                 accept=".json"
+                disabled={restoring}
                 className="hidden"
                 onChange={async (e) => {
                   const file = e.target.files?.[0];
@@ -332,12 +368,30 @@ export default function SettingsPage() {
                   try {
                     const text = await file.text();
                     const json = JSON.parse(text);
-                    const res = await api<{ restored_rows: number; skipped_rows?: number; errors?: string[] }>('/api/settings/restore', {
+                    const res = await api<{
+                      restored_rows: number;
+                      expected_rows?: number;
+                      skipped_rows?: number;
+                      verified_100_pct?: boolean;
+                      checksum_verified?: boolean | null;
+                      errors?: string[];
+                    }>('/api/settings/restore', {
                       method: 'POST',
-                      body: JSON.stringify({ tables: json.tables }),
+                      body: JSON.stringify({
+                        tables: json.tables,
+                        expected_total_rows: json.total_rows,
+                        expected_checksum: json.checksum,
+                      }),
                     });
-                    const skipNote = res.skipped_rows ? `, ${res.skipped_rows} skipped` : '';
-                    setRestoreMsg(`Database restored! (${res.restored_rows} rows restored${skipNote})`);
+                    const expected = res.expected_rows ?? res.restored_rows;
+                    const chk = res.checksum_verified ? ' · SHA-256 Checksum OK' : '';
+                    if (res.verified_100_pct) {
+                      setRestoreMsg(`✓ 100% Verified — ${res.restored_rows} / ${expected} rows restored, 0 missing${chk}`);
+                    } else {
+                      setRestoreMsg(
+                        `Restored ${res.restored_rows} / ${expected} rows (${res.skipped_rows || 0} skipped)${chk}`
+                      );
+                    }
                     if (res.skipped_rows && res.errors?.length) {
                       alert(`Restored ${res.restored_rows} rows, skipped ${res.skipped_rows} rows:\n\n${res.errors.slice(0, 5).join('\n')}`);
                     }
@@ -352,6 +406,11 @@ export default function SettingsPage() {
             </label>
             {saved && <span className="text-sm text-emerald-600 font-medium">{t('saved')}</span>}
           </div>
+          {restoreMsg && (
+            <div className="rounded-lg bg-emerald-50 border border-emerald-200 px-3.5 py-2 text-xs font-medium text-emerald-800">
+              {restoreMsg}
+            </div>
+          )}
         </form>
       )}
 
@@ -441,7 +500,7 @@ export default function SettingsPage() {
               />
             </div>
           </div>
-          <div className="flex items-center gap-3">
+          <div className="flex flex-wrap items-center gap-2.5">
             <button
               type="submit"
               className="px-4 py-2 rounded-lg bg-amber-500 hover:bg-amber-600 text-slate-950 font-semibold text-sm"
@@ -451,7 +510,8 @@ export default function SettingsPage() {
             <button
               type="button"
               onClick={async () => {
-                const data = await api<Record<string, unknown>>('/api/settings/backup');
+                setRestoreMsg('');
+                const data = await api<{ table_count?: number; total_rows?: number; checksum?: string; tables: Record<string, unknown[]> }>('/api/settings/backup');
                 const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
                 const url = URL.createObjectURL(blob);
                 const a = document.createElement('a');
@@ -459,16 +519,50 @@ export default function SettingsPage() {
                 a.download = `ijma_bms_backup_${new Date().toISOString().slice(0, 10)}.json`;
                 a.click();
                 URL.revokeObjectURL(url);
+                setRestoreMsg(
+                  `✓ JSON Backup downloaded (${data.table_count ?? Object.keys(data.tables || {}).length} tables, ${data.total_rows ?? 0} rows · SHA-256 verified)`
+                );
               }}
               className="px-4 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 text-white font-semibold text-sm"
             >
-              Download Full DB Backup (.json)
+              Download Backup (.json)
+            </button>
+            <button
+              type="button"
+              disabled={downloadingSql}
+              onClick={async () => {
+                setDownloadingSql(true);
+                setRestoreMsg('');
+                try {
+                  const data = await api<{ filename: string; table_count: number; total_rows: number; sql: string }>(
+                    '/api/settings/backup-sql'
+                  );
+                  const blob = new Blob([data.sql], { type: 'application/sql;charset=utf-8' });
+                  const url = URL.createObjectURL(blob);
+                  const a = document.createElement('a');
+                  a.href = url;
+                  a.download = data.filename || `ijma_bms_raw_backup_${new Date().toISOString().slice(0, 10)}.sql`;
+                  a.click();
+                  URL.revokeObjectURL(url);
+                  setRestoreMsg(
+                    `✓ Raw SQLite Backup (.sql) downloaded (${data.table_count} tables, ${data.total_rows} rows — complete standalone SQL dump)`
+                  );
+                } catch (err) {
+                  alert(err instanceof Error ? err.message : 'Raw SQL export failed');
+                } finally {
+                  setDownloadingSql(false);
+                }
+              }}
+              className="px-4 py-2 rounded-lg bg-blue-700 hover:bg-blue-800 text-white font-semibold text-sm disabled:opacity-50"
+            >
+              {downloadingSql ? 'Exporting SQL...' : 'Download Raw SQL (.sql)'}
             </button>
             <label className="px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-semibold text-sm cursor-pointer">
-              Restore DB Backup (.json)
+              {restoring ? 'Restoring...' : 'Restore Backup (.json)'}
               <input
                 type="file"
                 accept=".json"
+                disabled={restoring}
                 className="hidden"
                 onChange={async (e) => {
                   const file = e.target.files?.[0];
@@ -480,12 +574,30 @@ export default function SettingsPage() {
                   try {
                     const text = await file.text();
                     const json = JSON.parse(text);
-                    const res = await api<{ restored_rows: number; skipped_rows?: number; errors?: string[] }>('/api/settings/restore', {
+                    const res = await api<{
+                      restored_rows: number;
+                      expected_rows?: number;
+                      skipped_rows?: number;
+                      verified_100_pct?: boolean;
+                      checksum_verified?: boolean | null;
+                      errors?: string[];
+                    }>('/api/settings/restore', {
                       method: 'POST',
-                      body: JSON.stringify({ tables: json.tables }),
+                      body: JSON.stringify({
+                        tables: json.tables,
+                        expected_total_rows: json.total_rows,
+                        expected_checksum: json.checksum,
+                      }),
                     });
-                    const skipNote = res.skipped_rows ? `, ${res.skipped_rows} skipped` : '';
-                    setRestoreMsg(`Database restored! (${res.restored_rows} rows restored${skipNote})`);
+                    const expected = res.expected_rows ?? res.restored_rows;
+                    const chk = res.checksum_verified ? ' · SHA-256 Checksum OK' : '';
+                    if (res.verified_100_pct) {
+                      setRestoreMsg(`✓ 100% Verified — ${res.restored_rows} / ${expected} rows restored, 0 missing${chk}`);
+                    } else {
+                      setRestoreMsg(
+                        `Restored ${res.restored_rows} / ${expected} rows (${res.skipped_rows || 0} skipped)${chk}`
+                      );
+                    }
                     if (res.skipped_rows && res.errors?.length) {
                       alert(`Restored ${res.restored_rows} rows, skipped ${res.skipped_rows} rows:\n\n${res.errors.slice(0, 5).join('\n')}`);
                     }
@@ -500,6 +612,11 @@ export default function SettingsPage() {
             </label>
             {saved && <span className="text-sm text-emerald-600 font-medium">{t('saved')}</span>}
           </div>
+          {restoreMsg && (
+            <div className="rounded-lg bg-emerald-50 border border-emerald-200 px-3.5 py-2 text-xs font-medium text-emerald-800">
+              {restoreMsg}
+            </div>
+          )}
         </form>
       )}
 

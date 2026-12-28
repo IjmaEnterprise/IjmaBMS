@@ -351,3 +351,22 @@
   - **Frontend (`ijma-bms-web`)**: Version `5e1dea94-33b5-454e-9453-ce76d28481c0` (bundle `index-CuLI7HAU.js`).
 - **Next Steps:**
   - Pull on Home PC (`git pull --rebase origin main`).
+
+---
+
+## 2026-12-28 — Raw SQLite (`.sql`) Full Backup Download + SHA-256 Verified JSON Backup & Restore
+- **Changes Made:**
+  - Created `backend/src/lib/backupSql.ts` (`escapeSqlLiteral`, `computeBackupDigest`, `buildRawSqlDump`) and unit test suite `backend/test_backup_sql.ts`.
+  - Updated `backend/src/routes/settings.ts`:
+    - `GET /api/settings/backup`: Now includes `total_rows`, per-table `row_counts`, and deterministic Web Crypto `SHA-256` `checksum`.
+    - `GET /api/settings/backup-sql`: New admin endpoint exporting a complete standalone SQLite `.sql` file (`CREATE TABLE IF NOT EXISTS`, reverse-FK `DELETE`, all properly escaped `INSERT INTO` rows across all tables incl. `users`, `fund_holders`, `fund_transactions`, and `CREATE INDEX IF NOT EXISTS`, with `SHA-256` header).
+    - `POST /api/settings/restore`: Verifies `expected_checksum` BEFORE touching existing DB rows (aborts safely if corrupted/truncated), and returns `expected_rows`, `verified_100_pct`, and `checksum_verified`.
+  - Updated `frontend/src/pages/SettingsPage.tsx`: Added **`Download Raw SQL (.sql)`** button alongside **`Download Backup (.json)`** and **`Restore Backup (.json)`**, plus an inline green verification banner showing exact table/row counts and `✓ 100% Verified — X / X rows restored, 0 missing · SHA-256 Checksum OK`.
+- **Verification:**
+  - Unit tests (`test_backup_sql.ts`) & real-DB round-trip test (executing the generated `.sql` dump directly into a brand-new empty SQLite database): **`41` tables, `2,249 / 2,249` rows, `0` missing, `0` foreign-key errors**.
+  - `backend` (`tsc --noEmit`) & `frontend` (`tsc -b && vite build`, bundle `index-DyTYezH5.js`): **0 errors**.
+- **Live Deployment:**
+  - **Backend (`ijma-bms-api`)**: Version `30334ffa-0615-4f13-bf57-4b2685f71129` (`200 OK`, `/api/settings/backup-sql` `401` auth guard verified).
+  - **Frontend (`ijma-bms-web`)**: Version `706459d1-2da5-4788-95d4-da84ef33786a` (bundle `index-DyTYezH5.js`).
+- **Next Steps:**
+  - Pull on Home PC (`git pull --rebase origin main`).

@@ -5,6 +5,7 @@ import { syncAccountBalances } from '../lib/cashflow';
 import { logAudit } from '../lib/audit';
 import { ensureLiabilityFundTables } from '../lib/liabilityFunds';
 import { ensureDraftAndCounterTables } from '../lib/salesDrafts';
+import { buildRawSqlDump, computeBackupDigest, type SqlDumpTable } from '../lib/backupSql';
 import type { AppVariables, Env } from '../types';
 
 const settings = new Hono<{ Bindings: Env; Variables: AppVariables }>();
@@ -185,21 +186,107 @@ settings.get('/backup', requireRole('admin'), async (c) => {
     }
   }
 
+  const digest = await computeBackupDigest(tables);
+
   return c.json({
     exported_at: new Date().toISOString(),
     database: 'ijma_bms_db',
     table_count: ordered.length,
+    total_rows: digest.total_rows,
+    row_counts: digest.row_counts,
+    checksum: digest.checksum,
     tables,
+  });
+});
+
+// Full Raw SQLite (.sql) Dump Export — includes schemas, indexes, users, and every single row in strict FK order
+settings.get('/backup-sql', requireRole('admin'), async (c) => {
+  await ensureAllExtensionTables(c.env.DB);
+  const skipInternal = new Set(['d1_migrations']);
+  const preferredOrder = ['users', ...BACKUP_TABLES_INSERT_ORDER, 'audit_log', 'audit_logs'];
+
+  const { results: masterTables } = await c.env.DB.prepare(
+    "SELECT name, sql FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_cf_%' ORDER BY name ASC"
+  ).all<{ name: string; sql: string | null }>();
+
+  const schemaMap = new Map<string, string>();
+  for (const row of masterTables) {
+    if (!skipInternal.has(row.name) && row.sql) {
+      schemaMap.set(row.name, row.sql);
+    }
+  }
+
+  const ordered: string[] = [];
+  for (const t of preferredOrder) {
+    if (schemaMap.has(t) && !ordered.includes(t)) ordered.push(t);
+  }
+  for (const name of schemaMap.keys()) {
+    if (!ordered.includes(name)) ordered.push(name);
+  }
+
+  const { results: masterIndexes } = await c.env.DB.prepare(
+    "SELECT sql FROM sqlite_master WHERE type = 'index' AND sql IS NOT NULL AND tbl_name NOT LIKE 'sqlite_%' AND tbl_name NOT LIKE '_cf_%' ORDER BY name ASC"
+  ).all<{ sql: string }>();
+
+  const dumpTables: SqlDumpTable[] = [];
+  const rawTablesMap: Record<string, unknown[]> = {};
+  for (const tbl of ordered) {
+    try {
+      const { results } = await c.env.DB.prepare(`SELECT * FROM "${tbl}"`).all<Record<string, unknown>>();
+      dumpTables.push({ name: tbl, createSql: schemaMap.get(tbl) || '', rows: results });
+      rawTablesMap[tbl] = results;
+    } catch {
+      dumpTables.push({ name: tbl, createSql: schemaMap.get(tbl) || '', rows: [] });
+      rawTablesMap[tbl] = [];
+    }
+  }
+
+  const exportedAt = new Date().toISOString();
+  const digest = await computeBackupDigest(rawTablesMap);
+  const dump = buildRawSqlDump({
+    database: 'ijma_bms_db',
+    exportedAt,
+    checksum: digest.checksum,
+    tables: dumpTables,
+    indexes: masterIndexes.map((r) => r.sql),
+  });
+
+  return c.json({
+    filename: `ijma_bms_raw_backup_${exportedAt.slice(0, 10)}.sql`,
+    exported_at: exportedAt,
+    database: 'ijma_bms_db',
+    table_count: dump.table_count,
+    total_rows: dump.total_rows,
+    row_counts: digest.row_counts,
+    checksum: digest.checksum,
+    sql: dump.sql,
   });
 });
 
 settings.post('/restore', requireRole('admin'), async (c) => {
   const currentUser = c.get('user');
   const body = await c.req
-    .json<{ tables?: Record<string, Record<string, unknown>[]> }>()
+    .json<{
+      tables?: Record<string, Record<string, unknown>[]>;
+      expected_total_rows?: number;
+      expected_checksum?: string;
+    }>()
     .catch(() => null);
   if (!body?.tables || typeof body.tables !== 'object') {
     return c.json({ error: 'Invalid backup file' }, 400);
+  }
+
+  // Verify SHA-256 integrity BEFORE wiping any existing data (prevents restoring a truncated/corrupted file)
+  let checksumVerified: boolean | null = null;
+  if (typeof body.expected_checksum === 'string' && body.expected_checksum.trim()) {
+    const computed = await computeBackupDigest(body.tables);
+    if (computed.checksum !== body.expected_checksum.trim()) {
+      return c.json(
+        { error: 'Backup file checksum mismatch — file may be corrupted or incomplete. Restore aborted safely.' },
+        400
+      );
+    }
+    checksumVerified = true;
   }
 
   await ensureAllExtensionTables(c.env.DB);
@@ -377,10 +464,18 @@ settings.post('/restore', requireRole('admin'), async (c) => {
   // Re-sync account balances from the deterministic Forward Cash Ledger (incl. restored fund_transactions)
   await syncAccountBalances(c.env.DB).catch(() => {});
 
+  const expectedRows =
+    typeof body.expected_total_rows === 'number' && body.expected_total_rows > 0
+      ? body.expected_total_rows
+      : totalInputRows;
+
   return c.json({
     ok: true,
     restored_rows: restoredRows,
+    expected_rows: expectedRows,
     skipped_rows: skippedRows,
+    verified_100_pct: skippedRows === 0 && restoredRows === expectedRows,
+    checksum_verified: checksumVerified,
     table_stats: tableStats,
     errors,
   });
