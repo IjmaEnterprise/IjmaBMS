@@ -19,6 +19,8 @@ import {
   RefreshCw,
   CheckCircle2,
   Package,
+  Award,
+  Receipt,
 } from 'lucide-react';
 import { api } from '../api';
 import { useAuth } from '../AuthContext';
@@ -1312,149 +1314,266 @@ export default function DashboardPage() {
         </div>
       </div>
 
-      {/* Minimal 3-Card Insights Row (Airy SalesPilot Style) */}
+      {/* Top-Class 3-Card Executive Insights Row */}
       <div className={`grid grid-cols-1 ${canAccounts ? 'lg:grid-cols-3' : 'lg:grid-cols-2'} gap-5`}>
-        {/* Card 1: Today's Flexiload & MFS */}
-        <div className="bg-white rounded-2xl border border-[#eef0f6] shadow-[0_2px_10px_rgba(15,23,42,0.025)] p-5 flex flex-col justify-between gap-4">
-          <div className="flex items-start justify-between gap-2">
-            <div>
-              <div className="text-xs font-medium text-slate-400">Flexiload &amp; MFS (Today)</div>
-              <div className="flex items-center gap-2 mt-1 tabular-nums">
-                <span className="text-xl font-extrabold text-slate-900">
-                  ৳ {fmt0((stats?.today_mfs?.sale_volume ?? 0) + (stats?.today_mfs?.card_revenue ?? 0))}
-                </span>
-                {canAccounts && (
-                  <span className="px-2 py-0.5 rounded-full text-[10.5px] font-semibold bg-emerald-50 text-emerald-600">
-                    {mask2(stats?.today_mfs?.profit ?? 0, '+৳ ')}
+        {/* Card 1: Flexiload, MFS & Card Pulse */}
+        {(() => {
+          const rech = stats?.today_mfs?.recharge_volume ?? 0;
+          const mfs = stats?.today_mfs?.mfs_volume ?? 0;
+          const card = stats?.today_mfs?.card_revenue ?? 0;
+          const totalVol = rech + mfs + card;
+          const denom = Math.max(1, totalVol);
+          const rechPct = Math.round((rech / denom) * 100);
+          const mfsPct = Math.round((mfs / denom) * 100);
+          const cardPct = Math.max(0, 100 - rechPct - mfsPct);
+          return (
+            <div className="bg-white rounded-2xl border border-[#eef0f6] shadow-[0_2px_12px_rgba(15,23,42,0.03)] hover:shadow-[0_6px_20px_rgba(99,102,241,0.06)] hover:border-indigo-100 p-5 flex flex-col justify-between gap-4 transition-all">
+              <div className="flex items-start justify-between gap-2">
+                <div className="flex items-center gap-2.5">
+                  <span className="w-9 h-9 rounded-full bg-indigo-50 text-indigo-600 flex items-center justify-center shrink-0">
+                    <Smartphone className="w-4 h-4" />
                   </span>
-                )}
+                  <div>
+                    <div className="text-[13px] font-bold text-slate-800">Flexiload &amp; MFS</div>
+                    <div className="text-[11px] text-slate-400">
+                      Today · {stats?.today_mfs?.tx_count ?? 0} tx &amp; {stats?.today_mfs?.card_qty ?? 0} cards
+                    </div>
+                  </div>
+                </div>
+                <Link
+                  to="/mobile-services"
+                  className="px-2.5 py-1 rounded-lg bg-[#f4f5fb] hover:bg-indigo-50 text-[11px] font-semibold text-indigo-600 transition-colors"
+                >
+                  Open →
+                </Link>
+              </div>
+
+              <div>
+                <div className="flex items-baseline gap-2 tabular-nums">
+                  <span className="text-2xl font-extrabold tracking-tight text-slate-900">
+                    ৳ {fmt0(totalVol)}
+                  </span>
+                  {canAccounts && (
+                    <span className="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-50 text-emerald-600">
+                      {mask2(stats?.today_mfs?.profit ?? 0, '+৳ ')} profit
+                    </span>
+                  )}
+                </div>
+
+                {/* Sleek Segmented Volume Bar */}
+                <div className="mt-3 h-2 w-full rounded-full bg-[#f1f3f9] overflow-hidden flex gap-0.5">
+                  {totalVol > 0 ? (
+                    <>
+                      {rech > 0 && <div className="h-full bg-indigo-500 rounded-l-full" style={{ width: `${rechPct}%` }} />}
+                      {mfs > 0 && <div className="h-full bg-violet-400" style={{ width: `${mfsPct}%` }} />}
+                      {card > 0 && <div className="h-full bg-amber-400 rounded-r-full" style={{ width: `${cardPct}%` }} />}
+                    </>
+                  ) : (
+                    <div className="h-full w-full bg-[#f1f3f9]" />
+                  )}
+                </div>
+              </div>
+
+              <div className="space-y-2 text-xs tabular-nums">
+                <div className="flex items-center justify-between">
+                  <span className="inline-flex items-center gap-2 text-slate-500">
+                    <span className="w-2 h-2 rounded-full bg-indigo-500" /> Mobile Recharge
+                  </span>
+                  <span className="font-bold text-slate-800">৳ {fmt0(rech)}</span>
+                </div>
+                <div className="flex items-center justify-between">
+                  <span className="inline-flex items-center gap-2 text-slate-500">
+                    <span className="w-2 h-2 rounded-full bg-violet-400" /> bKash / Rocket / Bill
+                  </span>
+                  <span className="font-bold text-slate-800">৳ {fmt0(mfs)}</span>
+                </div>
+                <div className="flex items-center justify-between">
+                  <span className="inline-flex items-center gap-2 text-slate-500">
+                    <span className="w-2 h-2 rounded-full bg-amber-400" /> Recharge Cards
+                  </span>
+                  <span className="font-bold text-slate-800">৳ {fmt0(card)}</span>
+                </div>
+              </div>
+
+              <div className="pt-3 border-t border-[#f1f3f9] flex items-center justify-between text-xs tabular-nums">
+                <span className="text-slate-400">Pending MFS Due</span>
+                <span
+                  className={`px-2 py-0.5 rounded-full text-[11px] font-semibold ${
+                    (stats?.today_mfs?.pending_due ?? 0) > 0
+                      ? 'bg-rose-50 text-rose-600'
+                      : 'bg-emerald-50 text-emerald-600'
+                  }`}
+                >
+                  {(stats?.today_mfs?.pending_due ?? 0) > 0
+                    ? `৳ ${fmt0(stats!.today_mfs!.pending_due)}`
+                    : 'All Clear ✓'}
+                </span>
               </div>
             </div>
-            <Link to="/mobile-services" className="text-xs font-semibold text-indigo-500 hover:text-indigo-600">
-              Open →
-            </Link>
-          </div>
+          );
+        })()}
 
-          <div className="divide-y divide-[#f5f6fa] text-xs tabular-nums">
-            <div className="py-2 flex items-center justify-between">
-              <span className="text-slate-400">Mobile Recharge</span>
-              <span className="font-semibold text-slate-800">৳ {fmt0(stats?.today_mfs?.recharge_volume ?? 0)}</span>
-            </div>
-            <div className="py-2 flex items-center justify-between">
-              <span className="text-slate-400">bKash / Rocket / Bill Pay</span>
-              <span className="font-semibold text-slate-800">৳ {fmt0(stats?.today_mfs?.mfs_volume ?? 0)}</span>
-            </div>
-            <div className="py-2 flex items-center justify-between">
-              <span className="text-slate-400">
-                Card Sales ({stats?.today_mfs?.card_qty ?? 0} pcs)
-              </span>
-              <span className="font-semibold text-slate-800">৳ {fmt0(stats?.today_mfs?.card_revenue ?? 0)}</span>
-            </div>
-            <div className="pt-2 flex items-center justify-between">
-              <span className="text-slate-400">Pending MFS Due</span>
-              <span className={`font-semibold ${(stats?.today_mfs?.pending_due ?? 0) > 0 ? 'text-rose-500' : 'text-emerald-600'}`}>
-                {(stats?.today_mfs?.pending_due ?? 0) > 0
-                  ? `৳ ${fmt0(stats!.today_mfs!.pending_due)}`
-                  : 'Clear'}
-              </span>
-            </div>
-          </div>
-        </div>
-
-        {/* Card 2: Top 5 Products (This Month) */}
-        <div className="bg-white rounded-2xl border border-[#eef0f6] shadow-[0_2px_10px_rgba(15,23,42,0.025)] p-5 flex flex-col justify-between gap-4">
+        {/* Card 2: Top 5 Best-Selling Products (This Month) */}
+        <div className="bg-white rounded-2xl border border-[#eef0f6] shadow-[0_2px_12px_rgba(15,23,42,0.03)] hover:shadow-[0_6px_20px_rgba(99,102,241,0.06)] hover:border-indigo-100 p-5 flex flex-col justify-between gap-4 transition-all">
           <div className="flex items-start justify-between gap-2">
-            <div>
-              <div className="text-xs font-medium text-slate-400">Top Products</div>
-              <div className="text-[15px] font-bold text-slate-900 mt-0.5">Best Sellers (This Month)</div>
+            <div className="flex items-center gap-2.5">
+              <span className="w-9 h-9 rounded-full bg-amber-50 text-amber-600 flex items-center justify-center shrink-0">
+                <Award className="w-4 h-4" />
+              </span>
+              <div>
+                <div className="text-[13px] font-bold text-slate-800">Top Products</div>
+                <div className="text-[11px] text-slate-400">Best sellers this month</div>
+              </div>
             </div>
             {canAccounts && (
-              <Link to="/reports" className="text-xs font-semibold text-indigo-500 hover:text-indigo-600">
-                View all →
+              <Link
+                to="/reports"
+                className="px-2.5 py-1 rounded-lg bg-[#f4f5fb] hover:bg-indigo-50 text-[11px] font-semibold text-indigo-600 transition-colors"
+              >
+                Analytics →
               </Link>
             )}
           </div>
 
-          <div className="divide-y divide-[#f5f6fa] tabular-nums">
+          <div className="space-y-3 tabular-nums flex-1">
             {(() => {
               const list = stats?.top_products_month || [];
+              const maxRev = Math.max(1, ...list.map((x) => x.revenue));
               if (list.length === 0) {
-                return <div className="py-8 text-center text-xs text-slate-400">No sales this month yet.</div>;
+                return <div className="py-10 text-center text-xs text-slate-400">No sales recorded this month yet.</div>;
               }
-              return list.map((p, idx) => (
-                <div key={p.id} className="py-2 first:pt-0 last:pb-0 flex items-center justify-between gap-3">
-                  <div className="flex items-center gap-2.5 min-w-0">
-                    <span className="text-[11px] font-semibold text-slate-300 w-4 shrink-0">
-                      0{idx + 1}
-                    </span>
-                    <div className="min-w-0">
-                      <div className="text-xs font-semibold text-slate-800 truncate">{p.product_name}</div>
-                      <div className="text-[11px] text-slate-400 truncate">
-                        {p.variant_name} · {formatStockQty(p.qty_sold, p.unit, gojPerCoil)}
+              return list.map((p, idx) => {
+                const pct = Math.max(10, Math.round((p.revenue / maxRev) * 100));
+                return (
+                  <div key={p.id} className="space-y-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <span
+                          className={`w-5 h-5 rounded-full text-[10px] font-bold flex items-center justify-center shrink-0 ${
+                            idx === 0
+                              ? 'bg-indigo-500 text-white shadow-xs shadow-indigo-500/30'
+                              : 'bg-[#f4f5fb] text-slate-500'
+                          }`}
+                        >
+                          {idx + 1}
+                        </span>
+                        <div className="min-w-0">
+                          <div className="text-xs font-semibold text-slate-800 truncate">
+                            {p.product_name}
+                            {p.variant_name ? <span className="font-normal text-slate-400"> · {p.variant_name}</span> : null}
+                          </div>
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <span className="text-xs font-bold text-slate-900">৳ {fmt0(p.revenue)}</span>
+                        {canAccounts && p.profit !== undefined && !privacyMode && (
+                          <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded-md bg-emerald-50 text-emerald-600">
+                            +৳{fmt0(p.profit)}
+                          </span>
+                        )}
                       </div>
                     </div>
+                    <div className="flex items-center gap-2 pl-7">
+                      <div className="flex-1 h-1.5 rounded-full bg-[#f1f3f9] overflow-hidden">
+                        <div
+                          className="h-full rounded-full bg-gradient-to-r from-indigo-500 to-violet-400"
+                          style={{ width: `${pct}%` }}
+                        />
+                      </div>
+                      <span className="text-[10.5px] text-slate-400 shrink-0">
+                        {formatStockQty(p.qty_sold, p.unit, gojPerCoil)}
+                      </span>
+                    </div>
                   </div>
-                  <div className="text-right shrink-0">
-                    <div className="text-xs font-bold text-slate-900">৳ {fmt0(p.revenue)}</div>
-                    {canAccounts && p.profit !== undefined && !privacyMode && (
-                      <div className="text-[10.5px] font-medium text-emerald-600">+৳ {fmt0(p.profit)}</div>
-                    )}
-                  </div>
-                </div>
-              ));
+                );
+              });
             })()}
           </div>
         </div>
 
-        {/* Card 3: Month Expenses */}
-        {canAccounts && (
-          <div className="bg-white rounded-2xl border border-[#eef0f6] shadow-[0_2px_10px_rgba(15,23,42,0.025)] p-5 flex flex-col justify-between gap-4">
-            <div className="flex items-start justify-between gap-2">
-              <div>
-                <div className="text-xs font-medium text-slate-400">Operating Expenses (This Month)</div>
-                <div className="flex items-baseline gap-2 mt-1 tabular-nums">
-                  <span className="text-xl font-extrabold text-slate-900">
-                    {mask0(stats?.month_expenses?.total_operating ?? 0)}
+        {/* Card 3: Month Operating Expenses Mix */}
+        {canAccounts && (() => {
+          const cats = stats?.month_expenses?.by_category || [];
+          const totalOpex = stats?.month_expenses?.total_operating ?? 0;
+          const denom = Math.max(1, totalOpex);
+          const palette = ['bg-indigo-500', 'bg-violet-400', 'bg-amber-400', 'bg-rose-400', 'bg-slate-400'];
+          return (
+            <div className="bg-white rounded-2xl border border-[#eef0f6] shadow-[0_2px_12px_rgba(15,23,42,0.03)] hover:shadow-[0_6px_20px_rgba(99,102,241,0.06)] hover:border-indigo-100 p-5 flex flex-col justify-between gap-4 transition-all">
+              <div className="flex items-start justify-between gap-2">
+                <div className="flex items-center gap-2.5">
+                  <span className="w-9 h-9 rounded-full bg-rose-50 text-rose-500 flex items-center justify-center shrink-0">
+                    <Receipt className="w-4 h-4" />
                   </span>
-                  {(stats?.month_expenses?.fixed_assets ?? 0) > 0 && (
-                    <span className="text-[11px] text-slate-400">
-                      Assets {mask0(stats?.month_expenses?.fixed_assets ?? 0)}
-                    </span>
+                  <div>
+                    <div className="text-[13px] font-bold text-slate-800">Month Expenses</div>
+                    <div className="text-[11px] text-slate-400">Operating cost mix</div>
+                  </div>
+                </div>
+                <Link
+                  to="/expenses"
+                  className="px-2.5 py-1 rounded-lg bg-[#f4f5fb] hover:bg-indigo-50 text-[11px] font-semibold text-indigo-600 transition-colors"
+                >
+                  + Add
+                </Link>
+              </div>
+
+              <div>
+                <div className="flex items-baseline gap-2 tabular-nums">
+                  <span className="text-2xl font-extrabold tracking-tight text-slate-900">
+                    {mask0(totalOpex)}
+                  </span>
+                  <span className="text-[11px] text-slate-400">
+                    across {cats.reduce((s, c) => s + c.cnt, 0)} entries
+                  </span>
+                </div>
+
+                {/* Segmented Category Mix Bar */}
+                <div className="mt-3 h-2 w-full rounded-full bg-[#f1f3f9] overflow-hidden flex gap-0.5">
+                  {cats.length > 0 ? (
+                    cats.map((c, idx) => (
+                      <div
+                        key={c.category}
+                        className={`h-full ${palette[idx % palette.length]} ${idx === 0 ? 'rounded-l-full' : ''} ${idx === cats.length - 1 ? 'rounded-r-full' : ''}`}
+                        style={{ width: `${Math.max(4, Math.round((c.total / denom) * 100))}%` }}
+                      />
+                    ))
+                  ) : (
+                    <div className="h-full w-full bg-[#f1f3f9]" />
                   )}
                 </div>
               </div>
-              <Link to="/expenses" className="text-xs font-semibold text-indigo-500 hover:text-indigo-600">
-                + Add →
-              </Link>
-            </div>
 
-            <div className="space-y-3 tabular-nums">
-              {(() => {
-                const cats = stats?.month_expenses?.by_category || [];
-                const tot = Math.max(1, stats?.month_expenses?.total_operating ?? 0);
-                if (cats.length === 0) {
-                  return <div className="py-8 text-center text-xs text-slate-400">No expenses this month.</div>;
-                }
-                return cats.map((c) => {
-                  const pct = Math.max(4, Math.round((c.total / tot) * 100));
-                  return (
-                    <div key={c.category} className="space-y-1">
-                      <div className="flex items-center justify-between gap-2 text-xs">
-                        <span className="font-medium text-slate-600 truncate">{c.category}</span>
-                        <span className="font-semibold text-slate-900 shrink-0">
-                          {mask0(c.total)} <span className="text-[10.5px] font-normal text-slate-400">({pct}%)</span>
+              <div className="space-y-2 text-xs tabular-nums flex-1">
+                {cats.length === 0 ? (
+                  <div className="py-6 text-center text-xs text-slate-400">No operating expenses this month.</div>
+                ) : (
+                  cats.map((c, idx) => {
+                    const pct = Math.round((c.total / denom) * 100);
+                    return (
+                      <div key={c.category} className="flex items-center justify-between gap-2">
+                        <span className="inline-flex items-center gap-2 text-slate-600 min-w-0">
+                          <span className={`w-2 h-2 rounded-full shrink-0 ${palette[idx % palette.length]}`} />
+                          <span className="truncate font-medium">{c.category}</span>
+                        </span>
+                        <span className="shrink-0 flex items-center gap-1.5">
+                          <span className="font-bold text-slate-900">{mask0(c.total)}</span>
+                          <span className="text-[10.5px] text-slate-400 w-7 text-right">{pct}%</span>
                         </span>
                       </div>
-                      <div className="h-[3px] rounded-full bg-[#f1f3f9] overflow-hidden">
-                        <div className="h-full rounded-full bg-indigo-400" style={{ width: `${pct}%` }} />
-                      </div>
-                    </div>
-                  );
-                });
-              })()}
+                    );
+                  })
+                )}
+              </div>
+
+              <div className="pt-3 border-t border-[#f1f3f9] flex items-center justify-between text-xs tabular-nums">
+                <span className="text-slate-400">Fixed Assets (This Month)</span>
+                <span className="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-[#f4f5fb] text-slate-700">
+                  {mask0(stats?.month_expenses?.fixed_assets ?? 0)}
+                </span>
+              </div>
             </div>
-          </div>
-        )}
+          );
+        })()}
       </div>
     </div>
   );
