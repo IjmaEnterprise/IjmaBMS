@@ -19,6 +19,8 @@ import {
   RefreshCw,
   CheckCircle2,
   Package,
+  Award,
+  Receipt,
 } from 'lucide-react';
 import { api } from '../api';
 import { useAuth } from '../AuthContext';
@@ -61,6 +63,30 @@ interface DashboardStats {
   recent_sales?: RecentSaleRow[];
   low_stock_items?: LowStockRow[];
   goj_per_coil?: number;
+  today_mfs?: {
+    tx_count: number;
+    sale_volume: number;
+    recharge_volume: number;
+    mfs_volume: number;
+    card_qty: number;
+    card_revenue: number;
+    profit: number;
+    pending_due: number;
+  };
+  top_products_month?: Array<{
+    id: number;
+    product_name: string;
+    variant_name: string;
+    unit: string;
+    qty_sold: number;
+    revenue: number;
+    profit?: number;
+  }>;
+  month_expenses?: {
+    total_operating: number;
+    fixed_assets: number;
+    by_category: Array<{ category: string; cnt: number; total: number }>;
+  };
   today_cash_snapshot?: {
     date: string;
     opening_cash: number;
@@ -1286,6 +1312,176 @@ export default function DashboardPage() {
             </div>
           )}
         </div>
+      </div>
+
+      {/* Executive 3-Card Insights Row: Today's MFS Pulse | Top 5 Products | Month Expense Breakdown */}
+      <div className={`grid grid-cols-1 ${canAccounts ? 'lg:grid-cols-3' : 'lg:grid-cols-2'} gap-5`}>
+        {/* Card 1: Today's Flexiload, MFS & Card Pulse */}
+        <div className="bg-white rounded-2xl border border-[#eef0f6] shadow-[0_2px_10px_rgba(15,23,42,0.025)] p-5 flex flex-col justify-between gap-4">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2.5">
+              <span className="w-8 h-8 rounded-xl bg-sky-50 text-sky-600 flex items-center justify-center">
+                <Smartphone className="w-4 h-4" />
+              </span>
+              <div>
+                <div className="text-[14px] font-bold text-slate-900">Today&apos;s Flexiload &amp; MFS</div>
+                <div className="text-[11px] text-slate-400">
+                  {stats?.today_mfs?.tx_count ?? 0} tx · {stats?.today_mfs?.card_qty ?? 0} card{(stats?.today_mfs?.card_qty ?? 0) === 1 ? '' : 's'} sold
+                </div>
+              </div>
+            </div>
+            <Link to="/mobile-services" className="text-xs font-semibold text-indigo-600 hover:underline">
+              Open →
+            </Link>
+          </div>
+
+          <div className="grid grid-cols-2 gap-2.5 tabular-nums">
+            <div className="rounded-xl bg-[#f8f9fc] p-3">
+              <div className="text-[10.5px] text-slate-400 font-medium">Recharge</div>
+              <div className="text-sm font-bold text-slate-900 mt-0.5">
+                ৳ {fmt0(stats?.today_mfs?.recharge_volume ?? 0)}
+              </div>
+            </div>
+            <div className="rounded-xl bg-[#f8f9fc] p-3">
+              <div className="text-[10.5px] text-slate-400 font-medium">bKash / Rocket / Bill</div>
+              <div className="text-sm font-bold text-slate-900 mt-0.5">
+                ৳ {fmt0(stats?.today_mfs?.mfs_volume ?? 0)}
+              </div>
+            </div>
+            <div className="rounded-xl bg-[#f8f9fc] p-3">
+              <div className="text-[10.5px] text-slate-400 font-medium">Card Sales</div>
+              <div className="text-sm font-bold text-slate-900 mt-0.5">
+                ৳ {fmt0(stats?.today_mfs?.card_revenue ?? 0)}
+              </div>
+            </div>
+            <div className="rounded-xl bg-emerald-50/70 p-3">
+              <div className="text-[10.5px] text-emerald-700 font-medium">Today Profit</div>
+              <div className="text-sm font-bold text-emerald-700 mt-0.5">
+                {canAccounts ? mask2(stats?.today_mfs?.profit ?? 0, '+৳ ') : '—'}
+              </div>
+            </div>
+          </div>
+
+          <div className="flex items-center justify-between pt-2 border-t border-[#f1f3f9] text-xs tabular-nums">
+            <span className="text-slate-400">Pending MFS Due</span>
+            <span className={`font-bold ${(stats?.today_mfs?.pending_due ?? 0) > 0 ? 'text-rose-600' : 'text-emerald-600'}`}>
+              {(stats?.today_mfs?.pending_due ?? 0) > 0
+                ? `৳ ${fmt0(stats!.today_mfs!.pending_due)}`
+                : 'Clear ✓'}
+            </span>
+          </div>
+        </div>
+
+        {/* Card 2: This Month's Top 5 Best-Selling Products */}
+        <div className="bg-white rounded-2xl border border-[#eef0f6] shadow-[0_2px_10px_rgba(15,23,42,0.025)] p-5 flex flex-col justify-between gap-3.5">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2.5">
+              <span className="w-8 h-8 rounded-xl bg-indigo-50 text-indigo-600 flex items-center justify-center">
+                <Award className="w-4 h-4" />
+              </span>
+              <div>
+                <div className="text-[14px] font-bold text-slate-900">Top Products (This Month)</div>
+                <div className="text-[11px] text-slate-400">Highest revenue drivers</div>
+              </div>
+            </div>
+            {canAccounts && (
+              <Link to="/reports" className="text-xs font-semibold text-indigo-600 hover:underline">
+                Analytics →
+              </Link>
+            )}
+          </div>
+
+          <div className="space-y-2.5 tabular-nums">
+            {(() => {
+              const list = stats?.top_products_month || [];
+              const maxRev = Math.max(1, ...list.map((x) => x.revenue));
+              if (list.length === 0) {
+                return <div className="py-8 text-center text-xs text-slate-400">No sales recorded this month yet.</div>;
+              }
+              return list.map((p) => {
+                const pct = Math.max(6, Math.round((p.revenue / maxRev) * 100));
+                return (
+                  <div key={p.id} className="space-y-1">
+                    <div className="flex items-baseline justify-between gap-2 text-xs">
+                      <span className="font-semibold text-slate-800 truncate">
+                        {p.product_name}{' '}
+                        <span className="font-normal text-slate-400">{p.variant_name}</span>
+                      </span>
+                      <span className="font-bold text-slate-900 shrink-0">৳ {fmt0(p.revenue)}</span>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <div className="flex-1 h-1.5 rounded-full bg-[#f1f3f9] overflow-hidden">
+                        <div className="h-full rounded-full bg-indigo-500" style={{ width: `${pct}%` }} />
+                      </div>
+                      <span className="text-[10.5px] text-slate-400 shrink-0">
+                        {formatStockQty(p.qty_sold, p.unit, gojPerCoil)}
+                        {canAccounts && p.profit !== undefined && !privacyMode ? ` · +৳${fmt0(p.profit)}` : ''}
+                      </span>
+                    </div>
+                  </div>
+                );
+              });
+            })()}
+          </div>
+        </div>
+
+        {/* Card 3: This Month's Expense Breakdown (Accounts / Admin) */}
+        {canAccounts && (
+          <div className="bg-white rounded-2xl border border-[#eef0f6] shadow-[0_2px_10px_rgba(15,23,42,0.025)] p-5 flex flex-col justify-between gap-3.5">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2.5">
+                <span className="w-8 h-8 rounded-xl bg-rose-50 text-rose-500 flex items-center justify-center">
+                  <Receipt className="w-4 h-4" />
+                </span>
+                <div>
+                  <div className="text-[14px] font-bold text-slate-900">Month Expenses</div>
+                  <div className="text-[11px] text-slate-400 tabular-nums">
+                    Operating: <b className="text-slate-700">{mask0(stats?.month_expenses?.total_operating ?? 0)}</b>
+                  </div>
+                </div>
+              </div>
+              <Link to="/expenses" className="text-xs font-semibold text-indigo-600 hover:underline">
+                + Add →
+              </Link>
+            </div>
+
+            <div className="space-y-2.5 tabular-nums">
+              {(() => {
+                const cats = stats?.month_expenses?.by_category || [];
+                const tot = Math.max(1, stats?.month_expenses?.total_operating ?? 0);
+                if (cats.length === 0) {
+                  return <div className="py-8 text-center text-xs text-slate-400">No operating expenses this month.</div>;
+                }
+                return cats.map((c) => {
+                  const pct = Math.max(5, Math.round((c.total / tot) * 100));
+                  return (
+                    <div key={c.category} className="space-y-1">
+                      <div className="flex items-baseline justify-between gap-2 text-xs">
+                        <span className="font-semibold text-slate-700 truncate">
+                          {c.category} <span className="font-normal text-slate-400">({c.cnt})</span>
+                        </span>
+                        <span className="font-bold text-slate-900 shrink-0">{mask0(c.total)}</span>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <div className="flex-1 h-1.5 rounded-full bg-[#f1f3f9] overflow-hidden">
+                          <div className="h-full rounded-full bg-rose-400" style={{ width: `${pct}%` }} />
+                        </div>
+                        <span className="text-[10.5px] text-slate-400 w-8 text-right shrink-0">{pct}%</span>
+                      </div>
+                    </div>
+                  );
+                });
+              })()}
+            </div>
+
+            <div className="flex items-center justify-between pt-2 border-t border-[#f1f3f9] text-xs tabular-nums">
+              <span className="text-slate-400">Fixed Assets (This Month)</span>
+              <span className="font-semibold text-slate-700">
+                {mask0(stats?.month_expenses?.fixed_assets ?? 0)}
+              </span>
+            </div>
+          </div>
+        )}
       </div>
     </div>
   );

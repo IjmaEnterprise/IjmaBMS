@@ -61,6 +61,12 @@ dashboard.get('/', async (c) => {
     recentSalesRes,
     lowStockRes,
     gojPerCoil,
+    todayMfsRow,
+    mfsDueRow,
+    todayCardRow,
+    topProductsRes,
+    monthExpCatRes,
+    monthFixedAssetRow,
   ] = await Promise.all([
     syncAccountBalances(c.env.DB),
     computeForwardCashLedger(c.env.DB, { beforeDate: today }),
@@ -201,6 +207,71 @@ dashboard.get('/', async (c) => {
       .all<{ id: number; product_name: string; variant_name: string; unit: string; stock_qty: number; reorder_qty: number }>()
       .catch(() => ({ results: [] as Array<{ id: number; product_name: string; variant_name: string; unit: string; stock_qty: number; reorder_qty: number }> })),
     getGojPerCoil(c.env.DB),
+    c.env.DB.prepare(
+      `SELECT COUNT(*) as tx_count,
+              COALESCE(SUM(CASE WHEN tx_type = 'sale' THEN amount ELSE 0 END), 0) as sale_volume,
+              COALESCE(SUM(CASE WHEN sub_type = 'recharge' THEN amount ELSE 0 END), 0) as recharge_volume,
+              COALESCE(SUM(CASE WHEN sub_type IN ('bill_pay', 'cash_in', 'cash_out') THEN amount ELSE 0 END), 0) as mfs_volume,
+              COALESCE(SUM(profit_amount), 0) as profit
+       FROM mobile_transactions
+       WHERE date = ? AND status = 'completed' AND COALESCE(sub_type, '') != 'reversal'`
+    )
+      .bind(today)
+      .first<{ tx_count: number; sale_volume: number; recharge_volume: number; mfs_volume: number; profit: number }>()
+      .catch(() => ({ tx_count: 0, sale_volume: 0, recharge_volume: 0, mfs_volume: 0, profit: 0 })),
+    c.env.DB.prepare(
+      `SELECT COALESCE(SUM(due_amount), 0) as total_due
+       FROM mobile_transactions
+       WHERE status = 'completed' AND due_amount > 0`
+    )
+      .first<{ total_due: number }>()
+      .catch(() => ({ total_due: 0 })),
+    c.env.DB.prepare(
+      `SELECT COALESCE(SUM(qty), 0) as qty,
+              COALESCE(SUM(total_amount), 0) as revenue,
+              COALESCE(SUM(profit_amount), 0) as profit
+       FROM card_transactions
+       WHERE date = ? AND tx_type = 'sell'`
+    )
+      .bind(today)
+      .first<{ qty: number; revenue: number; profit: number }>()
+      .catch(() => ({ qty: 0, revenue: 0, profit: 0 })),
+    c.env.DB.prepare(
+      `SELECT v.id, p.name_en as product_name, v.name_en as variant_name,
+              COALESCE(v.unit, 'Pcs') as unit,
+              COALESCE(SUM(si.qty), 0) as qty_sold,
+              ROUND(COALESCE(SUM(si.line_total), 0), 2) as revenue,
+              ROUND(COALESCE(SUM(si.line_profit), 0), 2) as profit
+       FROM sale_items si
+       JOIN sales s ON s.id = si.sale_id
+       JOIN variants v ON v.id = si.variant_id
+       JOIN products p ON p.id = v.product_id
+       WHERE s.date >= ? AND s.date <= ?
+       GROUP BY v.id
+       ORDER BY revenue DESC LIMIT 5`
+    )
+      .bind(monthStart, today)
+      .all<{ id: number; product_name: string; variant_name: string; unit: string; qty_sold: number; revenue: number; profit: number }>()
+      .catch(() => ({ results: [] as Array<{ id: number; product_name: string; variant_name: string; unit: string; qty_sold: number; revenue: number; profit: number }> })),
+    c.env.DB.prepare(
+      `SELECT category, COUNT(*) as cnt, ROUND(COALESCE(SUM(amount), 0), 2) as total
+       FROM expenses
+       WHERE date >= ? AND date <= ?
+         AND COALESCE(accounting_type, 'operating_expense') NOT IN ('fixed_asset', 'security_deposit', 'owner_capital', 'owner_drawing')
+       GROUP BY category
+       ORDER BY total DESC LIMIT 5`
+    )
+      .bind(monthStart, today)
+      .all<{ category: string; cnt: number; total: number }>()
+      .catch(() => ({ results: [] as Array<{ category: string; cnt: number; total: number }> })),
+    c.env.DB.prepare(
+      `SELECT COALESCE(SUM(amount), 0) as total
+       FROM expenses
+       WHERE date >= ? AND date <= ? AND accounting_type = 'fixed_asset'`
+    )
+      .bind(monthStart, today)
+      .first<{ total: number }>()
+      .catch(() => ({ total: 0 })),
   ]);
 
   const currentCash = cashLedger.cash_and_bank_total;
@@ -260,6 +331,30 @@ dashboard.get('/', async (c) => {
     }),
     low_stock_items: lowStockRes.results,
     goj_per_coil: gojPerCoil,
+    today_mfs: {
+      tx_count: Number(todayMfsRow?.tx_count || 0),
+      sale_volume: +Number(todayMfsRow?.sale_volume || 0).toFixed(2),
+      recharge_volume: +Number(todayMfsRow?.recharge_volume || 0).toFixed(2),
+      mfs_volume: +Number(todayMfsRow?.mfs_volume || 0).toFixed(2),
+      card_qty: Number(todayCardRow?.qty || 0),
+      card_revenue: +Number(todayCardRow?.revenue || 0).toFixed(2),
+      profit: hideCost ? 0 : +(Number(todayMfsRow?.profit || 0) + Number(todayCardRow?.profit || 0)).toFixed(2),
+      pending_due: +Number(mfsDueRow?.total_due || 0).toFixed(2),
+    },
+    top_products_month: topProductsRes.results.map((r) => ({
+      id: r.id,
+      product_name: r.product_name,
+      variant_name: r.variant_name,
+      unit: r.unit,
+      qty_sold: Number(r.qty_sold || 0),
+      revenue: +Number(r.revenue || 0).toFixed(2),
+      profit: hideCost ? undefined : +Number(r.profit || 0).toFixed(2),
+    })),
+    month_expenses: {
+      total_operating: mOpex,
+      fixed_assets: +Number(monthFixedAssetRow?.total || 0).toFixed(2),
+      by_category: monthExpCatRes.results,
+    },
     today_cash_snapshot: {
       date: today,
       opening_cash: +openCashToday.toFixed(2),
