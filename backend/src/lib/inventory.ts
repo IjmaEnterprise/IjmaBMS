@@ -350,7 +350,9 @@ export async function recalculateVariantInventory(
         date: r.date,
         id: r.id,
         qty: Number(r.qty || 0),
-        unit_cost: Number(r.unit_price || 0),
+        // Sale returns MUST re-enter FIFO inventory at historical purchase cost (lastKnownCost),
+        // NEVER at customer selling price (r.unit_price), which would inflate inventory value and hide resale profit.
+        unit_cost: r.return_type === 'sale_return' ? 0 : Number(r.unit_price || 0),
       });
     }
   } catch {
