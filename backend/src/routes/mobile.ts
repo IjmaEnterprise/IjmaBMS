@@ -9,7 +9,27 @@ mobile.use('*', authMiddleware);
 const round2 = (n: number) => +Number(n || 0).toFixed(2);
 const round6 = (n: number) => +Number(n || 0).toFixed(6);
 
+let walletColsChecked = false;
+async function ensureAccountWalletColumns(db: D1Database) {
+  if (walletColsChecked) return;
+  try {
+    const info = await db.prepare('PRAGMA table_info(accounts)').all<{ name: string }>();
+    const cols = new Set(info.results.map((r) => r.name));
+    if (!cols.has('image_data')) {
+      await db.prepare("ALTER TABLE accounts ADD COLUMN image_data TEXT NOT NULL DEFAULT ''").run();
+    }
+    if (!cols.has('wallet_group')) {
+      await db.prepare("ALTER TABLE accounts ADD COLUMN wallet_group TEXT NOT NULL DEFAULT ''").run();
+    }
+    walletColsChecked = true;
+  } catch {
+    // ignore if concurrent alter already ran
+    walletColsChecked = true;
+  }
+}
+
 mobile.get('/', async (c) => {
+  await ensureAccountWalletColumns(c.env.DB);
   const { date, from, to, account_id, sub_type, status } = c.req.query();
   const today = date || new Date().toISOString().slice(0, 10);
 
@@ -906,6 +926,90 @@ mobile.delete('/cards/tx/:id', async (c) => {
   } else {
     await recalculateCardStockAndAvg(c.env.DB, old.card_id);
   }
+
+  return c.json({ ok: true });
+});
+
+// Admin: Add new MFS / Flexiload SIM Wallet (with optional logo image & group)
+mobile.post('/wallets', requireRole('admin'), async (c) => {
+  await ensureAccountWalletColumns(c.env.DB);
+  const user = c.get('user');
+  const body = await c.req.json<{
+    name: string;
+    wallet_group?: 'mfs' | 'sim';
+    image_data?: string;
+  }>();
+
+  const name = (body.name || '').trim();
+  if (!name) return c.json({ error: 'Wallet name is required' }, 400);
+  const group = body.wallet_group === 'sim' ? 'sim' : 'mfs';
+  const imageData = typeof body.image_data === 'string' && body.image_data.length <= 200_000 ? body.image_data : '';
+
+  const res = await c.env.DB.prepare(
+    `INSERT INTO accounts (name, type, opening_balance, is_active, wallet_group, image_data)
+     VALUES (?, 'mfs', 0, 1, ?, ?)`
+  )
+    .bind(name, group, imageData)
+    .run();
+
+  const newId = Number(res.meta.last_row_id);
+  await c.env.DB.prepare(
+    'INSERT INTO audit_log (user_id, action, table_name, row_id, details) VALUES (?, ?, ?, ?, ?)'
+  )
+    .bind(user.id, 'create_wallet', 'accounts', newId, JSON.stringify({ name, wallet_group: group }))
+    .run();
+
+  return c.json({ id: newId }, 201);
+});
+
+// Admin: Edit MFS / Flexiload Wallet (rename, change group, upload/remove logo, hide/show)
+mobile.patch('/wallets/:id', requireRole('admin'), async (c) => {
+  await ensureAccountWalletColumns(c.env.DB);
+  const id = Number(c.req.param('id'));
+  const user = c.get('user');
+  const body = await c.req.json<{
+    name?: string;
+    wallet_group?: 'mfs' | 'sim' | '';
+    image_data?: string;
+    is_active?: number | boolean;
+  }>();
+
+  const existing = await c.env.DB.prepare('SELECT id, name, type, is_active, wallet_group, image_data FROM accounts WHERE id = ?')
+    .bind(id)
+    .first<{ id: number; name: string; type: string; is_active: number; wallet_group: string; image_data: string }>();
+  if (!existing) return c.json({ error: 'Wallet not found' }, 404);
+  if (existing.type === 'cash' || existing.type === 'bank') {
+    return c.json({ error: 'Cash/Bank accounts can only be managed in Settings' }, 400);
+  }
+
+  const nextName = body.name !== undefined ? body.name.trim() : existing.name;
+  if (!nextName) return c.json({ error: 'Wallet name cannot be empty' }, 400);
+  const nextGroup = body.wallet_group !== undefined ? body.wallet_group : existing.wallet_group;
+  const nextImage =
+    body.image_data !== undefined
+      ? typeof body.image_data === 'string' && body.image_data.length <= 200_000
+        ? body.image_data
+        : existing.image_data
+      : existing.image_data;
+  const nextActive = body.is_active !== undefined ? (body.is_active ? 1 : 0) : existing.is_active;
+
+  await c.env.DB.prepare(
+    'UPDATE accounts SET name = ?, wallet_group = ?, image_data = ?, is_active = ? WHERE id = ?'
+  )
+    .bind(nextName, nextGroup, nextImage, nextActive, id)
+    .run();
+
+  await c.env.DB.prepare(
+    'INSERT INTO audit_log (user_id, action, table_name, row_id, details) VALUES (?, ?, ?, ?, ?)'
+  )
+    .bind(
+      user.id,
+      'update_wallet',
+      'accounts',
+      id,
+      JSON.stringify({ name: nextName, wallet_group: nextGroup, is_active: nextActive, has_image: Boolean(nextImage) })
+    )
+    .run();
 
   return c.json({ ok: true });
 });

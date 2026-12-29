@@ -17,8 +17,13 @@ import {
   X,
   TrendingUp,
   Clock,
+  SlidersHorizontal,
+  EyeOff,
+  ImagePlus,
 } from 'lucide-react';
 import { api } from '../api';
+import { useAuth } from '../AuthContext';
+import { compressImageFile } from '../lib/imageCompress';
 import NumInput from '../components/NumInput';
 
 interface Account {
@@ -27,6 +32,9 @@ interface Account {
   type: string;
   opening_balance: number;
   cost_ratio?: number;
+  is_active?: number;
+  wallet_group?: string;
+  image_data?: string;
 }
 
 interface MobileTx {
@@ -108,6 +116,8 @@ const compactInputCls =
   'w-full px-2.5 py-1.5 rounded-xl bg-[#f8f9fc] border border-[#eceef5] text-xs font-medium text-slate-700 placeholder:text-slate-400 focus:outline-none focus:bg-white focus:border-indigo-400 transition';
 
 function isSimWallet(a: Account): boolean {
+  if (a.wallet_group === 'sim') return true;
+  if (a.wallet_group === 'mfs') return false;
   const n = a.name.toLowerCase();
   return (
     a.type === 'sim' ||
@@ -155,6 +165,8 @@ function shiftDate(daysAgo: number): string {
 }
 
 export default function MobileServicesPage() {
+  const { user } = useAuth();
+  const isAdmin = user?.role === 'admin';
   const outletCtx = useOutletContext<{ privacyMode?: boolean } | null>();
   const privacyMode = Boolean(outletCtx?.privacyMode);
 
@@ -168,7 +180,18 @@ export default function MobileServicesPage() {
   const [viewTx, setViewTx] = useState<MobileTx | null>(null);
   const [editTx, setEditTx] = useState<MobileTx | null>(null);
 
-  // History Filters
+  // Manage Wallets Modal (Add / Edit / Logo / Hide)
+  const [showManageWallets, setShowManageWallets] = useState(false);
+  const [newWallet, setNewWallet] = useState({ name: '', wallet_group: 'mfs' as 'mfs' | 'sim', image_data: '' });
+  const [editingWallet, setEditingWallet] = useState<{
+    id: number;
+    name: string;
+    wallet_group: 'mfs' | 'sim';
+    image_data: string;
+  } | null>(null);
+  const [walletSaving, setWalletSaving] = useState(false);
+
+  // History Filters & Pagination (Default 10 rows per page)
   const [datePreset, setDatePreset] = useState<'all' | 'today' | '7d' | 'month'>('all');
   const [fFrom, setFFrom] = useState('');
   const [fTo, setFTo] = useState('');
@@ -176,6 +199,10 @@ export default function MobileServicesPage() {
   const [fType, setFType] = useState('');
   const [fSearch, setFSearch] = useState('');
   const [fDueOnly, setFDueOnly] = useState(false);
+  const [txPage, setTxPage] = useState(1);
+  const [txPerPage, setTxPerPage] = useState(10);
+  const [cardPage, setCardPage] = useState(1);
+  const [cardPerPage, setCardPerPage] = useState(10);
 
   // Customer TX state
   const [subType, setSubType] = useState<'recharge' | 'cash_in' | 'cash_out' | 'bill_pay'>('recharge');
@@ -250,11 +277,17 @@ export default function MobileServicesPage() {
     setTxs(res.transactions);
     setSummary(res.summary);
 
-    const allWallets = res.accounts.filter((a) => a.type !== 'cash' && a.type !== 'bank');
+    const allWallets = res.accounts.filter((a) => a.type !== 'cash' && a.type !== 'bank' && a.is_active !== 0);
     const sims = allWallets.filter(isSimWallet);
-    if (!walletId && allWallets.length) setWalletId(String((sims[0] || allWallets[0]).id));
-    if (!loadWalletId && allWallets.length) setLoadWalletId(String((sims[0] || allWallets[0]).id));
-    if (!trTo && allWallets.length) setTrTo(String(allWallets[0].id));
+    if ((!walletId || !allWallets.some((w) => String(w.id) === String(walletId))) && allWallets.length) {
+      setWalletId(String((sims[0] || allWallets[0]).id));
+    }
+    if ((!loadWalletId || !allWallets.some((w) => String(w.id) === String(loadWalletId))) && allWallets.length) {
+      setLoadWalletId(String((sims[0] || allWallets[0]).id));
+    }
+    if ((!trTo || !allWallets.some((w) => String(w.id) === String(trTo))) && allWallets.length) {
+      setTrTo(String(allWallets[0].id));
+    }
     if (!recAccId && allWallets.length) setRecAccId(String(allWallets[0].id));
 
     setCards(cRes.cards);
@@ -267,7 +300,12 @@ export default function MobileServicesPage() {
 
   useEffect(() => {
     loadData();
+    setTxPage(1);
   }, [fFrom, fTo, fAcc, fType]);
+
+  useEffect(() => {
+    setTxPage(1);
+  }, [fSearch, fDueOnly]);
 
   const flash = (m: string, isErr = false) => {
     if (isErr) setErr(m);
@@ -278,7 +316,15 @@ export default function MobileServicesPage() {
     }, 4000);
   };
 
-  const wallets = useMemo(() => accounts.filter((a) => a.type !== 'cash' && a.type !== 'bank'), [accounts]);
+  const allManageableWallets = useMemo(
+    () => accounts.filter((a) => a.type !== 'cash' && a.type !== 'bank'),
+    [accounts]
+  );
+  const wallets = useMemo(
+    () => allManageableWallets.filter((a) => a.is_active !== 0),
+    [allManageableWallets]
+  );
+  const hiddenWalletCount = allManageableWallets.length - wallets.length;
   const mfsWallets = useMemo(() => wallets.filter((a) => !isSimWallet(a)), [wallets]);
   const simWallets = useMemo(() => wallets.filter(isSimWallet), [wallets]);
   const cashBank = useMemo(() => accounts.filter((a) => a.type === 'cash' || a.type === 'bank'), [accounts]);
@@ -288,9 +334,65 @@ export default function MobileServicesPage() {
     [accounts, cashBank]
   );
   const totalWalletFloat = useMemo(
-    () => wallets.reduce((s, w) => s + Number(w.opening_balance || 0), 0),
-    [wallets]
+    () => allManageableWallets.reduce((s, w) => s + Number(w.opening_balance || 0), 0),
+    [allManageableWallets]
   );
+
+  const handleAddWallet = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newWallet.name.trim() || walletSaving) return;
+    setWalletSaving(true);
+    try {
+      await api('/api/mobile/wallets', {
+        method: 'POST',
+        body: JSON.stringify(newWallet),
+      });
+      setNewWallet({ name: '', wallet_group: 'mfs', image_data: '' });
+      flash('Wallet added!');
+      await loadData();
+    } catch (ex: unknown) {
+      flash(ex instanceof Error ? ex.message : 'Failed to add wallet', true);
+    } finally {
+      setWalletSaving(false);
+    }
+  };
+
+  const handleSaveWalletEdit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingWallet || !editingWallet.name.trim() || walletSaving) return;
+    setWalletSaving(true);
+    try {
+      await api(`/api/mobile/wallets/${editingWallet.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          name: editingWallet.name.trim(),
+          wallet_group: editingWallet.wallet_group,
+          image_data: editingWallet.image_data,
+        }),
+      });
+      setEditingWallet(null);
+      flash('Wallet updated!');
+      await loadData();
+    } catch (ex: unknown) {
+      flash(ex instanceof Error ? ex.message : 'Failed to update wallet', true);
+    } finally {
+      setWalletSaving(false);
+    }
+  };
+
+  const handleToggleWalletVisible = async (w: Account) => {
+    const nextActive = w.is_active === 0 ? 1 : 0;
+    try {
+      await api(`/api/mobile/wallets/${w.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ is_active: nextActive }),
+      });
+      flash(nextActive === 0 ? `Hid "${w.name}".` : `Shown "${w.name}".`);
+      await loadData();
+    } catch (ex: unknown) {
+      flash(ex instanceof Error ? ex.message : 'Failed to update wallet', true);
+    }
+  };
 
   // Switch TX mode cleanly and auto-pick matching wallet group if appropriate
   const selectSubType = (next: typeof subType) => {
@@ -506,14 +608,26 @@ export default function MobileServicesPage() {
           <h1 className="text-lg font-extrabold tracking-tight text-slate-900">Flexiload &amp; MFS</h1>
           <p className="text-xs text-slate-400 mt-0.5">Click any wallet below to start a quick transaction or load balance</p>
         </div>
-        <button
-          type="button"
-          onClick={loadData}
-          className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-white hover:bg-slate-50 border border-[#eceef5] text-xs font-semibold text-slate-600 transition"
-        >
-          <RefreshCw className="w-3.5 h-3.5 text-slate-400" />
-          <span>Refresh</span>
-        </button>
+        <div className="flex items-center gap-2">
+          {isAdmin && (
+            <button
+              type="button"
+              onClick={() => setShowManageWallets(true)}
+              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-white hover:bg-slate-50 border border-[#eceef5] text-xs font-semibold text-slate-600 transition"
+            >
+              <SlidersHorizontal className="w-3.5 h-3.5 text-indigo-500" />
+              <span>Manage Wallets</span>
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={loadData}
+            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-white hover:bg-slate-50 border border-[#eceef5] text-xs font-semibold text-slate-600 transition"
+          >
+            <RefreshCw className="w-3.5 h-3.5 text-slate-400" />
+            <span>Refresh</span>
+          </button>
+        </div>
       </div>
 
       {msg && (
@@ -587,12 +701,23 @@ export default function MobileServicesPage() {
       </div>
 
       {/* Grouped Clickable Wallet Strip (MFS + Flexiload SIMs) */}
-      {wallets.length > 0 && (
+      {(wallets.length > 0 || hiddenWalletCount > 0) && (
         <div className="bg-white rounded-2xl border border-[#eef0f6] shadow-[0_2px_10px_rgba(15,23,42,0.025)] p-4 space-y-3">
           {mfsWallets.length > 0 && (
             <div className="space-y-1.5">
-              <div className="text-[10.5px] font-bold uppercase tracking-wider text-slate-400 px-0.5">
-                MFS Wallets
+              <div className="flex items-center justify-between px-0.5">
+                <span className="text-[10.5px] font-bold uppercase tracking-wider text-slate-400">
+                  MFS Wallets
+                </span>
+                {hiddenWalletCount > 0 && isAdmin && (
+                  <button
+                    type="button"
+                    onClick={() => setShowManageWallets(true)}
+                    className="text-[11px] font-semibold text-slate-400 hover:text-indigo-600 transition"
+                  >
+                    {hiddenWalletCount} hidden · Manage
+                  </button>
+                )}
               </div>
               <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2.5">
                 {mfsWallets.map((w) => {
@@ -608,8 +733,12 @@ export default function MobileServicesPage() {
                           : 'bg-[#fafbfe] border-[#eef0f6] hover:border-indigo-200 hover:bg-white'
                       }`}
                     >
-                      <div className="flex items-center gap-1.5">
-                        <span className={`w-2 h-2 rounded-full shrink-0 ${getWalletDot(w.name)}`} />
+                      <div className="flex items-center gap-2">
+                        {w.image_data ? (
+                          <img src={w.image_data} alt="" className="w-6 h-6 rounded-lg object-cover border border-[#eceef5] shrink-0" />
+                        ) : (
+                          <span className={`w-2 h-2 rounded-full shrink-0 ${getWalletDot(w.name)}`} />
+                        )}
                         <span className="text-xs font-semibold text-slate-700 truncate">{w.name}</span>
                       </div>
                       <div className="text-base font-extrabold text-slate-900 mt-1 tabular-nums">
@@ -624,8 +753,19 @@ export default function MobileServicesPage() {
 
           {simWallets.length > 0 && (
             <div className="space-y-1.5">
-              <div className="text-[10.5px] font-bold uppercase tracking-wider text-slate-400 px-0.5">
-                Flexiload SIMs
+              <div className="flex items-center justify-between px-0.5">
+                <span className="text-[10.5px] font-bold uppercase tracking-wider text-slate-400">
+                  Flexiload SIMs
+                </span>
+                {mfsWallets.length === 0 && hiddenWalletCount > 0 && isAdmin && (
+                  <button
+                    type="button"
+                    onClick={() => setShowManageWallets(true)}
+                    className="text-[11px] font-semibold text-slate-400 hover:text-indigo-600 transition"
+                  >
+                    {hiddenWalletCount} hidden · Manage
+                  </button>
+                )}
               </div>
               <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2.5">
                 {simWallets.map((w) => {
@@ -642,8 +782,12 @@ export default function MobileServicesPage() {
                       }`}
                     >
                       <div className="flex items-center justify-between gap-1">
-                        <span className="flex items-center gap-1.5 min-w-0">
-                          <span className={`w-2 h-2 rounded-full shrink-0 ${getWalletDot(w.name)}`} />
+                        <span className="flex items-center gap-2 min-w-0">
+                          {w.image_data ? (
+                            <img src={w.image_data} alt="" className="w-6 h-6 rounded-lg object-cover border border-[#eceef5] shrink-0" />
+                          ) : (
+                            <span className={`w-2 h-2 rounded-full shrink-0 ${getWalletDot(w.name)}`} />
+                          )}
                           <span className="text-xs font-semibold text-slate-700 truncate">{w.name}</span>
                         </span>
                         {w.cost_ratio && w.cost_ratio !== 1 && (
@@ -659,6 +803,17 @@ export default function MobileServicesPage() {
                   );
                 })}
               </div>
+            </div>
+          )}
+
+          {wallets.length === 0 && hiddenWalletCount > 0 && (
+            <div className="text-center py-3 text-xs text-slate-400">
+              All {hiddenWalletCount} wallets are currently hidden.{' '}
+              {isAdmin && (
+                <button type="button" onClick={() => setShowManageWallets(true)} className="text-indigo-600 font-semibold hover:underline">
+                  Manage Wallets
+                </button>
+              )}
             </div>
           )}
         </div>
@@ -1308,7 +1463,7 @@ export default function MobileServicesPage() {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[#f5f6fa]">
-                  {cardTxs.map((ct) => (
+                  {cardTxs.slice((cardPage - 1) * cardPerPage, cardPage * cardPerPage).map((ct) => (
                     <tr key={ct.id} className="hover:bg-[#f8f9fc]">
                       <td className="px-3 py-2 text-slate-500">{ct.date}</td>
                       <td className="px-3 py-2">
@@ -1370,6 +1525,46 @@ export default function MobileServicesPage() {
                   )}
                 </tbody>
               </table>
+              {cardTxs.length > 0 && (
+                <div className="px-3.5 py-2.5 bg-[#f8f9fc] border-t border-[#f1f3f9] flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 tabular-nums">
+                  <div className="flex items-center gap-2">
+                    <span>Rows</span>
+                    <select
+                      value={cardPerPage}
+                      onChange={(e) => { setCardPerPage(Number(e.target.value)); setCardPage(1); }}
+                      className="px-2 py-0.5 rounded-lg bg-white border border-[#eceef5] text-xs font-medium text-slate-700"
+                    >
+                      <option value={10}>10</option>
+                      <option value={25}>25</option>
+                      <option value={50}>50</option>
+                    </select>
+                    <span>
+                      {(cardPage - 1) * cardPerPage + 1}–{Math.min(cardPage * cardPerPage, cardTxs.length)} of {cardTxs.length}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={cardPage <= 1}
+                      onClick={() => setCardPage((p) => p - 1)}
+                      className="px-2.5 py-1 rounded-lg border border-[#eceef5] bg-white disabled:opacity-40 hover:bg-slate-50 font-semibold"
+                    >
+                      Prev
+                    </button>
+                    <span className="px-1.5 font-semibold text-slate-700">
+                      {cardPage} / {Math.max(1, Math.ceil(cardTxs.length / cardPerPage))}
+                    </span>
+                    <button
+                      type="button"
+                      disabled={cardPage >= Math.ceil(cardTxs.length / cardPerPage)}
+                      onClick={() => setCardPage((p) => p + 1)}
+                      className="px-2.5 py-1 rounded-lg border border-[#eceef5] bg-white disabled:opacity-40 hover:bg-slate-50 font-semibold"
+                    >
+                      Next
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
           </div>
         )}
@@ -1554,7 +1749,7 @@ export default function MobileServicesPage() {
               </tr>
             </thead>
             <tbody className="divide-y divide-[#f5f6fa]">
-              {filteredTxs.map((t) => {
+              {filteredTxs.slice((txPage - 1) * txPerPage, txPage * txPerPage).map((t) => {
                 const badge = formatTypeLabel(t.sub_type, t.tx_type);
                 return (
                   <tr key={t.id} className={`hover:bg-[#f8f9fc] transition-colors ${t.status === 'reversed' ? 'opacity-45 line-through' : ''}`}>
@@ -1649,24 +1844,288 @@ export default function MobileServicesPage() {
           </table>
         </div>
 
-        {/* Clean Summary Footer */}
-        {filteredTxs.length > 0 && (
-          <div className="px-4 py-3 bg-[#f8f9fc] border-t border-[#f1f3f9] flex flex-wrap items-center justify-between gap-2 text-xs tabular-nums">
-            <span className="text-slate-500">
-              Showing <b className="text-slate-800">{filteredTxs.length}</b> transaction{filteredTxs.length === 1 ? '' : 's'}
-            </span>
-            <div className="flex flex-wrap items-center gap-4">
-              <span className="text-slate-600">Total: <b className="text-slate-900">৳ {historyTotals.amount.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</b></span>
-              <span className="text-slate-600">
-                Profit: <b className="text-emerald-600">{privacyMode ? '••••' : `৳ ${historyTotals.profit.toFixed(2)}`}</b>
-              </span>
-              {historyTotals.due > 0 && (
-                <span className="text-slate-600">Due: <b className="text-rose-600">৳ {historyTotals.due.toFixed(2)}</b></span>
-              )}
+        {/* Clean Pagination + Summary Footer */}
+        {filteredTxs.length > 0 && (() => {
+          const totalPages = Math.max(1, Math.ceil(filteredTxs.length / txPerPage));
+          const safePage = Math.min(txPage, totalPages);
+          return (
+            <div className="px-4 py-3 bg-[#f8f9fc] border-t border-[#f1f3f9] flex flex-wrap items-center justify-between gap-3 text-xs tabular-nums">
+              <div className="flex flex-wrap items-center gap-2.5 text-slate-500">
+                <span>Rows</span>
+                <select
+                  value={txPerPage}
+                  onChange={(e) => { setTxPerPage(Number(e.target.value)); setTxPage(1); }}
+                  className="px-2 py-1 rounded-lg bg-white border border-[#eceef5] text-xs font-medium text-slate-700"
+                >
+                  <option value={10}>10</option>
+                  <option value={25}>25</option>
+                  <option value={50}>50</option>
+                </select>
+                <span>
+                  Showing <b className="text-slate-800">{(safePage - 1) * txPerPage + 1}–{Math.min(safePage * txPerPage, filteredTxs.length)}</b> of <b className="text-slate-800">{filteredTxs.length}</b>
+                </span>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-4">
+                <span className="text-slate-600">Total: <b className="text-slate-900">৳ {historyTotals.amount.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</b></span>
+                <span className="text-slate-600">
+                  Profit: <b className="text-emerald-600">{privacyMode ? '••••' : `৳ ${historyTotals.profit.toFixed(2)}`}</b>
+                </span>
+                {historyTotals.due > 0 && (
+                  <span className="text-slate-600">Due: <b className="text-rose-600">৳ {historyTotals.due.toFixed(2)}</b></span>
+                )}
+              </div>
+
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={safePage <= 1}
+                  onClick={() => setTxPage((p) => Math.max(1, p - 1))}
+                  className="px-2.5 py-1 rounded-lg border border-[#eceef5] bg-white disabled:opacity-40 hover:bg-slate-50 font-semibold text-slate-600"
+                >
+                  Prev
+                </button>
+                <span className="px-2 font-semibold text-slate-700">
+                  {safePage} / {totalPages}
+                </span>
+                <button
+                  type="button"
+                  disabled={safePage >= totalPages}
+                  onClick={() => setTxPage((p) => Math.min(totalPages, p + 1))}
+                  className="px-2.5 py-1 rounded-lg border border-[#eceef5] bg-white disabled:opacity-40 hover:bg-slate-50 font-semibold text-slate-600"
+                >
+                  Next
+                </button>
+              </div>
+            </div>
+          );
+        })()}
+      </div>
+
+      {/* Manage Wallets Modal (Add, Edit Name, Upload Logo, Hide/Show) */}
+      {showManageWallets && isAdmin && (
+        <div
+          className="fixed inset-0 bg-slate-900/35 backdrop-blur-[2px] z-50 flex items-center justify-center p-4"
+          onClick={() => {
+            setShowManageWallets(false);
+            setEditingWallet(null);
+          }}
+        >
+          <div
+            className="bg-white rounded-2xl border border-[#eef0f6] max-w-2xl w-full p-6 space-y-5 shadow-2xl max-h-[88vh] flex flex-col"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between border-b border-[#f1f3f9] pb-3">
+              <div>
+                <h3 className="text-base font-bold text-slate-900">Manage MFS &amp; Flexiload Wallets</h3>
+                <p className="text-xs text-slate-400 mt-0.5">
+                  Add new wallets, rename, upload custom logos, or hide ones you don&apos;t currently use
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setShowManageWallets(false);
+                  setEditingWallet(null);
+                }}
+                className="p-1 rounded-lg text-slate-400 hover:bg-slate-100"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {/* Add New Wallet Form */}
+            <form onSubmit={handleAddWallet} className="p-3.5 rounded-xl bg-[#f8f9fc] border border-[#eceef5] grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-end">
+              <div className="sm:col-span-4">
+                <label className="block text-[10.5px] font-semibold text-slate-500 mb-1">New Wallet / SIM Name *</label>
+                <input
+                  type="text"
+                  required
+                  placeholder="e.g. Upay, Airtel SIM"
+                  value={newWallet.name}
+                  onChange={(e) => setNewWallet({ ...newWallet, name: e.target.value })}
+                  className={compactInputCls}
+                />
+              </div>
+              <div className="sm:col-span-3">
+                <label className="block text-[10.5px] font-semibold text-slate-500 mb-1">Group</label>
+                <select
+                  value={newWallet.wallet_group}
+                  onChange={(e) => setNewWallet({ ...newWallet, wallet_group: e.target.value as 'mfs' | 'sim' })}
+                  className={compactInputCls}
+                >
+                  <option value="mfs">MFS Wallet</option>
+                  <option value="sim">Flexiload SIM</option>
+                </select>
+              </div>
+              <div className="sm:col-span-3">
+                <label className="block text-[10.5px] font-semibold text-slate-500 mb-1">Logo (Optional)</label>
+                <div className="flex items-center gap-1.5">
+                  <label className="flex-1 inline-flex items-center justify-center gap-1 px-2.5 py-1.5 rounded-xl bg-white border border-[#eceef5] hover:border-indigo-300 text-xs font-medium text-slate-600 cursor-pointer">
+                    <ImagePlus className="w-3.5 h-3.5 text-indigo-500" />
+                    <span>{newWallet.image_data ? 'Change' : 'Upload'}</span>
+                    <input
+                      type="file"
+                      accept="image/*"
+                      className="hidden"
+                      onChange={async (e) => {
+                        const f = e.target.files?.[0];
+                        e.target.value = '';
+                        if (!f) return;
+                        const dataUrl = await compressImageFile(f, 160, 0.8);
+                        setNewWallet((p) => ({ ...p, image_data: dataUrl }));
+                      }}
+                    />
+                  </label>
+                  {newWallet.image_data && (
+                    <img src={newWallet.image_data} alt="" className="w-7 h-7 rounded-lg object-cover border border-[#eceef5]" />
+                  )}
+                </div>
+              </div>
+              <div className="sm:col-span-2">
+                <button
+                  type="submit"
+                  disabled={walletSaving}
+                  className="w-full py-1.5 rounded-xl bg-indigo-500 hover:bg-indigo-600 text-white text-xs font-bold"
+                >
+                  + Add
+                </button>
+              </div>
+            </form>
+
+            {/* Existing Wallets List */}
+            <div className="overflow-y-auto flex-1 border border-[#eef0f6] rounded-xl divide-y divide-[#f5f6fa]">
+              {allManageableWallets.map((w) => {
+                const isHidden = w.is_active === 0;
+                const isEditingThis = editingWallet?.id === w.id;
+                const grp: 'mfs' | 'sim' = isSimWallet(w) ? 'sim' : 'mfs';
+
+                if (isEditingThis) {
+                  return (
+                    <form key={w.id} onSubmit={handleSaveWalletEdit} className="p-3 bg-indigo-50/40 grid grid-cols-1 sm:grid-cols-12 gap-2 items-center">
+                      <div className="sm:col-span-4">
+                        <input
+                          type="text"
+                          required
+                          value={editingWallet.name}
+                          onChange={(e) => setEditingWallet({ ...editingWallet, name: e.target.value })}
+                          className={compactInputCls}
+                        />
+                      </div>
+                      <div className="sm:col-span-3">
+                        <select
+                          value={editingWallet.wallet_group}
+                          onChange={(e) => setEditingWallet({ ...editingWallet, wallet_group: e.target.value as 'mfs' | 'sim' })}
+                          className={compactInputCls}
+                        >
+                          <option value="mfs">MFS Wallet</option>
+                          <option value="sim">Flexiload SIM</option>
+                        </select>
+                      </div>
+                      <div className="sm:col-span-3 flex items-center gap-1.5">
+                        <label className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-white border border-[#eceef5] text-xs font-medium text-slate-600 cursor-pointer">
+                          <ImagePlus className="w-3.5 h-3.5 text-indigo-500" />
+                          <span>Logo</span>
+                          <input
+                            type="file"
+                            accept="image/*"
+                            className="hidden"
+                            onChange={async (e) => {
+                              const f = e.target.files?.[0];
+                              e.target.value = '';
+                              if (!f) return;
+                              const dataUrl = await compressImageFile(f, 160, 0.8);
+                              setEditingWallet((p) => (p ? { ...p, image_data: dataUrl } : p));
+                            }}
+                          />
+                        </label>
+                        {editingWallet.image_data && (
+                          <>
+                            <img src={editingWallet.image_data} alt="" className="w-7 h-7 rounded-lg object-cover border border-[#eceef5]" />
+                            <button
+                              type="button"
+                              onClick={() => setEditingWallet({ ...editingWallet, image_data: '' })}
+                              className="text-[11px] text-rose-500 hover:underline"
+                            >
+                              Remove
+                            </button>
+                          </>
+                        )}
+                      </div>
+                      <div className="sm:col-span-2 flex justify-end gap-1">
+                        <button type="submit" disabled={walletSaving} className="px-2.5 py-1 rounded-lg bg-indigo-500 text-white text-xs font-semibold">
+                          Save
+                        </button>
+                        <button type="button" onClick={() => setEditingWallet(null)} className="px-2 py-1 rounded-lg text-xs text-slate-500 hover:bg-slate-200">
+                          ✕
+                        </button>
+                      </div>
+                    </form>
+                  );
+                }
+
+                return (
+                  <div key={w.id} className={`px-3.5 py-2.5 flex items-center justify-between gap-3 ${isHidden ? 'bg-slate-50/70 opacity-65' : 'hover:bg-[#f8f9fc]'}`}>
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      {w.image_data ? (
+                        <img src={w.image_data} alt="" className="w-8 h-8 rounded-lg object-cover border border-[#eceef5] shrink-0" />
+                      ) : (
+                        <div className="w-8 h-8 rounded-lg bg-[#f4f5fb] flex items-center justify-center shrink-0">
+                          <span className={`w-2.5 h-2.5 rounded-full ${getWalletDot(w.name)}`} />
+                        </div>
+                      )}
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5">
+                          <span className="text-xs font-bold text-slate-800 truncate">{w.name}</span>
+                          <span className="px-1.5 py-0.2 rounded bg-slate-100 text-slate-500 text-[10px] font-semibold uppercase">
+                            {grp === 'sim' ? 'SIM' : 'MFS'}
+                          </span>
+                          {isHidden && (
+                            <span className="px-1.5 py-0.2 rounded bg-amber-50 text-amber-700 text-[10px] font-semibold">
+                              Hidden
+                            </span>
+                          )}
+                        </div>
+                        <div className="text-[11px] text-slate-400 tabular-nums">
+                          Balance: ৳ {Number(w.opening_balance || 0).toFixed(2)}
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setEditingWallet({
+                            id: w.id,
+                            name: w.name,
+                            wallet_group: grp,
+                            image_data: w.image_data || '',
+                          })
+                        }
+                        className="px-2.5 py-1 rounded-lg border border-[#eceef5] bg-white hover:bg-slate-50 text-xs font-semibold text-slate-600 inline-flex items-center gap-1"
+                      >
+                        <Edit2 className="w-3 h-3" /> Edit
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleToggleWalletVisible(w)}
+                        className={`px-2.5 py-1 rounded-lg text-xs font-semibold inline-flex items-center gap-1 transition ${
+                          isHidden
+                            ? 'bg-emerald-50 hover:bg-emerald-100 text-emerald-700'
+                            : 'bg-slate-100 hover:bg-amber-50 text-slate-600 hover:text-amber-700'
+                        }`}
+                      >
+                        {isHidden ? <><Eye className="w-3 h-3" /> Show</> : <><EyeOff className="w-3 h-3" /> Hide</>}
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
             </div>
           </div>
-        )}
-      </div>
+        </div>
+      )}
 
       {/* Edit Transaction Modal */}
       {editTx && (
