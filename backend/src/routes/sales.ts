@@ -3,6 +3,7 @@ import { authMiddleware, requireRole } from '../middleware/auth';
 import { recalculateVariants } from '../lib/inventory';
 import { assertPeriodOpen } from '../lib/journal';
 import { logAudit } from '../lib/audit';
+import { syncAccountBalances } from '../lib/cashflow';
 import { getGojPerCoil, resolveLinePricing, toDisplaySaleItem } from '../lib/units';
 import { computeAllPartyMemosLedger, getMemoLedgerSnapshot, getPreviousDueForMemo, recalculatePartyLedger } from '../lib/partyLedger';
 import {
@@ -26,6 +27,24 @@ import type { AppVariables, Env } from '../types';
 const sales = new Hono<{ Bindings: Env; Variables: AppVariables }>();
 sales.use('*', authMiddleware);
 
+let salesIdempChecked = false;
+async function ensureSalesIdempotencyCol(db: D1Database) {
+  if (salesIdempChecked) return;
+  try {
+    const info = await db.prepare('PRAGMA table_info(sales)').all<{ name: string }>();
+    const cols = new Set(info.results.map((r) => r.name));
+    if (!cols.has('client_request_id')) {
+      await db.prepare("ALTER TABLE sales ADD COLUMN client_request_id TEXT NOT NULL DEFAULT ''").run();
+    }
+    await db
+      .prepare("CREATE UNIQUE INDEX IF NOT EXISTS idx_sales_client_request_id ON sales(client_request_id) WHERE client_request_id != ''")
+      .run();
+    salesIdempChecked = true;
+  } catch {
+    salesIdempChecked = true;
+  }
+}
+
 async function getNextMemoNo(db: D1Database): Promise<{ memoNo: string; nextSeq: number }> {
   const rows = await db
     .prepare("SELECT key, value FROM settings WHERE key IN ('memo_series_prefix', 'memo_next_seq')")
@@ -35,8 +54,18 @@ async function getNextMemoNo(db: D1Database): Promise<{ memoNo: string; nextSeq:
   for (const r of rows.results) map[r.key] = r.value;
 
   const prefix = Number(map.memo_series_prefix || '1');
-  const seq = Number(map.memo_next_seq || '1');
-  const memoNo = String(prefix * 100 + seq);
+  let seq = Math.max(1, Number(map.memo_next_seq || '1'));
+
+  // Guarantee the suggested memo_no is NEVER already used in sales (prevents collisions!)
+  const { results: existingRows } = await db.prepare('SELECT memo_no FROM sales').all<{ memo_no: string }>();
+  const used = new Set(existingRows.map((r) => String(r.memo_no || '').trim()));
+  let memoNo = String(prefix * 100 + seq);
+  let guard = 0;
+  while (used.has(memoNo) && guard < 10000) {
+    seq += 1;
+    memoNo = String(prefix * 100 + seq);
+    guard += 1;
+  }
   return { memoNo, nextSeq: seq };
 }
 
@@ -51,7 +80,7 @@ sales.get('/', async (c) => {
     `SELECT s.*, c.name as customer_display_name
      FROM sales s
      LEFT JOIN customers c ON c.id = s.customer_id
-     ORDER BY s.id DESC LIMIT 100`
+     ORDER BY s.id DESC LIMIT 500`
   ).all<Record<string, unknown>>();
 
   const [ledgerByMemoId, laterPaidByMemo] = await Promise.all([
@@ -101,10 +130,12 @@ sales.get('/', async (c) => {
 });
 
 sales.post('/', requireRole('admin', 'sales', 'accounts'), async (c) => {
-  await ensureReferrerTables(c.env.DB);
+  await Promise.all([ensureReferrerTables(c.env.DB), ensureSalesIdempotencyCol(c.env.DB)]);
   const user = c.get('user');
   const body = await c.req.json<{
+    client_request_id?: string;
     memo_no?: string;
+    memo_no_manual?: boolean;
     customer_id?: number | null;
     customer_name?: string;
     customer_phone?: string;
@@ -129,11 +160,54 @@ sales.post('/', requireRole('admin', 'sales', 'accounts'), async (c) => {
     }>;
   }>();
 
+  // 0. Idempotency check: if a network-dropped retry arrives with the same client_request_id, return the ALREADY-SAVED memo!
+  const clientReqId = (body.client_request_id || '').trim().slice(0, 80);
+  if (clientReqId) {
+    const dup = await c.env.DB.prepare(
+      'SELECT id, memo_no, net_total, previous_balance, closing_balance FROM sales WHERE client_request_id = ?'
+    )
+      .bind(clientReqId)
+      .first<{ id: number; memo_no: string; net_total: number; previous_balance: number; closing_balance: number }>();
+    if (dup) {
+      return c.json({ ...dup, deduplicated: true }, 200);
+    }
+  }
+
   if (!body.items?.length) {
     return c.json({ error: 'At least one item is required' }, 400);
   }
 
-  const date = body.date || new Date().toISOString().slice(0, 10);
+  // Strict server-side numeric validation
+  for (const item of body.items) {
+    const vid = Number(item.variant_id || 0);
+    const q = Number(item.sell_qty ?? item.qty);
+    const up = Number(item.sell_price ?? item.unit_price);
+    const dp = Number(item.discount_pct ?? 0);
+    if (!vid || !Number.isFinite(q) || q <= 0) {
+      return c.json({ error: 'Every item must have a valid product and quantity > 0' }, 400);
+    }
+    if (!Number.isFinite(up) || up < 0) {
+      return c.json({ error: 'Item price cannot be negative' }, 400);
+    }
+    if (!Number.isFinite(dp) || dp < 0 || dp > 100) {
+      return c.json({ error: 'Item discount % must be between 0 and 100' }, 400);
+    }
+  }
+
+  const lessCommission = Number(body.less_commission ?? 0);
+  const deliveryCost = Number(body.delivery_cost ?? 0);
+  const paidAmount = Number(body.paid_amount ?? 0);
+  if (!Number.isFinite(lessCommission) || lessCommission < 0) {
+    return c.json({ error: 'Less / commission cannot be negative' }, 400);
+  }
+  if (!Number.isFinite(deliveryCost) || deliveryCost < 0) {
+    return c.json({ error: 'Delivery cost cannot be negative' }, 400);
+  }
+  if (!Number.isFinite(paidAmount) || paidAmount < 0) {
+    return c.json({ error: 'Cash received cannot be negative' }, 400);
+  }
+
+  const date = (body.date || new Date().toISOString().slice(0, 10)).slice(0, 10);
   try {
     await assertPeriodOpen(c.env.DB, date);
   } catch (err) {
@@ -168,7 +242,7 @@ sales.post('/', requireRole('admin', 'sales', 'accounts'), async (c) => {
   for (const item of body.items) {
     const baseUnit = unitByVariant.get(Number(item.variant_id)) || 'Pcs';
     const priced = resolveLinePricing(item, baseUnit, gojPerCoil);
-    const discPct = Number(item.discount_pct ?? 0);
+    const discPct = Math.min(100, Math.max(0, Number(item.discount_pct ?? 0)));
 
     subtotal += priced.gross;
     itemDiscount += priced.discount_amount;
@@ -181,6 +255,16 @@ sales.post('/', requireRole('admin', 'sales', 'accounts'), async (c) => {
       line_total: priced.line_total,
       sell_unit: priced.sell_unit,
     });
+  }
+
+  const netTotal = Number(Math.max(0, subtotal - itemDiscount - lessCommission + deliveryCost).toFixed(2));
+
+  // Prevent vanishing unpaid due on Walk-in (No Customer) sales!
+  if (!body.customer_id && netTotal - paidAmount > 0.01) {
+    return c.json(
+      { error: 'Please select a Customer when leaving an unpaid Due balance (or collect the Full Bill for Walk-in sales).' },
+      400
+    );
   }
 
   // Strict stock check BEFORE saving sale memo (prevents negative stock!)
@@ -196,39 +280,51 @@ sales.post('/', requireRole('admin', 'sales', 'accounts'), async (c) => {
     throw err;
   }
 
-  const lessCommission = Number(body.less_commission ?? 0);
-  const deliveryCost = Number(body.delivery_cost ?? 0);
-  const netTotal = Number((subtotal - itemDiscount - lessCommission + deliveryCost).toFixed(2));
-
   let previousBalance = 0;
+  let resolvedCustomerName = (body.customer_name ?? '').trim();
   if (body.customer_id) {
-    const prevInfo = await getPreviousDueForMemo(c.env.DB, {
-      partyType: 'customer',
-      partyId: Number(body.customer_id),
-      date,
-    });
+    const [prevInfo, custRow] = await Promise.all([
+      getPreviousDueForMemo(c.env.DB, {
+        partyType: 'customer',
+        partyId: Number(body.customer_id),
+        date,
+      }),
+      !resolvedCustomerName
+        ? c.env.DB.prepare('SELECT name FROM customers WHERE id = ?').bind(Number(body.customer_id)).first<{ name: string }>()
+        : Promise.resolve(null),
+    ]);
     previousBalance = prevInfo.previous_due;
+    if (custRow?.name) resolvedCustomerName = custRow.name;
   }
 
   const totalReceivable = Number((netTotal + previousBalance).toFixed(2));
-  const paidAmount = Number(body.paid_amount ?? 0);
   const closingBalance = Number((totalReceivable - paidAmount).toFixed(2));
+  const payAccountId = paidAmount > 0 ? Number(body.account_id || 1) : (body.account_id ? Number(body.account_id) : null);
 
+  // Collision-proof memo number assignment
   const { memoNo: autoMemoNo, nextSeq } = await getNextMemoNo(c.env.DB);
-  const memoNo = (body.memo_no || autoMemoNo).trim();
+  let memoNo = (body.memo_no || autoMemoNo).trim();
+  const memoConflict = await c.env.DB.prepare('SELECT id FROM sales WHERE memo_no = ?').bind(memoNo).first<{ id: number }>();
+  if (memoConflict) {
+    if (body.memo_no_manual) {
+      return c.json({ error: `Memo #${memoNo} already exists. Please use a different Memo No or click Refresh.` }, 409);
+    }
+    memoNo = autoMemoNo;
+  }
 
   const saleRes = await c.env.DB.prepare(
     `INSERT INTO sales (
-       memo_no, customer_id, customer_name, customer_phone, customer_address,
+       memo_no, client_request_id, customer_id, customer_name, customer_phone, customer_address,
        reference, referrer_id, date, subtotal, item_discount, less_commission, delivery_cost,
        net_total, previous_balance, total_receivable, paid_amount, closing_balance,
        total_profit, account_id, notes, user_id
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   )
     .bind(
       memoNo,
+      clientReqId,
       body.customer_id || null,
-      (body.customer_name ?? '').trim(),
+      resolvedCustomerName,
       (body.customer_phone ?? '').trim(),
       (body.customer_address ?? '').trim(),
       (body.reference ?? '').trim(),
@@ -244,7 +340,7 @@ sales.post('/', requireRole('admin', 'sales', 'accounts'), async (c) => {
       paidAmount,
       closingBalance,
       0,
-      body.account_id || null,
+      payAccountId,
       (body.notes ?? '').trim(),
       user.id
     )
@@ -303,15 +399,14 @@ sales.post('/', requireRole('admin', 'sales', 'accounts'), async (c) => {
     ? await recalculatePartyLedger(c.env.DB, 'customer', [body.customer_id], saleId)
     : { affected_later_memos_count: 0 };
 
-  if (paidAmount > 0 && body.account_id) {
-    await c.env.DB.prepare('UPDATE accounts SET opening_balance = ROUND(opening_balance + ?, 2) WHERE id = ?')
-      .bind(paidAmount, body.account_id)
-      .run();
+  if (paidAmount > 0 && payAccountId) {
+    const todayStr = new Date().toISOString().slice(0, 10);
+    const paidAtTs = date === todayStr ? new Date().toISOString().slice(0, 16).replace('T', ' ') : `${date} 12:00`;
     await c.env.DB.prepare(
       "INSERT INTO account_transactions (account_id, date, direction, category, amount, party_type, party_id, ref_type, ref_id, note, user_id) VALUES (?, ?, 'in', 'sale_payment', ?, 'customer', ?, 'sale', ?, ?, ?)"
     )
       .bind(
-        body.account_id,
+        payAccountId,
         date,
         paidAmount,
         body.customer_id || null,
@@ -329,13 +424,23 @@ sales.post('/', requireRole('admin', 'sales', 'accounts'), async (c) => {
           saleId,
           memoNo,
           paidAmount,
-          body.account_id,
-          new Date().toISOString().slice(0, 16).replace('T', ' '),
+          payAccountId,
+          paidAtTs,
           `Cash received on Sale ${memoNo}`
         )
         .run();
     }
   }
+
+  await syncAccountBalances(c.env.DB);
+  await logAudit(
+    c.env.DB,
+    user.id,
+    'create',
+    'sales',
+    saleId,
+    JSON.stringify({ memo_no: memoNo, date, customer_id: body.customer_id || null, net_total: netTotal, paid_amount: paidAmount })
+  );
 
   if (body.draft_id && Number(body.draft_id) > 0) {
     try {
@@ -366,10 +471,10 @@ sales.post('/', requireRole('admin', 'sales', 'accounts'), async (c) => {
 // ============================================================================
 
 sales.get('/drafts', async (c) => {
-  await ensureDraftAndCounterTables(c.env.DB);
+  await Promise.all([ensureDraftAndCounterTables(c.env.DB), ensureReferrerTables(c.env.DB)]);
   const { results } = await c.env.DB.prepare(
     `SELECT id, draft_no, title, date, customer_id, customer_name, customer_phone,
-            customer_address, reference, less_commission, delivery_cost, paid_amount,
+            customer_address, reference, referrer_id, less_commission, delivery_cost, paid_amount,
             account_id, notes, items_json, subtotal, net_total, status, updated_at, created_at
      FROM sale_drafts
      WHERE status = 'draft'
@@ -831,17 +936,15 @@ sales.post('/cash-counter/close', requireRole('admin', 'sales', 'accounts'), asy
     .bind(saleId)
     .run();
 
-  // Record Cash In to chosen account
+  // Record Cash In to chosen account & sync full ledger
   if (netTotal > 0) {
-    await c.env.DB.prepare('UPDATE accounts SET opening_balance = ROUND(opening_balance + ?, 2) WHERE id = ?')
-      .bind(netTotal, accountId)
-      .run();
     await c.env.DB.prepare(
       "INSERT INTO account_transactions (account_id, date, direction, category, amount, party_type, party_id, ref_type, ref_id, note, user_id) VALUES (?, ?, 'in', 'sale_payment', ?, 'customer', NULL, 'sale', ?, ?, ?)"
     )
       .bind(accountId, date, netTotal, saleId, `Cash Counter Sale ${memoNo}`, user.id)
       .run();
   }
+  await syncAccountBalances(c.env.DB);
 
   // Mark all open entries for this date as closed
   await c.env.DB.prepare(
@@ -873,6 +976,8 @@ sales.post('/cash-counter/close', requireRole('admin', 'sales', 'accounts'), asy
 });
 
 sales.get('/:id', async (c) => {
+  const user = c.get('user');
+  const hideCost = user.role === 'sales';
   const id = Number(c.req.param('id'));
   const sale = await c.env.DB.prepare('SELECT * FROM sales WHERE id = ?').bind(id).first<Record<string, unknown>>();
   if (!sale) return c.json({ error: 'Not found' }, 404);
@@ -911,6 +1016,7 @@ sales.get('/:id', async (c) => {
     );
     return {
       ...it,
+      ...(hideCost ? { cost_snapshot: undefined, line_profit: undefined } : {}),
       sell_unit: disp.display_unit,
       display_qty: disp.display_qty,
       display_unit: disp.display_unit,
@@ -926,6 +1032,9 @@ sales.get('/:id', async (c) => {
   sale.total_paid = alloc.total_paid;
   sale.bill_due = alloc.bill_due;
   sale.payment_status = alloc.payment_status;
+  if (hideCost) {
+    sale.total_profit = undefined;
+  }
 
   return c.json({ sale, items, linked_payments: linkedPayments, goj_per_coil: gojPerCoil });
 });
@@ -973,7 +1082,36 @@ sales.put('/:id', requireRole('admin', 'sales', 'accounts'), async (c) => {
 
   if (!body.items?.length) return c.json({ error: 'At least one item is required' }, 400);
 
-  const date = body.date || new Date().toISOString().slice(0, 10);
+  // Strict server-side input validation BEFORE touching existing sale rows!
+  for (const item of body.items) {
+    const vid = Number(item.variant_id || 0);
+    const q = Number(item.sell_qty ?? item.qty);
+    const up = Number(item.sell_price ?? item.unit_price);
+    const dp = Number(item.discount_pct ?? 0);
+    if (!vid || !Number.isFinite(q) || q <= 0) {
+      return c.json({ error: 'Every item must have a valid product and quantity > 0' }, 400);
+    }
+    if (!Number.isFinite(up) || up < 0) {
+      return c.json({ error: 'Item price cannot be negative' }, 400);
+    }
+    if (!Number.isFinite(dp) || dp < 0 || dp > 100) {
+      return c.json({ error: 'Item discount % must be between 0 and 100' }, 400);
+    }
+  }
+  const lessCommission = Number(body.less_commission ?? 0);
+  const deliveryCost = Number(body.delivery_cost ?? 0);
+  const paidAmount = Number(body.paid_amount ?? 0);
+  if (!Number.isFinite(lessCommission) || lessCommission < 0) {
+    return c.json({ error: 'Less / commission cannot be negative' }, 400);
+  }
+  if (!Number.isFinite(deliveryCost) || deliveryCost < 0) {
+    return c.json({ error: 'Delivery cost cannot be negative' }, 400);
+  }
+  if (!Number.isFinite(paidAmount) || paidAmount < 0) {
+    return c.json({ error: 'Cash received cannot be negative' }, 400);
+  }
+
+  const date = (body.date || new Date().toISOString().slice(0, 10)).slice(0, 10);
   try {
     await assertPeriodOpen(c.env.DB, old.date);
     if (date.slice(0, 7) !== String(old.date || '').slice(0, 7)) {
@@ -981,6 +1119,16 @@ sales.put('/:id', requireRole('admin', 'sales', 'accounts'), async (c) => {
     }
   } catch (err) {
     return c.json({ error: err instanceof Error ? err.message : 'Accounting period is locked' }, 400);
+  }
+
+  const memoNo = (body.memo_no || old.memo_no).trim();
+  if (memoNo !== old.memo_no) {
+    const dupMemo = await c.env.DB.prepare('SELECT id FROM sales WHERE memo_no = ? AND id != ?')
+      .bind(memoNo, id)
+      .first<{ id: number }>();
+    if (dupMemo) {
+      return c.json({ error: `Memo #${memoNo} is already used by another sale.` }, 409);
+    }
   }
 
   // 1. Resolve new lines & verify stock availability BEFORE modifying/deleting old lines!
@@ -1011,7 +1159,7 @@ sales.put('/:id', requireRole('admin', 'sales', 'accounts'), async (c) => {
   for (const item of body.items) {
     const baseUnit = unitByVariant.get(Number(item.variant_id)) || 'Pcs';
     const priced = resolveLinePricing(item, baseUnit, gojPerCoil);
-    const discPct = Number(item.discount_pct ?? 0);
+    const discPct = Math.min(100, Math.max(0, Number(item.discount_pct ?? 0)));
     subtotal += priced.gross;
     itemDiscount += priced.discount_amount;
     resolvedLines.push({
@@ -1022,6 +1170,14 @@ sales.put('/:id', requireRole('admin', 'sales', 'accounts'), async (c) => {
       line_total: priced.line_total,
       sell_unit: priced.sell_unit,
     });
+  }
+
+  const netTotal = Number(Math.max(0, subtotal - itemDiscount - lessCommission + deliveryCost).toFixed(2));
+  if (!body.customer_id && netTotal - paidAmount > 0.01) {
+    return c.json(
+      { error: 'Please select a Customer when leaving an unpaid Due balance (or collect the Full Bill for Walk-in sales).' },
+      400
+    );
   }
 
   try {
@@ -1049,32 +1205,27 @@ sales.put('/:id', requireRole('admin', 'sales', 'accounts'), async (c) => {
   await c.env.DB.prepare("DELETE FROM party_payments WHERE memo_type = 'sale' AND memo_id = ? AND payment_type = 'cash_paid'").bind(id).run();
   await c.env.DB.prepare('DELETE FROM sale_items WHERE sale_id = ?').bind(id).run();
 
-  // Reverse old receipt on old account so editing a paid sale never double-adds cash/bank
-  if (Number(old.paid_amount || 0) > 0 && old.account_id) {
-    await c.env.DB.prepare('UPDATE accounts SET opening_balance = ROUND(opening_balance - ?, 2) WHERE id = ?')
-      .bind(Number(old.paid_amount), old.account_id)
-      .run();
-  }
-
-  const lessCommission = Number(body.less_commission ?? 0);
-  const deliveryCost = Number(body.delivery_cost ?? 0);
-  const netTotal = Number((subtotal - itemDiscount - lessCommission + deliveryCost).toFixed(2));
-
   let previousBalance = 0;
+  let resolvedCustomerName = (body.customer_name ?? '').trim();
   if (body.customer_id) {
-    const prevInfo = await getPreviousDueForMemo(c.env.DB, {
-      partyType: 'customer',
-      partyId: Number(body.customer_id),
-      date,
-      excludeMemoId: id,
-    });
+    const [prevInfo, custRow] = await Promise.all([
+      getPreviousDueForMemo(c.env.DB, {
+        partyType: 'customer',
+        partyId: Number(body.customer_id),
+        date,
+        excludeMemoId: id,
+      }),
+      !resolvedCustomerName
+        ? c.env.DB.prepare('SELECT name FROM customers WHERE id = ?').bind(Number(body.customer_id)).first<{ name: string }>()
+        : Promise.resolve(null),
+    ]);
     previousBalance = prevInfo.previous_due;
+    if (custRow?.name) resolvedCustomerName = custRow.name;
   }
 
   const totalReceivable = Number((netTotal + previousBalance).toFixed(2));
-  const paidAmount = Number(body.paid_amount ?? 0);
   const closingBalance = Number((totalReceivable - paidAmount).toFixed(2));
-  const memoNo = (body.memo_no || old.memo_no).trim();
+  const payAccountId = paidAmount > 0 ? Number(body.account_id || 1) : (body.account_id ? Number(body.account_id) : null);
 
   await c.env.DB.prepare(
     `UPDATE sales SET
@@ -1086,12 +1237,12 @@ sales.put('/:id', requireRole('admin', 'sales', 'accounts'), async (c) => {
      WHERE id = ?`
   )
     .bind(
-      memoNo, body.customer_id || null, (body.customer_name ?? '').trim(),
+      memoNo, body.customer_id || null, resolvedCustomerName,
       (body.customer_phone ?? '').trim(), (body.customer_address ?? '').trim(),
       (body.reference ?? '').trim(), body.referrer_id ? Number(body.referrer_id) : null,
       date, subtotal, itemDiscount, lessCommission,
       deliveryCost, netTotal, previousBalance, totalReceivable, paidAmount,
-      closingBalance, 0, body.account_id || null, (body.notes ?? '').trim(), id
+      closingBalance, 0, payAccountId, (body.notes ?? '').trim(), id
     )
     .run();
 
@@ -1132,14 +1283,13 @@ sales.put('/:id', requireRole('admin', 'sales', 'accounts'), async (c) => {
     id
   );
 
-  if (paidAmount > 0 && body.account_id) {
-    await c.env.DB.prepare('UPDATE accounts SET opening_balance = ROUND(opening_balance + ?, 2) WHERE id = ?')
-      .bind(paidAmount, body.account_id)
-      .run();
+  if (paidAmount > 0 && payAccountId) {
+    const todayStr = new Date().toISOString().slice(0, 10);
+    const paidAtTs = date === todayStr ? new Date().toISOString().slice(0, 16).replace('T', ' ') : `${date} 12:00`;
     await c.env.DB.prepare(
       "INSERT INTO account_transactions (account_id, date, direction, category, amount, party_type, party_id, ref_type, ref_id, note, user_id) VALUES (?, ?, 'in', 'sale_payment', ?, 'customer', ?, 'sale', ?, ?, ?)"
     )
-      .bind(body.account_id, date, paidAmount, body.customer_id || null, id, `Sale ${memoNo} (Edited)`, user.id)
+      .bind(payAccountId, date, paidAmount, body.customer_id || null, id, `Sale ${memoNo} (Edited)`, user.id)
       .run();
     if (body.customer_id) {
       await c.env.DB.prepare(
@@ -1150,13 +1300,15 @@ sales.put('/:id', requireRole('admin', 'sales', 'accounts'), async (c) => {
           id,
           memoNo,
           paidAmount,
-          body.account_id,
-          new Date().toISOString().slice(0, 16).replace('T', ' '),
+          payAccountId,
+          paidAtTs,
           `Cash received on Sale ${memoNo}`
         )
         .run();
     }
   }
+
+  await syncAccountBalances(c.env.DB);
 
   await logAudit(
     c.env.DB,
@@ -1180,10 +1332,102 @@ sales.put('/:id', requireRole('admin', 'sales', 'accounts'), async (c) => {
     closing_balance: closingBalance,
     recalc: {
       affected_sales_count: recalc.affected_sales_count,
-      profit_delta: recalc.profit_delta,
+      profit_delta: user.role === 'sales' ? undefined : recalc.profit_delta,
     },
     party_recalc: partyRecalc,
   });
+});
+
+// Admin-only Safe Cancel / Delete Sale Memo (restores FIFO stock, cascades Customer Khata, syncs Cash Book, logs audit)
+sales.delete('/:id', requireRole('admin'), async (c) => {
+  const id = Number(c.req.param('id'));
+  const user = c.get('user');
+  let reason = '';
+  try {
+    const body = await c.req.json<{ reason?: string }>();
+    reason = (body?.reason || '').trim();
+  } catch {
+    // optional body
+  }
+
+  const old = await c.env.DB.prepare('SELECT * FROM sales WHERE id = ?')
+    .bind(id)
+    .first<{
+      id: number;
+      memo_no: string;
+      customer_id: number | null;
+      customer_name: string;
+      date: string;
+      net_total: number;
+      paid_amount: number;
+    }>();
+  if (!old) return c.json({ error: 'Sale memo not found' }, 404);
+
+  try {
+    await assertPeriodOpen(c.env.DB, old.date);
+  } catch (err) {
+    return c.json({ error: err instanceof Error ? err.message : 'Accounting period is locked' }, 400);
+  }
+
+  // Block deleting if later Khata payments are allocated to this memo
+  const linked = await getLinkedPaymentsForMemo(c.env.DB, 'sale', id);
+  if (linked.length > 0) {
+    return c.json(
+      {
+        error: `Cannot delete Memo #${old.memo_no} because ${linked.length} later Khata receipt(s) are linked to it. Remove or unlink those payment(s) in Customers first.`,
+      },
+      400
+    );
+  }
+
+  const { results: oldItems } = await c.env.DB.prepare('SELECT variant_id, qty FROM sale_items WHERE sale_id = ?')
+    .bind(id)
+    .all<{ variant_id: number; qty: number }>();
+
+  // If this sale was closed from Daily Cash Counter, reopen those counter entries cleanly so they aren't orphaned
+  try {
+    await c.env.DB.prepare(
+      "UPDATE daily_cash_counter SET status = 'open', closed_sale_id = NULL WHERE closed_sale_id = ?"
+    )
+      .bind(id)
+      .run();
+  } catch {
+    // ignore if table not initialized
+  }
+
+  await c.env.DB.prepare("DELETE FROM stock_moves WHERE ref_type = 'sale' AND ref_id = ?").bind(id).run();
+  await c.env.DB.prepare("DELETE FROM account_transactions WHERE ref_type = 'sale' AND ref_id = ?").bind(id).run();
+  await c.env.DB.prepare("DELETE FROM party_payments WHERE memo_type = 'sale' AND memo_id = ? AND payment_type = 'cash_paid'").bind(id).run();
+  await c.env.DB.prepare('DELETE FROM sale_items WHERE sale_id = ?').bind(id).run();
+  await c.env.DB.prepare('DELETE FROM sales WHERE id = ?').bind(id).run();
+
+  const affectedVariantIds = oldItems.map((oi) => oi.variant_id);
+  if (affectedVariantIds.length > 0) {
+    await recalculateVariants(c.env.DB, affectedVariantIds);
+  }
+  const partyRecalc = old.customer_id
+    ? await recalculatePartyLedger(c.env.DB, 'customer', [old.customer_id])
+    : { affected_later_memos_count: 0 };
+
+  await syncAccountBalances(c.env.DB);
+  await logAudit(
+    c.env.DB,
+    user.id,
+    'delete',
+    'sales',
+    id,
+    JSON.stringify({
+      memo_no: old.memo_no,
+      date: old.date,
+      customer_name: old.customer_name,
+      net_total: old.net_total,
+      paid_amount: old.paid_amount,
+      items_count: oldItems.length,
+      reason,
+    })
+  );
+
+  return c.json({ ok: true, deleted_memo_no: old.memo_no, party_recalc: partyRecalc });
 });
 
 export default sales;

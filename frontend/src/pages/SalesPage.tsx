@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { useOutletContext, useSearchParams } from 'react-router-dom';
-import { RefreshCw, Plus, Trash2, Printer, Save, XCircle, UserPlus, Edit2, Eye, EyeOff, ChevronDown, ChevronRight, FileText, Banknote, CheckCircle2, AlertTriangle, Wallet } from 'lucide-react';
-import { api } from '../api';
+import { RefreshCw, Plus, Trash2, Printer, Save, XCircle, UserPlus, Edit2, Eye, EyeOff, ChevronDown, ChevronRight, FileText, Banknote, CheckCircle2, AlertTriangle, Wallet, WifiOff } from 'lucide-react';
+import { api, isNetworkError } from '../api';
 import { useAuth } from '../AuthContext';
 import ProductSearchSelect from '../components/ProductSearchSelect';
 import PartySearchSelect from '../components/PartySearchSelect';
@@ -118,6 +118,28 @@ interface Line {
 
 const emptyLine = (): Line => ({ variant_id: '', qty: 0, unit_price: 0, discount_pct: 0, sell_unit: 'Coil', selected: false });
 
+const UNSAVED_SALE_KEY = 'ijma_sales_unsaved_v1';
+const DELETE_SALE_REASONS = ['Wrong entry', 'Duplicate memo', 'Customer cancelled', 'Other'];
+const makeClientRequestId = () => `sale-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+
+interface LocalUnsavedSale {
+  savedAt: string;
+  clientRequestId: string;
+  date: string;
+  customerId: string;
+  customerName: string;
+  phone: string;
+  address: string;
+  reference: string;
+  referrerId: string;
+  deliveryCost: string;
+  lessCommission: string;
+  paidAmount: string;
+  accountId: string;
+  notes: string;
+  lines: Line[];
+}
+
 export default function SalesPage() {
   const { user } = useAuth();
   const outletCtx = useOutletContext<{ privacyMode?: boolean } | null>();
@@ -152,6 +174,16 @@ export default function SalesPage() {
   const [accountId, setAccountId] = useState('1');
   const [notes, setNotes] = useState('');
   const [savedMsg, setSavedMsg] = useState('');
+  const [saving, setSaving] = useState(false);
+  const [clientRequestId, setClientRequestId] = useState(makeClientRequestId);
+  const [memoNoManual, setMemoNoManual] = useState(false);
+  const [isOnline, setIsOnline] = useState(() => (typeof navigator === 'undefined' ? true : navigator.onLine));
+  const [saveNetworkErr, setSaveNetworkErr] = useState('');
+  const [pendingLocalRestore, setPendingLocalRestore] = useState<LocalUnsavedSale | null>(null);
+  const [showDeleteSale, setShowDeleteSale] = useState(false);
+  const [deleteSaleReason, setDeleteSaleReason] = useState(DELETE_SALE_REASONS[0]);
+  const [deleteSaleConfirm, setDeleteSaleConfirm] = useState('');
+  const [deleteSaleBusy, setDeleteSaleBusy] = useState(false);
   const [marginPct, setMarginPct] = useState(10);
   const [gojPerCoil, setGojPerCoil] = useState(108);
   const [preventNegativeStock, setPreventNegativeStock] = useState(true);
@@ -255,7 +287,56 @@ export default function SalesPage() {
 
   useEffect(() => {
     load();
+    // Check if an unsaved memo was locally backed up (e.g. after internet drop or browser refresh)
+    try {
+      const raw = localStorage.getItem(UNSAVED_SALE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as LocalUnsavedSale;
+        if (parsed && Array.isArray(parsed.lines) && parsed.lines.some((l) => l.variant_id && l.qty > 0)) {
+          setPendingLocalRestore(parsed);
+        }
+      }
+    } catch {
+      // ignore invalid storage
+    }
+    const onOnline = () => setIsOnline(true);
+    const onOffline = () => setIsOnline(false);
+    window.addEventListener('online', onOnline);
+    window.addEventListener('offline', onOffline);
+    return () => {
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('offline', onOffline);
+    };
   }, []);
+
+  // Auto-backup unsaved NEW memo locally on every change so power/internet/refresh never loses work
+  useEffect(() => {
+    if (editingId) return;
+    const hasItems = lines.some((l) => l.variant_id && l.qty > 0);
+    if (!hasItems) return;
+    try {
+      const snapshot: LocalUnsavedSale = {
+        savedAt: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+        clientRequestId,
+        date,
+        customerId,
+        customerName,
+        phone,
+        address,
+        reference,
+        referrerId,
+        deliveryCost,
+        lessCommission,
+        paidAmount,
+        accountId,
+        notes,
+        lines,
+      };
+      localStorage.setItem(UNSAVED_SALE_KEY, JSON.stringify(snapshot));
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [editingId, clientRequestId, date, customerId, customerName, phone, address, reference, referrerId, deliveryCost, lessCommission, paidAmount, accountId, notes, lines]);
 
   useEffect(() => {
     loadCounter(counterDate);
@@ -426,7 +507,7 @@ export default function SalesPage() {
     setShowNewCust(false);
   };
 
-  const clearAll = () => {
+  const clearAll = (refreshNextMemo = true) => {
     setEditingId(null);
     setEditOrigQtyByVariant({});
     setEditingDraftId(null);
@@ -446,6 +527,43 @@ export default function SalesPage() {
     setLessCommission('0');
     setPaidAmount('0');
     setNotes('');
+    setSaveNetworkErr('');
+    setMemoNoManual(false);
+    setClientRequestId(makeClientRequestId());
+    try {
+      localStorage.removeItem(UNSAVED_SALE_KEY);
+    } catch {
+      // ignore
+    }
+    setPendingLocalRestore(null);
+    if (refreshNextMemo) {
+      api<{ memo_no: string }>('/api/sales/next-memo-no')
+        .then((r) => setMemoNo(r.memo_no))
+        .catch(() => {});
+    }
+  };
+
+  const restoreLocalBackup = () => {
+    if (!pendingLocalRestore) return;
+    const b = pendingLocalRestore;
+    setEditingId(null);
+    setEditOrigQtyByVariant({});
+    setClientRequestId(b.clientRequestId || makeClientRequestId());
+    setDate(b.date || new Date().toISOString().slice(0, 10));
+    setCustomerId(b.customerId || '');
+    setCustomerName(b.customerName || '');
+    setPhone(b.phone || '');
+    setAddress(b.address || '');
+    setReference(b.reference || '');
+    setReferrerId(b.referrerId || '');
+    setDeliveryCost(b.deliveryCost || '0');
+    setLessCommission(b.lessCommission || '0');
+    setPaidAmount(b.paidAmount || '0');
+    setAccountId(b.accountId || '1');
+    setNotes(b.notes || '');
+    setLines(b.lines.length > 0 ? b.lines : Array.from({ length: 5 }, emptyLine));
+    setPendingLocalRestore(null);
+    setSalesTab('memo');
   };
 
   const startEdit = async (id: number) => {
@@ -690,21 +808,49 @@ export default function SalesPage() {
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (saving) return;
     const valid = lines.filter((l) => l.variant_id && l.qty > 0);
-    if (valid.length === 0) return;
+    if (valid.length === 0) {
+      alert('Add at least one product with quantity > 0.');
+      return;
+    }
     if (saveBlockedByStock) return;
 
+    // Mistake Guards before saving!
+    const zeroPriceLines = valid.filter((l) => Number(l.unit_price || 0) <= 0);
+    if (zeroPriceLines.length > 0) {
+      if (!confirm(`${zeroPriceLines.length} item(s) have Price = ৳0. Are you sure you want to save with ৳0 selling price?`)) {
+        return;
+      }
+    }
+    if (!customerId && netBill - paid > 0.01) {
+      alert(
+        `Unpaid Due of ৳${(netBill - paid).toFixed(2)} cannot be saved on a Walk-in Sale without a Customer.\n\nPlease select a Customer (Khata) or click "Full Bill" to collect cash.`
+      );
+      return;
+    }
+    if (editingId) {
+      if (!confirm(`Update existing Sale Memo #${memoNo} (${date})?\n\nStock, FIFO profit, and customer balances will be recalculated.`)) {
+        return;
+      }
+    }
+
+    setSaving(true);
+    setSaveNetworkErr('');
     const url = editingId ? `/api/sales/${editingId}` : '/api/sales';
     const method = editingId ? 'PUT' : 'POST';
     try {
       const res = await api<{
         memo_no: string;
+        deduplicated?: boolean;
         recalc?: { affected_sales_count?: number; profit_delta?: number; estimated_sales_count?: number };
         party_recalc?: { affected_later_memos_count?: number };
       }>(url, {
         method,
         body: JSON.stringify({
+          client_request_id: !editingId ? clientRequestId : undefined,
           memo_no: memoNo,
+          memo_no_manual: memoNoManual,
           customer_id: customerId ? Number(customerId) : null,
           customer_name: customerName,
           customer_phone: phone,
@@ -715,7 +861,7 @@ export default function SalesPage() {
           less_commission: less,
           delivery_cost: delCost,
           paid_amount: paid,
-          account_id: accountId ? Number(accountId) : null,
+          account_id: accountId ? Number(accountId) : 1,
           notes,
           draft_id: !editingId && editingDraftId ? editingDraftId : null,
           items: valid.map((l) => {
@@ -743,12 +889,23 @@ export default function SalesPage() {
       const laterMemos = res.party_recalc?.affected_later_memos_count || 0;
       const cascadeNote =
         laterMemos > 0 ? ` (${laterMemos} later customer memo${laterMemos > 1 ? 's' : ''} updated)` : '';
-      setSavedMsg(`${editingId ? 'Updated' : 'Saved'} Memo #${res.memo_no} using historical FIFO cost!${cascadeNote}${estNote}`);
-      setTimeout(() => setSavedMsg(''), 5000);
-      clearAll();
+      setSavedMsg(
+        res.deduplicated
+          ? `Memo #${res.memo_no} was already saved on the server — duplicate automatically prevented!`
+          : `${editingId ? 'Updated' : 'Saved'} Memo #${res.memo_no} using historical FIFO cost!${cascadeNote}${estNote}`
+      );
+      setTimeout(() => setSavedMsg(''), 6000);
+      clearAll(false);
       load();
     } catch (err) {
-      alert(err instanceof Error ? err.message : 'Failed to save sales memo');
+      if (isNetworkError(err)) {
+        // Keep form + clientRequestId intact so Retry is 100% safe & duplicate-proof!
+        setSaveNetworkErr(err instanceof Error ? err.message : 'No internet connection. Your memo is safe — retry when connected.');
+      } else {
+        alert(err instanceof Error ? err.message : 'Failed to save sales memo');
+      }
+    } finally {
+      setSaving(false);
     }
   };
 
@@ -809,6 +966,42 @@ export default function SalesPage() {
           </button>
         </div>
       </div>
+
+      {!isOnline && (
+        <div className="px-4 py-2.5 rounded-xl bg-amber-50 border border-amber-300 text-amber-900 text-xs font-semibold flex items-center gap-2 print:hidden">
+          <WifiOff className="w-4 h-4 text-amber-600 shrink-0" />
+          <span>You are currently offline. Your memo is being auto-saved locally in this browser — click Save Memo once internet returns (duplicate save is automatically prevented).</span>
+        </div>
+      )}
+
+      {pendingLocalRestore && !editingId && (
+        <div className="px-4 py-2.5 rounded-xl bg-indigo-50 border border-indigo-200 text-indigo-900 text-xs flex flex-wrap items-center justify-between gap-2 print:hidden">
+          <span>
+            <b>Unsaved Memo Backup Found</b> (saved locally at {pendingLocalRestore.savedAt} ·{' '}
+            {pendingLocalRestore.lines.filter((l) => l.variant_id && l.qty > 0).length} item(s)
+            {pendingLocalRestore.customerName ? ` · ${pendingLocalRestore.customerName}` : ''}).
+          </span>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={restoreLocalBackup}
+              className="px-3 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-semibold"
+            >
+              Restore Memo
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                try { localStorage.removeItem(UNSAVED_SALE_KEY); } catch { /* ignore */ }
+                setPendingLocalRestore(null);
+              }}
+              className="px-2.5 py-1 rounded-lg border border-indigo-200 bg-white text-indigo-700 hover:bg-indigo-100 font-semibold"
+            >
+              Discard
+            </button>
+          </div>
+        </div>
+      )}
 
       {savedMsg && (
         <div className="px-4 py-2.5 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-800 text-sm font-medium flex items-center justify-between gap-2 print:hidden">
@@ -1204,7 +1397,7 @@ export default function SalesPage() {
           <span>
             <b>QUOTATION / DRAFT ({editingDraftNo})</b> — Not yet deducted from stock or Cash Book. Review and click <b>Save Memo</b> to finalize (draft auto-removes), or click <b>Update Draft</b>.
           </span>
-          <button type="button" onClick={clearAll} className="text-amber-800 hover:underline font-semibold print:hidden">
+          <button type="button" onClick={() => clearAll()} className="text-amber-800 hover:underline font-semibold print:hidden">
             Exit Draft
           </button>
         </div>
@@ -1220,12 +1413,20 @@ export default function SalesPage() {
               <input
                 type="text"
                 value={memoNo}
-                onChange={(e) => setMemoNo(e.target.value)}
+                onChange={(e) => {
+                  setMemoNo(e.target.value);
+                  setMemoNoManual(true);
+                }}
                 className="w-full px-3 py-2 rounded-xl bg-[#f8f9fc] border border-[#eceef5] text-sm font-bold text-slate-900 focus:bg-white focus:border-indigo-400 focus:outline-none"
               />
               <button
                 type="button"
-                onClick={() => api<{ memo_no: string }>('/api/sales/next-memo-no').then((r) => setMemoNo(r.memo_no))}
+                onClick={() =>
+                  api<{ memo_no: string }>('/api/sales/next-memo-no').then((r) => {
+                    setMemoNo(r.memo_no);
+                    setMemoNoManual(false);
+                  })
+                }
                 className="p-2 rounded-xl border border-[#eceef5] bg-[#f8f9fc] text-slate-500 hover:bg-indigo-50 hover:text-indigo-600 print:hidden"
                 title="Refresh Memo No"
               >
@@ -1962,14 +2163,44 @@ export default function SalesPage() {
                 </div>
               )}
 
+              {!customerId && netBill - paid > 0.01 && (
+                <div className="rounded-xl bg-amber-50 border border-amber-200 px-3 py-2 text-[11px] font-semibold text-amber-800 flex items-center gap-1.5 print:hidden">
+                  <AlertTriangle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                  <span>Unpaid Due (৳{(netBill - paid).toFixed(2)}) requires selecting a Customer, or click Full Bill.</span>
+                </div>
+              )}
+
+              {saveNetworkErr && (
+                <div className="rounded-xl bg-amber-50 border border-amber-300 p-3 space-y-1.5 text-xs text-amber-900 print:hidden">
+                  <div className="font-bold flex items-center gap-1.5 text-amber-800">
+                    <WifiOff className="w-4 h-4 shrink-0" />
+                    <span>Connection Issue — Memo Kept Safe</span>
+                  </div>
+                  <p className="text-[11px]">{saveNetworkErr}</p>
+                  <div className="text-[10.5px] text-amber-700">
+                    Safe to click <b>Retry Save</b> — our idempotency key guarantees no duplicate memo will be created.
+                  </div>
+                </div>
+              )}
+
               <div className="space-y-2 pt-1 print:hidden">
                 <button
                   type="submit"
-                  disabled={saveBlockedByStock}
+                  disabled={saveBlockedByStock || saving}
                   className="w-full flex items-center justify-center gap-2 py-2.5 rounded-xl bg-indigo-500 hover:bg-indigo-600 disabled:bg-slate-300 disabled:cursor-not-allowed text-white font-bold text-sm shadow-sm shadow-indigo-500/25 transition"
                 >
                   <Save className="w-4 h-4" />
-                  <span>{editingId ? 'Update Memo' : editingDraftId ? 'Convert & Save Final Memo' : 'Save Memo'}</span>
+                  <span>
+                    {saving
+                      ? 'Saving...'
+                      : saveNetworkErr
+                      ? 'Retry Save Memo'
+                      : editingId
+                      ? 'Update Memo'
+                      : editingDraftId
+                      ? 'Convert & Save Final Memo'
+                      : 'Save Memo'}
+                  </span>
                   <span className="text-[10px] font-medium opacity-75 hidden sm:inline">(Ctrl+Enter)</span>
                 </button>
                 {!editingId && (
@@ -1991,7 +2222,20 @@ export default function SalesPage() {
                   </button>
                   <button
                     type="button"
-                    onClick={clearAll}
+                    onClick={() => {
+                      const hasWork = lines.some((l) => l.variant_id && l.qty > 0);
+                      if (
+                        hasWork &&
+                        !confirm(
+                          editingId
+                            ? 'Cancel editing and discard unsaved changes?'
+                            : 'Clear all entered items in this sales memo?'
+                        )
+                      ) {
+                        return;
+                      }
+                      clearAll();
+                    }}
                     className="flex items-center justify-center gap-1.5 py-2 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-600 font-semibold text-xs transition"
                   >
                     <XCircle className="w-3.5 h-3.5" /> {editingId ? 'Cancel Edit' : editingDraftId ? 'Cancel Draft' : 'Clear All'}
@@ -2320,6 +2564,9 @@ export default function SalesPage() {
                             onClick={async () => {
                               const res = await api<typeof viewSale>(`/api/sales/${s.id}`);
                               setViewSale(res);
+                              setShowDeleteSale(false);
+                              setDeleteSaleReason(DELETE_SALE_REASONS[0]);
+                              setDeleteSaleConfirm('');
                             }}
                             title="View Memo"
                             className="p-1.5 rounded-lg text-slate-600 hover:bg-slate-100"
@@ -2512,6 +2759,101 @@ export default function SalesPage() {
                 </div>
               </div>
             )}
+
+            {/* Admin-Only Protected Cancel / Delete Sale Memo */}
+            {user?.role === 'admin' && (() => {
+              const todayStr = new Date().toISOString().slice(0, 10);
+              const isPastDate = String(viewSale.sale.date || '') < todayStr;
+              const hasLinked = (viewSale.linked_payments?.length ?? 0) > 0;
+              const unlocked = !isPastDate || deleteSaleConfirm.trim().toUpperCase() === 'CONFIRM';
+              return (
+                <div className="pt-3 border-t border-slate-100 print:hidden">
+                  {!showDeleteSale ? (
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] text-slate-400">
+                        {hasLinked
+                          ? 'Has linked Khata receipts — unlink them in Customers before deleting.'
+                          : 'Entered by mistake? Edit it or cancel/delete cleanly (stock & Khata auto-restore).'}
+                      </span>
+                      <button
+                        type="button"
+                        disabled={hasLinked}
+                        onClick={() => setShowDeleteSale(true)}
+                        className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-rose-50 hover:bg-rose-100 disabled:opacity-40 text-rose-600 text-xs font-semibold shrink-0 transition"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" /> Cancel / Delete Memo
+                      </button>
+                    </div>
+                  ) : (
+                    <div className="p-3.5 rounded-xl bg-rose-50/80 border border-rose-200 space-y-3">
+                      <div className="flex items-center justify-between">
+                        <span className="text-xs font-bold text-rose-800">Cancel &amp; Delete Memo #{viewSale.sale.memo_no}</span>
+                        <button type="button" onClick={() => setShowDeleteSale(false)} className="text-xs text-rose-600 hover:underline">Close</button>
+                      </div>
+                      {isPastDate && (
+                        <div className="p-2.5 rounded-lg bg-amber-50 border border-amber-200 text-[11px] text-amber-900 flex items-start gap-2">
+                          <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                          <span>
+                            <b>Past-date memo ({viewSale.sale.date}):</b> Deleting will restore stock, recalculate FIFO profit, and update Customer Khata &amp; Cash Book from {viewSale.sale.date} onward.
+                          </span>
+                        </div>
+                      )}
+                      <div>
+                        <label className="block text-[11px] font-semibold text-rose-900 mb-1">Reason *</label>
+                        <select
+                          value={deleteSaleReason}
+                          onChange={(e) => setDeleteSaleReason(e.target.value)}
+                          className="w-full px-2.5 py-1.5 rounded-lg bg-white border border-rose-200 text-xs font-medium text-slate-800"
+                        >
+                          {DELETE_SALE_REASONS.map((r) => <option key={r} value={r}>{r}</option>)}
+                        </select>
+                      </div>
+                      {isPastDate && (
+                        <div>
+                          <label className="block text-[11px] font-semibold text-rose-900 mb-1">
+                            Type <span className="font-mono bg-white px-1.5 py-0.5 rounded border border-rose-200">CONFIRM</span> to unlock *
+                          </label>
+                          <input
+                            type="text"
+                            placeholder="Type CONFIRM"
+                            value={deleteSaleConfirm}
+                            onChange={(e) => setDeleteSaleConfirm(e.target.value)}
+                            className="w-full px-2.5 py-1.5 rounded-lg bg-white border border-rose-300 text-xs font-mono font-bold text-rose-700"
+                          />
+                        </div>
+                      )}
+                      <button
+                        type="button"
+                        disabled={!unlocked || deleteSaleBusy}
+                        onClick={async () => {
+                          setDeleteSaleBusy(true);
+                          try {
+                            await api(`/api/sales/${viewSale.sale.id}`, {
+                              method: 'DELETE',
+                              body: JSON.stringify({ reason: deleteSaleReason }),
+                            });
+                            const deletedNo = viewSale.sale.memo_no;
+                            if (editingId === viewSale.sale.id) clearAll();
+                            setViewSale(null);
+                            setShowDeleteSale(false);
+                            setSavedMsg(`Deleted Memo #${deletedNo} — stock, Customer Khata & Cash Book synced.`);
+                            setTimeout(() => setSavedMsg(''), 6000);
+                            load();
+                          } catch (err) {
+                            alert(err instanceof Error ? err.message : 'Delete failed');
+                          } finally {
+                            setDeleteSaleBusy(false);
+                          }
+                        }}
+                        className="w-full py-2 rounded-xl bg-rose-600 hover:bg-rose-700 disabled:bg-slate-300 text-white text-xs font-bold transition"
+                      >
+                        {deleteSaleBusy ? 'Deleting...' : 'Confirm Delete Memo'}
+                      </button>
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
           </div>
         </div>
       )}
