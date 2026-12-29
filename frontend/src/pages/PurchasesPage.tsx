@@ -1,6 +1,7 @@
-import { useEffect, useState } from 'react';
-import { Plus, Trash2, Printer, Save, XCircle, RefreshCw, Eye, Edit2, UserPlus, ChevronDown, ChevronRight, Wallet, AlertTriangle } from 'lucide-react';
-import { api } from '../api';
+import { useEffect, useMemo, useState } from 'react';
+import { Plus, Trash2, Printer, Save, XCircle, RefreshCw, Eye, Edit2, UserPlus, ChevronDown, ChevronRight, Wallet, AlertTriangle, WifiOff } from 'lucide-react';
+import { api, isNetworkError } from '../api';
+import { useAuth } from '../AuthContext';
 import ProductSearchSelect from '../components/ProductSearchSelect';
 import PartySearchSelect from '../components/PartySearchSelect';
 import NumInput from '../components/NumInput';
@@ -95,8 +96,31 @@ const emptyLine = (): Line => ({
   sell_price_touched: false,
 });
 
+const UNSAVED_PUR_KEY = 'ijma_purchases_unsaved_v1';
+const DELETE_PUR_REASONS = ['Wrong entry', 'Duplicate bill', 'Order cancelled', 'Other'];
+const makePurRequestId = () => `pur-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+
+interface LocalUnsavedPurchase {
+  savedAt: string;
+  clientRequestId: string;
+  date: string;
+  supplierId: string;
+  phone: string;
+  address: string;
+  reference: string;
+  extraDiscount: string;
+  memoDiscPct: string;
+  transportCost: string;
+  paidAmount: string;
+  accountId: string;
+  notes: string;
+  lines: Line[];
+}
+
 export default function PurchasesPage() {
+  const { user } = useAuth();
   const [purchases, setPurchases] = useState<PurchaseRow[]>([]);
+  const [loading, setLoading] = useState(true);
   const [variants, setVariants] = useState<VariantOption[]>([]);
   const [suppliers, setSuppliers] = useState<Supplier[]>([]);
   const [accounts, setAccounts] = useState<Account[]>([]);
@@ -133,6 +157,15 @@ export default function PurchasesPage() {
   const [notes, setNotes] = useState('');
   const [savedMsg, setSavedMsg] = useState('');
   const [saving, setSaving] = useState(false);
+  const [clientRequestId, setClientRequestId] = useState(makePurRequestId);
+  const [memoNoManual, setMemoNoManual] = useState(false);
+  const [isOnline, setIsOnline] = useState(() => (typeof navigator === 'undefined' ? true : navigator.onLine));
+  const [saveNetworkErr, setSaveNetworkErr] = useState('');
+  const [pendingLocalRestore, setPendingLocalRestore] = useState<LocalUnsavedPurchase | null>(null);
+  const [showDeleteMemo, setShowDeleteMemo] = useState(false);
+  const [deleteMemoReason, setDeleteMemoReason] = useState(DELETE_PUR_REASONS[0]);
+  const [deleteMemoConfirm, setDeleteMemoConfirm] = useState('');
+  const [deleteMemoBusy, setDeleteMemoBusy] = useState(false);
   const [showNewSup, setShowNewSup] = useState(false);
   const [newSup, setNewSup] = useState({ name: '', phone: '', address: '', opening_due: '0' });
   const [histSearch, setHistSearch] = useState('');
@@ -148,19 +181,69 @@ export default function PurchasesPage() {
   } | null>(null);
 
   const load = () => {
-    api<{ items: PurchaseRow[] }>('/api/purchases').then((r) => setPurchases(r.items));
-    api<{ items: VariantOption[] }>('/api/catalog/variants').then((r) => setVariants(r.items));
-    api<{ items: Supplier[] }>('/api/parties/suppliers').then((r) => setSuppliers(r.items));
-    api<{ accounts: Account[] }>('/api/settings/accounts').then((r) => setAccounts(r.accounts));
-    api<{ items: DiscountGroup[] }>('/api/catalog/discount-groups').then((r) => setGroups(r.items));
-    api<{ settings: Record<string, string> }>('/api/settings').then((r) => {
-      if (r.settings.default_margin_pct) setMarginPct(Number(r.settings.default_margin_pct));
-    });
+    Promise.all([
+      api<{ items: PurchaseRow[] }>('/api/purchases').then((r) => setPurchases(r.items)),
+      api<{ items: VariantOption[] }>('/api/catalog/variants').then((r) => setVariants(r.items)),
+      api<{ items: Supplier[] }>('/api/parties/suppliers').then((r) => setSuppliers(r.items)),
+      api<{ accounts: Account[] }>('/api/settings/accounts').then((r) => setAccounts(r.accounts)),
+      api<{ items: DiscountGroup[] }>('/api/catalog/discount-groups').then((r) => setGroups(r.items)),
+      api<{ settings: Record<string, string> }>('/api/settings').then((r) => {
+        if (r.settings.default_margin_pct) setMarginPct(Number(r.settings.default_margin_pct));
+      }),
+    ])
+      .catch(() => {})
+      .finally(() => setLoading(false));
   };
 
   useEffect(() => {
     load();
+    try {
+      const raw = localStorage.getItem(UNSAVED_PUR_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as LocalUnsavedPurchase;
+        if (parsed && Array.isArray(parsed.lines) && parsed.lines.some((l) => l.variant_id && l.qty > 0)) {
+          setPendingLocalRestore(parsed);
+        }
+      }
+    } catch {
+      // ignore
+    }
+    const onOnline = () => setIsOnline(true);
+    const onOffline = () => setIsOnline(false);
+    window.addEventListener('online', onOnline);
+    window.addEventListener('offline', onOffline);
+    return () => {
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('offline', onOffline);
+    };
   }, []);
+
+  // Auto-backup unsaved NEW purchase memo locally so internet drop / browser refresh never loses entered rows
+  useEffect(() => {
+    if (editingId) return;
+    if (!lines.some((l) => l.variant_id && l.qty > 0)) return;
+    try {
+      const snap: LocalUnsavedPurchase = {
+        savedAt: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+        clientRequestId,
+        date,
+        supplierId,
+        phone,
+        address,
+        reference,
+        extraDiscount,
+        memoDiscPct,
+        transportCost,
+        paidAmount,
+        accountId,
+        notes,
+        lines,
+      };
+      localStorage.setItem(UNSAVED_PUR_KEY, JSON.stringify(snap));
+    } catch {
+      // ignore
+    }
+  }, [editingId, clientRequestId, date, supplierId, phone, address, reference, extraDiscount, memoDiscPct, transportCost, paidAmount, accountId, notes, lines]);
 
   // Dynamically fetch chronological Previous Due whenever Supplier, Purchase Date, or Edit target changes
   useEffect(() => {
@@ -289,6 +372,9 @@ export default function PurchasesPage() {
     setShowPayHist(false);
     setShowQuickPay(false);
     setMemoNo(`PUR-${Date.now().toString().slice(-4)}`);
+    setMemoNoManual(false);
+    setClientRequestId(makePurRequestId());
+    setSaveNetworkErr('');
     setSupplierId('');
     setPhone('');
     setAddress('');
@@ -300,7 +386,45 @@ export default function PurchasesPage() {
     setTransportCost('0');
     setPaidAmount('0');
     setNotes('');
+    try {
+      localStorage.removeItem(UNSAVED_PUR_KEY);
+    } catch {
+      // ignore
+    }
+    setPendingLocalRestore(null);
   };
+
+  const restoreLocalBackup = () => {
+    if (!pendingLocalRestore) return;
+    const b = pendingLocalRestore;
+    setEditingId(null);
+    setClientRequestId(b.clientRequestId || makePurRequestId());
+    setDate(b.date || new Date().toISOString().slice(0, 10));
+    setSupplierId(b.supplierId || '');
+    setPhone(b.phone || '');
+    setAddress(b.address || '');
+    setReference(b.reference || '');
+    setExtraDiscount(b.extraDiscount || '0');
+    setMemoDiscPct(b.memoDiscPct || '0');
+    setTransportCost(b.transportCost || '0');
+    setPaidAmount(b.paidAmount || '0');
+    setAccountId(b.accountId || '1');
+    setNotes(b.notes || '');
+    setLines(b.lines.length > 0 ? b.lines : Array.from({ length: 5 }, emptyLine));
+    setPendingLocalRestore(null);
+  };
+
+  const filteredHist = useMemo(() => {
+    const q = histSearch.trim().toLowerCase();
+    return purchases.filter((p) => {
+      const supName = (p.supplier_display_name || p.supplier_name || '').toLowerCase();
+      const matchSearch = !q || supName.includes(q) || p.memo_no.toLowerCase().includes(q);
+      const matchFrom = !histFrom || p.date >= histFrom;
+      const matchTo = !histTo || p.date <= histTo;
+      const matchSup = !histSupplier || (p.supplier_display_name || p.supplier_name) === histSupplier;
+      return matchSearch && matchFrom && matchTo && matchSup;
+    });
+  }, [purchases, histSearch, histFrom, histTo, histSupplier]);
 
   const startEdit = async (id: number) => {
     const res = await api<{
@@ -405,18 +529,22 @@ export default function PurchasesPage() {
     }
 
     setSaving(true);
+    setSaveNetworkErr('');
     const url = editingId ? `/api/purchases/${editingId}` : '/api/purchases';
     const method = editingId ? 'PUT' : 'POST';
     const selSup = suppliers.find((s) => String(s.id) === String(supplierId));
     try {
       const res = await api<{
         memo_no: string;
+        deduplicated?: boolean;
         recalc?: { affected_sales_count?: number; profit_delta?: number };
         party_recalc?: { affected_later_memos_count?: number };
       }>(url, {
       method,
       body: JSON.stringify({
+        client_request_id: !editingId ? clientRequestId : undefined,
         memo_no: memoNo,
+        memo_no_manual: memoNoManual,
         supplier_id: supplierId ? Number(supplierId) : null,
         supplier_name: selSup?.name || '',
         date,
@@ -461,12 +589,20 @@ export default function PurchasesPage() {
       const laterMemos = res.party_recalc?.affected_later_memos_count || 0;
       const supCascade =
         laterMemos > 0 ? ` · ${laterMemos} later supplier memo${laterMemos > 1 ? 's' : ''} synced` : '';
-      setSavedMsg(`${editingId ? 'Updated' : 'Saved'} Purchase #${res.memo_no} & synced FIFO cost${recalcNote}${supCascade}`);
-      setTimeout(() => setSavedMsg(''), 5000);
+      setSavedMsg(
+        res.deduplicated
+          ? `Purchase #${res.memo_no} was already saved on the server — duplicate prevented!`
+          : `${editingId ? 'Updated' : 'Saved'} Purchase #${res.memo_no} & synced FIFO cost${recalcNote}${supCascade}`
+      );
+      setTimeout(() => setSavedMsg(''), 6000);
       clearAll();
       load();
     } catch (err) {
-      alert(err instanceof Error ? err.message : 'Failed to save purchase memo');
+      if (isNetworkError(err)) {
+        setSaveNetworkErr(err instanceof Error ? err.message : 'No internet connection. Your purchase memo is safe — click Retry when connected.');
+      } else {
+        alert(err instanceof Error ? err.message : 'Failed to save purchase memo');
+      }
     } finally {
       setSaving(false);
     }
@@ -486,6 +622,37 @@ export default function PurchasesPage() {
         )}
       </div>
 
+      {!isOnline && (
+        <div className="px-4 py-2.5 rounded-xl bg-amber-50 border border-amber-300 text-amber-900 text-xs font-semibold flex items-center gap-2 print:hidden">
+          <WifiOff className="w-4 h-4 text-amber-600 shrink-0" />
+          <span>You are currently offline. Your purchase memo is auto-saved locally in this browser — click Save Memo once internet returns (duplicate save is automatically prevented).</span>
+        </div>
+      )}
+
+      {pendingLocalRestore && !editingId && (
+        <div className="px-4 py-2.5 rounded-xl bg-indigo-50 border border-indigo-200 text-indigo-900 text-xs flex flex-wrap items-center justify-between gap-2 print:hidden">
+          <span>
+            <b>Unsaved Purchase Backup Found</b> (saved locally at {pendingLocalRestore.savedAt} ·{' '}
+            {pendingLocalRestore.lines.filter((l) => l.variant_id && l.qty > 0).length} item(s)).
+          </span>
+          <div className="flex items-center gap-2">
+            <button type="button" onClick={restoreLocalBackup} className="px-3 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-semibold">
+              Restore Purchase
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                try { localStorage.removeItem(UNSAVED_PUR_KEY); } catch { /* ignore */ }
+                setPendingLocalRestore(null);
+              }}
+              className="px-2.5 py-1 rounded-lg border border-indigo-200 bg-white text-indigo-700 hover:bg-indigo-100 font-semibold"
+            >
+              Discard
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Purchase Information */}
       <div className="bg-white rounded-2xl border border-[#eef0f6] shadow-[0_2px_10px_rgba(15,23,42,0.025)] p-5 space-y-4">
         <div className="text-sm font-bold text-slate-900">Purchase Information</div>
@@ -496,12 +663,18 @@ export default function PurchasesPage() {
               <input
                 type="text"
                 value={memoNo}
-                onChange={(e) => setMemoNo(e.target.value)}
+                onChange={(e) => {
+                  setMemoNo(e.target.value);
+                  setMemoNoManual(true);
+                }}
                 className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm font-semibold"
               />
               <button
                 type="button"
-                onClick={() => setMemoNo(`PUR-${Date.now().toString().slice(-4)}`)}
+                onClick={() => {
+                  setMemoNo(`PUR-${Date.now().toString().slice(-4)}`);
+                  setMemoNoManual(false);
+                }}
                 className="p-2 rounded-lg border border-slate-300 text-slate-600 hover:bg-slate-50 print:hidden"
               >
                 <RefreshCw className="w-4 h-4" />
@@ -1016,6 +1189,16 @@ export default function PurchasesPage() {
                 </div>
               )}
 
+              {saveNetworkErr && (
+                <div className="rounded-xl bg-amber-50 border border-amber-300 p-3 space-y-1 text-xs text-amber-900 print:hidden">
+                  <div className="font-bold flex items-center gap-1.5 text-amber-800">
+                    <WifiOff className="w-4 h-4 shrink-0" />
+                    <span>Connection Issue — Purchase Kept Safe</span>
+                  </div>
+                  <p className="text-[11px]">{saveNetworkErr}</p>
+                </div>
+              )}
+
               <div className="space-y-2 pt-1 print:hidden">
                 <button
                   type="submit"
@@ -1023,7 +1206,7 @@ export default function PurchasesPage() {
                   className="w-full flex items-center justify-center gap-2 py-2.5 rounded-xl bg-indigo-500 hover:bg-indigo-600 disabled:opacity-50 text-white font-bold text-sm shadow-sm shadow-indigo-500/25 transition"
                 >
                   <Save className="w-4 h-4" />
-                  <span>{saving ? 'Saving...' : editingId ? 'Update Memo' : 'Save Memo'}</span>
+                  <span>{saving ? 'Saving...' : saveNetworkErr ? 'Retry Save Memo' : editingId ? 'Update Memo' : 'Save Memo'}</span>
                   <span className="text-[10px] font-medium opacity-75 hidden sm:inline">(Ctrl+Enter)</span>
                 </button>
                 <div className="grid grid-cols-2 gap-2">
@@ -1293,17 +1476,6 @@ export default function PurchasesPage() {
         </div>
 
         {(() => {
-          const filteredHist = purchases.filter((p) => {
-            const supName = (p.supplier_display_name || p.supplier_name || '').toLowerCase();
-            const matchSearch =
-              !histSearch ||
-              supName.includes(histSearch.toLowerCase()) ||
-              p.memo_no.toLowerCase().includes(histSearch.toLowerCase());
-            const matchFrom = !histFrom || p.date >= histFrom;
-            const matchTo = !histTo || p.date <= histTo;
-            const matchSup = !histSupplier || (p.supplier_display_name || p.supplier_name) === histSupplier;
-            return matchSearch && matchFrom && matchTo && matchSup;
-          });
           const pagedHist = filteredHist.slice((histPage - 1) * histPerPage, histPage * histPerPage);
 
           return (
@@ -1366,7 +1538,12 @@ export default function PurchasesPage() {
                           <button
                             type="button"
                             onClick={() =>
-                              api<typeof viewMemo>(`/api/purchases/${p.id}`).then(setViewMemo)
+                              api<typeof viewMemo>(`/api/purchases/${p.id}`).then((res) => {
+                                setViewMemo(res);
+                                setShowDeleteMemo(false);
+                                setDeleteMemoReason(DELETE_PUR_REASONS[0]);
+                                setDeleteMemoConfirm('');
+                              })
                             }
                             title="View Memo"
                             className="p-1.5 rounded-lg text-blue-600 hover:bg-blue-50"
@@ -1383,7 +1560,10 @@ export default function PurchasesPage() {
                           </button>
                           <button
                             type="button"
-                            onClick={() => window.print()}
+                            onClick={async () => {
+                              await startEdit(p.id);
+                              setTimeout(() => window.print(), 300);
+                            }}
                             title="Print"
                             className="p-1.5 rounded-lg text-slate-500 hover:bg-slate-100"
                           >
@@ -1396,7 +1576,7 @@ export default function PurchasesPage() {
                     {pagedHist.length === 0 && (
                       <tr>
                         <td colSpan={9} className="px-4 py-6 text-center text-slate-400">
-                          No purchases recorded yet.
+                          {loading ? 'Loading purchases...' : 'No purchases recorded yet.'}
                         </td>
                       </tr>
                     )}
@@ -1556,6 +1736,101 @@ export default function PurchasesPage() {
                 </div>
               </div>
             )}
+
+            {/* Admin-Only Protected Cancel / Delete Purchase Memo */}
+            {user?.role === 'admin' && (() => {
+              const todayStr = new Date().toISOString().slice(0, 10);
+              const isPastDate = String(viewMemo.purchase.date || '') < todayStr;
+              const hasLinked = (viewMemo.linked_payments?.length ?? 0) > 0;
+              const unlocked = !isPastDate || deleteMemoConfirm.trim().toUpperCase() === 'CONFIRM';
+              return (
+                <div className="pt-3 border-t border-slate-100 print:hidden">
+                  {!showDeleteMemo ? (
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] text-slate-400">
+                        {hasLinked
+                          ? 'Has linked Khata payments — unlink them in Suppliers before deleting.'
+                          : 'Entered by mistake? Only allowed if purchased items have not been sold yet.'}
+                      </span>
+                      <button
+                        type="button"
+                        disabled={hasLinked}
+                        onClick={() => setShowDeleteMemo(true)}
+                        className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-rose-50 hover:bg-rose-100 disabled:opacity-40 text-rose-600 text-xs font-semibold shrink-0 transition"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" /> Cancel / Delete Memo
+                      </button>
+                    </div>
+                  ) : (
+                    <div className="p-3.5 rounded-xl bg-rose-50/80 border border-rose-200 space-y-3">
+                      <div className="flex items-center justify-between">
+                        <span className="text-xs font-bold text-rose-800">Cancel &amp; Delete Purchase #{viewMemo.purchase.memo_no}</span>
+                        <button type="button" onClick={() => setShowDeleteMemo(false)} className="text-xs text-rose-600 hover:underline">Close</button>
+                      </div>
+                      {isPastDate && (
+                        <div className="p-2.5 rounded-lg bg-amber-50 border border-amber-200 text-[11px] text-amber-900 flex items-start gap-2">
+                          <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                          <span>
+                            <b>Past-date purchase ({viewMemo.purchase.date}):</b> Deleting removes its stock batches and recalculates Supplier Khata &amp; Cash Book from {viewMemo.purchase.date} onward.
+                          </span>
+                        </div>
+                      )}
+                      <div>
+                        <label className="block text-[11px] font-semibold text-rose-900 mb-1">Reason *</label>
+                        <select
+                          value={deleteMemoReason}
+                          onChange={(e) => setDeleteMemoReason(e.target.value)}
+                          className="w-full px-2.5 py-1.5 rounded-lg bg-white border border-rose-200 text-xs font-medium text-slate-800"
+                        >
+                          {DELETE_PUR_REASONS.map((r) => <option key={r} value={r}>{r}</option>)}
+                        </select>
+                      </div>
+                      {isPastDate && (
+                        <div>
+                          <label className="block text-[11px] font-semibold text-rose-900 mb-1">
+                            Type <span className="font-mono bg-white px-1.5 py-0.5 rounded border border-rose-200">CONFIRM</span> to unlock *
+                          </label>
+                          <input
+                            type="text"
+                            placeholder="Type CONFIRM"
+                            value={deleteMemoConfirm}
+                            onChange={(e) => setDeleteMemoConfirm(e.target.value)}
+                            className="w-full px-2.5 py-1.5 rounded-lg bg-white border border-rose-300 text-xs font-mono font-bold text-rose-700"
+                          />
+                        </div>
+                      )}
+                      <button
+                        type="button"
+                        disabled={!unlocked || deleteMemoBusy}
+                        onClick={async () => {
+                          setDeleteMemoBusy(true);
+                          try {
+                            await api(`/api/purchases/${viewMemo.purchase.id}`, {
+                              method: 'DELETE',
+                              body: JSON.stringify({ reason: deleteMemoReason }),
+                            });
+                            const deletedNo = viewMemo.purchase.memo_no;
+                            if (editingId === viewMemo.purchase.id) clearAll();
+                            setViewMemo(null);
+                            setShowDeleteMemo(false);
+                            setSavedMsg(`Deleted Purchase #${deletedNo} — stock, Supplier Khata & Cash Book synced.`);
+                            setTimeout(() => setSavedMsg(''), 6000);
+                            load();
+                          } catch (err) {
+                            alert(err instanceof Error ? err.message : 'Delete failed');
+                          } finally {
+                            setDeleteMemoBusy(false);
+                          }
+                        }}
+                        className="w-full py-2 rounded-xl bg-rose-600 hover:bg-rose-700 disabled:bg-slate-300 text-white text-xs font-bold transition"
+                      >
+                        {deleteMemoBusy ? 'Deleting...' : 'Confirm Delete Purchase'}
+                      </button>
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
           </div>
         </div>
       )}

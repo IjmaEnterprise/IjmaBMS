@@ -21,11 +21,22 @@ let purColsEnsured = false;
 async function ensurePurchaseItemSplitCols(db: D1Database) {
   if (purColsEnsured) return;
   try {
-    const info = await db.prepare('PRAGMA table_info(purchase_items)').all<{ name: string }>();
-    const cols = new Set(info.results.map((r) => r.name));
-    if (!cols.has('basic_pct')) await db.prepare('ALTER TABLE purchase_items ADD COLUMN basic_pct REAL').run();
-    if (!cols.has('spec1_pct')) await db.prepare('ALTER TABLE purchase_items ADD COLUMN spec1_pct REAL').run();
-    if (!cols.has('spec2_pct')) await db.prepare('ALTER TABLE purchase_items ADD COLUMN spec2_pct REAL').run();
+    const [piInfo, pInfo] = await Promise.all([
+      db.prepare('PRAGMA table_info(purchase_items)').all<{ name: string }>(),
+      db.prepare('PRAGMA table_info(purchases)').all<{ name: string }>(),
+    ]);
+    const piCols = new Set(piInfo.results.map((r) => r.name));
+    if (!piCols.has('basic_pct')) await db.prepare('ALTER TABLE purchase_items ADD COLUMN basic_pct REAL').run();
+    if (!piCols.has('spec1_pct')) await db.prepare('ALTER TABLE purchase_items ADD COLUMN spec1_pct REAL').run();
+    if (!piCols.has('spec2_pct')) await db.prepare('ALTER TABLE purchase_items ADD COLUMN spec2_pct REAL').run();
+
+    const pCols = new Set(pInfo.results.map((r) => r.name));
+    if (!pCols.has('client_request_id')) {
+      await db.prepare("ALTER TABLE purchases ADD COLUMN client_request_id TEXT NOT NULL DEFAULT ''").run();
+    }
+    await db
+      .prepare("CREATE UNIQUE INDEX IF NOT EXISTS idx_purchases_client_request_id ON purchases(client_request_id) WHERE client_request_id != ''")
+      .run();
     purColsEnsured = true;
   } catch {
     purColsEnsured = true;
@@ -129,9 +140,12 @@ purchases.get('/:id', requireRole('admin', 'accounts'), async (c) => {
 });
 
 purchases.post('/', requireRole('admin', 'accounts'), async (c) => {
+  await ensurePurchaseItemSplitCols(c.env.DB);
   const user = c.get('user');
   const body = await c.req.json<{
+    client_request_id?: string;
     memo_no?: string;
+    memo_no_manual?: boolean;
     supplier_id?: number | null;
     supplier_name?: string;
     date?: string;
@@ -155,10 +169,22 @@ purchases.post('/', requireRole('admin', 'accounts'), async (c) => {
     }>;
   }>();
 
+  // 0. Idempotency check: prevent duplicate purchase memos on network-drop retries
+  const clientReqId = (body.client_request_id || '').trim().slice(0, 80);
+  if (clientReqId) {
+    const dup = await c.env.DB.prepare(
+      'SELECT id, memo_no, final_payable, allocation_factor FROM purchases WHERE client_request_id = ?'
+    )
+      .bind(clientReqId)
+      .first<{ id: number; memo_no: string; final_payable: number; allocation_factor: number }>();
+    if (dup) {
+      return c.json({ ...dup, deduplicated: true }, 200);
+    }
+  }
+
   if (!body.items?.length) {
     return c.json({ error: 'At least one item is required' }, 400);
   }
-  await ensurePurchaseItemSplitCols(c.env.DB);
 
   // Strict server-side input validation against negative / NaN / >100% mistakes
   for (const item of body.items) {
@@ -227,7 +253,14 @@ purchases.post('/', requireRole('admin', 'accounts'), async (c) => {
       400
     );
   }
-  const memoNo = (body.memo_no || `PUR-${Date.now().toString().slice(-6)}`).trim();
+  let memoNo = (body.memo_no || `PUR-${Date.now().toString().slice(-6)}`).trim();
+  const memoConflict = await c.env.DB.prepare('SELECT id FROM purchases WHERE memo_no = ?').bind(memoNo).first<{ id: number }>();
+  if (memoConflict) {
+    if (body.memo_no_manual) {
+      return c.json({ error: `Purchase Memo #${memoNo} already exists. Please use a different Memo No.` }, 409);
+    }
+    memoNo = `PUR-${Date.now().toString().slice(-6)}`;
+  }
   const date = body.date || new Date().toISOString().slice(0, 10);
   const payAccountId = paidAmount > 0 ? Number(body.account_id || 1) : (body.account_id ? Number(body.account_id) : null);
 
@@ -247,14 +280,15 @@ purchases.post('/', requireRole('admin', 'accounts'), async (c) => {
 
   const purRes = await c.env.DB.prepare(
     `INSERT INTO purchases (
-       memo_no, supplier_id, supplier_name, date, subtotal, group_discount_total,
+       memo_no, client_request_id, supplier_id, supplier_name, date, subtotal, group_discount_total,
        net_amount, extra_deduction_1_label, extra_deduction_1_amount,
        extra_deduction_2_label, extra_deduction_2_amount, transport_cost, final_payable,
        allocation_factor, paid_amount, due_amount, account_id, notes, user_id
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   )
     .bind(
       memoNo,
+      clientReqId,
       body.supplier_id || null,
       resolvedSupplierName,
       date,
@@ -483,6 +517,16 @@ purchases.put('/:id', requireRole('admin', 'accounts'), async (c) => {
     return c.json({ error: err instanceof Error ? err.message : 'Accounting period is locked' }, 400);
   }
 
+  const candidateMemoNo = (body.memo_no || old.memo_no).trim();
+  if (candidateMemoNo !== old.memo_no) {
+    const dupMemo = await c.env.DB.prepare('SELECT id FROM purchases WHERE memo_no = ? AND id != ?')
+      .bind(candidateMemoNo, id)
+      .first<{ id: number }>();
+    if (dupMemo) {
+      return c.json({ error: `Purchase Memo #${candidateMemoNo} is already used by another purchase.` }, 409);
+    }
+  }
+
   // 1. Capture old variants and guard against reducing/removing already-sold stock BEFORE deleting!
   const { results: oldItems } = await c.env.DB.prepare(
     'SELECT variant_id, qty FROM purchase_items WHERE purchase_id = ?'
@@ -684,6 +728,101 @@ purchases.put('/:id', requireRole('admin', 'accounts'), async (c) => {
   } catch (err) {
     return c.json({ error: err instanceof Error ? err.message : String(err) }, 500);
   }
+});
+
+// Admin-only Safe Cancel / Delete Purchase Memo (blocks if items were already sold or linked Khata payments exist!)
+purchases.delete('/:id', requireRole('admin'), async (c) => {
+  const id = Number(c.req.param('id'));
+  const user = c.get('user');
+  let reason = '';
+  try {
+    const body = await c.req.json<{ reason?: string }>();
+    reason = (body?.reason || '').trim();
+  } catch {
+    // optional body
+  }
+
+  const old = await c.env.DB.prepare('SELECT * FROM purchases WHERE id = ?')
+    .bind(id)
+    .first<{
+      id: number;
+      memo_no: string;
+      supplier_id: number | null;
+      supplier_name: string;
+      date: string;
+      final_payable: number;
+      paid_amount: number;
+    }>();
+  if (!old) return c.json({ error: 'Purchase memo not found' }, 404);
+
+  try {
+    await assertPeriodOpen(c.env.DB, old.date);
+  } catch (err) {
+    return c.json({ error: err instanceof Error ? err.message : 'Accounting period is locked' }, 400);
+  }
+
+  const linked = await getLinkedPaymentsForMemo(c.env.DB, 'purchase', id);
+  if (linked.length > 0) {
+    return c.json(
+      {
+        error: `Cannot delete Purchase #${old.memo_no} because ${linked.length} later Khata payment(s) are linked to it. Unlink them in Suppliers first.`,
+      },
+      400
+    );
+  }
+
+  const { results: oldItems } = await c.env.DB.prepare('SELECT variant_id, qty FROM purchase_items WHERE purchase_id = ?')
+    .bind(id)
+    .all<{ variant_id: number; qty: number }>();
+
+  // Block deletion if purchased units have already been sold!
+  try {
+    await assertPurchaseReductionSafe(c.env.DB, oldItems, []);
+  } catch (err) {
+    if (err instanceof StockShortageError) {
+      return c.json({ error: err.message, shortfalls: err.shortfalls }, 400);
+    }
+    throw err;
+  }
+
+  await c.env.DB.batch([
+    c.env.DB.prepare("DELETE FROM stock_moves WHERE ref_type = 'purchase' AND ref_id = ?").bind(id),
+    c.env.DB.prepare('DELETE FROM stock_batches WHERE purchase_id = ?').bind(id),
+    c.env.DB.prepare("DELETE FROM account_transactions WHERE ref_type = 'purchase' AND ref_id = ?").bind(id),
+    c.env.DB.prepare("DELETE FROM party_payments WHERE memo_type = 'purchase' AND memo_id = ? AND payment_type = 'cash_paid'").bind(id),
+    c.env.DB.prepare('DELETE FROM purchase_items WHERE purchase_id = ?').bind(id),
+    c.env.DB.prepare('DELETE FROM purchases WHERE id = ?').bind(id),
+  ]);
+
+  if (oldItems.length > 0) {
+    await recalculateVariants(
+      c.env.DB,
+      oldItems.map((oi) => oi.variant_id)
+    );
+  }
+  const partyRecalc = old.supplier_id
+    ? await recalculatePartyLedger(c.env.DB, 'supplier', [old.supplier_id])
+    : { affected_later_memos_count: 0 };
+
+  await syncAccountBalances(c.env.DB);
+  await logAudit(
+    c.env.DB,
+    user.id,
+    'delete',
+    'purchases',
+    id,
+    JSON.stringify({
+      memo_no: old.memo_no,
+      date: old.date,
+      supplier_name: old.supplier_name,
+      final_payable: old.final_payable,
+      paid_amount: old.paid_amount,
+      items_count: oldItems.length,
+      reason,
+    })
+  );
+
+  return c.json({ ok: true, deleted_memo_no: old.memo_no, party_recalc: partyRecalc });
 });
 
 export default purchases;

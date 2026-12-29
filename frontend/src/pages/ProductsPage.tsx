@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useOutletContext } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import {
@@ -123,6 +123,9 @@ export default function ProductsPage() {
   const fileRef = useRef<HTMLInputElement>(null);
 
   const [variants, setVariants] = useState<VariantRow[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [creating, setCreating] = useState(false);
+  const [editSaving, setEditSaving] = useState(false);
   const [search, setSearch] = useState('');
   const [brandFilter, setBrandFilter] = useState('');
   const [catFilter, setCatFilter] = useState('');
@@ -177,16 +180,20 @@ export default function ProductsPage() {
   });
 
   const load = () => {
-    api<{ items: VariantRow[] }>('/api/catalog/variants?include_archived=1').then((r) => setVariants(r.items));
-    api<{ items: Option[] }>('/api/catalog/main-categories').then((r) => setMainCats(r.items));
-    api<{ items: Option[] }>('/api/catalog/sub-categories').then((r) => setSubCats(r.items));
-    api<{ items: Option[] }>('/api/catalog/brands').then((r) => setBrands(r.items));
-    api<{ items: Option[] }>('/api/catalog/discount-groups').then((r) => setGroups(r.items));
-    api<{ settings: Record<string, string> }>('/api/settings')
-      .then((r) => {
-        if (r.settings?.cable_goj_per_coil) setGojPerCoil(Number(r.settings.cable_goj_per_coil));
-      })
-      .catch(() => {});
+    Promise.all([
+      api<{ items: VariantRow[] }>('/api/catalog/variants?include_archived=1').then((r) => setVariants(r.items)),
+      api<{ items: Option[] }>('/api/catalog/main-categories').then((r) => setMainCats(r.items)),
+      api<{ items: Option[] }>('/api/catalog/sub-categories').then((r) => setSubCats(r.items)),
+      api<{ items: Option[] }>('/api/catalog/brands').then((r) => setBrands(r.items)),
+      api<{ items: Option[] }>('/api/catalog/discount-groups').then((r) => setGroups(r.items)),
+      api<{ settings: Record<string, string> }>('/api/settings')
+        .then((r) => {
+          if (r.settings?.cable_goj_per_coil) setGojPerCoil(Number(r.settings.cable_goj_per_coil));
+        })
+        .catch(() => {}),
+    ])
+      .catch(() => {})
+      .finally(() => setLoading(false));
   };
 
   useEffect(() => {
@@ -352,51 +359,83 @@ export default function ProductsPage() {
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
-    await api('/api/catalog/products', {
-      method: 'POST',
-      body: JSON.stringify({
-        sub_category_id: Number(form.sub_category_id),
-        brand_id: form.brand_id ? Number(form.brand_id) : null,
-        discount_group_id: form.discount_group_id ? Number(form.discount_group_id) : null,
-        name_en: form.name_en,
-        base_unit: form.unit,
-        variants: [
-          {
-            name_en: form.variant_en,
-            sku: form.sku,
-            unit: form.unit,
-            cost_wac: Number(form.cost_wac),
-            sale_price: Number(form.sale_price),
-            stock_qty: Number(form.stock_qty),
-            reorder_qty: Number(form.reorder_qty),
-          },
-        ],
-      }),
-    });
-    setShowAdd(false);
-    load();
+    if (creating) return;
+    setCreating(true);
+    try {
+      await api('/api/catalog/products', {
+        method: 'POST',
+        body: JSON.stringify({
+          sub_category_id: Number(form.sub_category_id),
+          brand_id: form.brand_id ? Number(form.brand_id) : null,
+          discount_group_id: form.discount_group_id ? Number(form.discount_group_id) : null,
+          name_en: form.name_en,
+          base_unit: form.unit || 'Pcs',
+          variants: [
+            {
+              name_en: form.variant_en,
+              sku: form.sku,
+              unit: form.unit || 'Pcs',
+              cost_wac: Number(form.cost_wac || 0),
+              sale_price: Number(form.sale_price || 0),
+              stock_qty: Number(form.stock_qty || 0),
+              reorder_qty: Number(form.reorder_qty || 0),
+            },
+          ],
+        }),
+      });
+      setForm({
+        sub_category_id: form.sub_category_id,
+        brand_id: form.brand_id,
+        discount_group_id: '',
+        name_en: '',
+        variant_en: 'Standard',
+        sku: '',
+        unit: 'Pcs',
+        cost_wac: '0',
+        sale_price: '0',
+        stock_qty: '0',
+        reorder_qty: '5',
+      });
+      setShowAdd(false);
+      setImportMsg('Product created successfully!');
+      setTimeout(() => setImportMsg(''), 3500);
+      load();
+    } catch (err) {
+      alert(err instanceof Error ? err.message : 'Failed to create product');
+    } finally {
+      setCreating(false);
+    }
   };
 
   const handleEditSave = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!editing) return;
-    await api(`/api/catalog/variants/${editing.id}`, {
-      method: 'PATCH',
-      body: JSON.stringify({
-        product_name_en: editing.product_en,
-        brand_id: editing.brand_id ?? null,
-        sub_category_id: editing.sub_category_id,
-        discount_group_id: editing.discount_group_id ?? null,
-        name_en: editing.variant_en,
-        unit: editing.unit,
-        sku: editing.sku,
-        cost_wac: Number(editing.cost_wac ?? 0),
-        sale_price: Number(editing.sale_price),
-        reorder_qty: Number(editing.reorder_qty),
-      }),
-    });
-    setEditing(null);
-    load();
+    if (!editing || editSaving) return;
+    setEditSaving(true);
+    try {
+      await api(`/api/catalog/variants/${editing.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          product_name_en: editing.product_en,
+          brand_id: editing.brand_id ?? null,
+          sub_category_id: editing.sub_category_id,
+          discount_group_id: editing.discount_group_id ?? null,
+          name_en: editing.variant_en,
+          unit: editing.unit,
+          sku: editing.sku,
+          cost_wac: Number(editing.cost_wac ?? 0),
+          sale_price: Number(editing.sale_price),
+          reorder_qty: Number(editing.reorder_qty),
+        }),
+      });
+      setEditing(null);
+      setImportMsg('Product updated!');
+      setTimeout(() => setImportMsg(''), 3000);
+      load();
+    } catch (err) {
+      alert(err instanceof Error ? err.message : 'Failed to save changes');
+    } finally {
+      setEditSaving(false);
+    }
   };
 
   const downloadSampleCsv = () => {
@@ -560,80 +599,97 @@ export default function ProductsPage() {
   const hasPriceAlert = (v: VariantRow): boolean =>
     v.sale_price <= 0 || (v.cost_wac !== undefined && v.cost_wac > 0 && v.sale_price <= v.cost_wac);
 
-  const activeVariants = variants.filter((v) => v.is_active !== 0);
-  const archivedCount = variants.filter((v) => v.is_active === 0).length;
-  const lowCount = activeVariants.filter((v) => v.stock_qty > 0 && v.stock_qty <= v.reorder_qty).length;
-  const outCount = activeVariants.filter((v) => v.stock_qty <= 0).length;
-  const negativeCount = activeVariants.filter((v) => v.stock_qty < -0.0001).length;
-  const priceAlertCount = activeVariants.filter(hasPriceAlert).length;
-  const totalValue = activeVariants.reduce((s, v) => s + Math.max(0, v.stock_qty) * (v.cost_wac || 0), 0);
+  const activeVariants = useMemo(() => variants.filter((v) => v.is_active !== 0), [variants]);
+  const archivedCount = variants.length - activeVariants.length;
+  const { lowCount, outCount, negativeCount, priceAlertCount, totalValue } = useMemo(() => {
+    let low = 0, out = 0, neg = 0, alert = 0, val = 0;
+    for (const v of activeVariants) {
+      if (v.stock_qty < -0.0001) neg++;
+      if (v.stock_qty <= 0) out++;
+      else if (v.stock_qty <= v.reorder_qty) low++;
+      if (hasPriceAlert(v)) alert++;
+      val += Math.max(0, v.stock_qty) * (v.cost_wac || 0);
+    }
+    return { lowCount: low, outCount: out, negativeCount: neg, priceAlertCount: alert, totalValue: val };
+  }, [activeVariants]);
 
   // Auto-narrow categories when a Brand is selected
-  const availableSubCatNames = brandFilter
-    ? Array.from(
-        new Set(
-          activeVariants
-            .filter((v) => (v.brand_en || '__none__') === brandFilter)
-            .map((v) => v.sub_category_en)
-            .filter(Boolean)
-        )
-      ).sort((a, b) => a.localeCompare(b))
-    : subCats.map((s) => s.name_en || '').filter(Boolean);
+  const availableSubCatNames = useMemo(
+    () =>
+      brandFilter
+        ? Array.from(
+            new Set(
+              activeVariants
+                .filter((v) => (v.brand_en || '__none__') === brandFilter)
+                .map((v) => v.sub_category_en)
+                .filter(Boolean)
+            )
+          ).sort((a, b) => a.localeCompare(b))
+        : subCats.map((s) => s.name_en || '').filter(Boolean),
+    [brandFilter, activeVariants, subCats]
+  );
 
-  const availableUnits = Array.from(new Set(activeVariants.map((v) => v.unit || 'Pcs'))).sort();
+  const availableUnits = useMemo(
+    () => Array.from(new Set(activeVariants.map((v) => v.unit || 'Pcs'))).sort(),
+    [activeVariants]
+  );
   const hasActiveFilter = Boolean(search || brandFilter || catFilter || unitFilter || statusFilter !== 'all');
 
-  const searchTokens = search.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  const filtered = useMemo(() => {
+    const searchTokens = search.trim().toLowerCase().split(/\s+/).filter(Boolean);
+    return variants
+      .filter((v) => {
+        const isArchived = v.is_active === 0;
+        if (statusFilter === 'archived') {
+          if (!isArchived) return false;
+        } else if (isArchived) {
+          return false;
+        }
+        const matchSearch =
+          searchTokens.length === 0 ||
+          (() => {
+            const hay = `${v.product_en} ${v.variant_en !== 'Standard' ? v.variant_en : ''} ${v.brand_en || ''} ${v.sub_category_en || ''} ${v.sku || ''} ${v.unit || ''}`.toLowerCase();
+            return searchTokens.every((tk) => hay.includes(tk));
+          })();
+        const matchBrand =
+          !brandFilter || (brandFilter === '__none__' ? !v.brand_en : v.brand_en === brandFilter);
+        const matchCat = !catFilter || v.sub_category_en === catFilter;
+        const matchUnit = !unitFilter || (v.unit || 'Pcs') === unitFilter;
+        const matchStatus =
+          statusFilter === 'all' || statusFilter === 'archived'
+            ? true
+            : statusFilter === 'price_alert'
+            ? hasPriceAlert(v)
+            : statusFilter === 'negative'
+            ? v.stock_qty < -0.0001
+            : statusFilter === 'out'
+            ? v.stock_qty <= 0
+            : statusFilter === 'low'
+            ? v.stock_qty > 0 && v.stock_qty <= v.reorder_qty
+            : v.stock_qty > v.reorder_qty;
+        return matchSearch && matchBrand && matchCat && matchUnit && matchStatus;
+      })
+      .sort((a, b) => {
+        if (sortBy === 'stock_asc') return a.stock_qty - b.stock_qty;
+        if (sortBy === 'stock_desc') return b.stock_qty - a.stock_qty;
+        if (sortBy === 'value_desc') {
+          const va = Math.max(0, a.stock_qty) * (a.cost_wac || 0);
+          const vb = Math.max(0, b.stock_qty) * (b.cost_wac || 0);
+          return vb - va;
+        }
+        if (sortBy === 'margin_asc') {
+          const ma = getMarginPct(a) ?? 9999;
+          const mb = getMarginPct(b) ?? 9999;
+          return ma - mb;
+        }
+        return a.product_en.localeCompare(b.product_en);
+      });
+  }, [variants, search, brandFilter, catFilter, unitFilter, statusFilter, sortBy]);
 
-  const filtered = variants
-    .filter((v) => {
-      const isArchived = v.is_active === 0;
-      if (statusFilter === 'archived') {
-        if (!isArchived) return false;
-      } else if (isArchived) {
-        return false;
-      }
-      const matchSearch =
-        searchTokens.length === 0 ||
-        (() => {
-          const hay = `${v.product_en} ${v.variant_en !== 'Standard' ? v.variant_en : ''} ${v.brand_en || ''} ${v.sub_category_en || ''} ${v.sku || ''} ${v.unit || ''}`.toLowerCase();
-          return searchTokens.every((tk) => hay.includes(tk));
-        })();
-      const matchBrand =
-        !brandFilter || (brandFilter === '__none__' ? !v.brand_en : v.brand_en === brandFilter);
-      const matchCat = !catFilter || v.sub_category_en === catFilter;
-      const matchUnit = !unitFilter || (v.unit || 'Pcs') === unitFilter;
-      const matchStatus =
-        statusFilter === 'all' || statusFilter === 'archived'
-          ? true
-          : statusFilter === 'price_alert'
-          ? hasPriceAlert(v)
-          : statusFilter === 'negative'
-          ? v.stock_qty < -0.0001
-          : statusFilter === 'out'
-          ? v.stock_qty <= 0
-          : statusFilter === 'low'
-          ? v.stock_qty > 0 && v.stock_qty <= v.reorder_qty
-          : v.stock_qty > v.reorder_qty;
-      return matchSearch && matchBrand && matchCat && matchUnit && matchStatus;
-    })
-    .sort((a, b) => {
-      if (sortBy === 'stock_asc') return a.stock_qty - b.stock_qty;
-      if (sortBy === 'stock_desc') return b.stock_qty - a.stock_qty;
-      if (sortBy === 'value_desc') {
-        const va = Math.max(0, a.stock_qty) * (a.cost_wac || 0);
-        const vb = Math.max(0, b.stock_qty) * (b.cost_wac || 0);
-        return vb - va;
-      }
-      if (sortBy === 'margin_asc') {
-        const ma = getMarginPct(a) ?? 9999;
-        const mb = getMarginPct(b) ?? 9999;
-        return ma - mb;
-      }
-      return a.product_en.localeCompare(b.product_en);
-    });
-
-  const filteredStockValue = filtered.reduce((s, v) => s + Math.max(0, v.stock_qty) * (v.cost_wac || 0), 0);
+  const filteredStockValue = useMemo(
+    () => filtered.reduce((s, v) => s + Math.max(0, v.stock_qty) * (v.cost_wac || 0), 0),
+    [filtered]
+  );
 
   return (
     <div className="space-y-5">
@@ -1018,9 +1074,24 @@ export default function ProductsPage() {
               {groups.map((g) => <option key={g.id} value={g.id}>{g.name} ({g.percent}%)</option>)}
             </select>
           </div>
-          <div>
-            <label className="block text-[11px] font-semibold text-slate-500 mb-1">SKU / Code</label>
-            <input type="text" placeholder="e.g. LED-7W" value={form.sku} onChange={(e) => setForm({ ...form, sku: e.target.value })} className={inputCls} />
+          <div className="grid grid-cols-2 gap-2">
+            <div>
+              <label className="block text-[11px] font-semibold text-slate-500 mb-1">Unit *</label>
+              <select value={form.unit} onChange={(e) => setForm({ ...form, unit: e.target.value })} className={inputCls}>
+                <option value="Pcs">Pcs</option>
+                <option value="Coil">Coil (Cable)</option>
+                <option value="Box">Box</option>
+                <option value="Set">Set</option>
+                <option value="Roll">Roll</option>
+                <option value="Packet">Packet</option>
+                <option value="Meter">Meter</option>
+                <option value="Kg">Kg</option>
+              </select>
+            </div>
+            <div>
+              <label className="block text-[11px] font-semibold text-slate-500 mb-1">SKU / Code</label>
+              <input type="text" placeholder="e.g. LED-7W" value={form.sku} onChange={(e) => setForm({ ...form, sku: e.target.value })} className={inputCls} />
+            </div>
           </div>
           <div>
             <label className="block text-[11px] font-semibold text-slate-500 mb-1">Opening Cost (৳)</label>
@@ -1044,8 +1115,8 @@ export default function ProductsPage() {
             <button type="button" onClick={() => setShowAdd(false)} className="px-4 py-2 rounded-xl text-xs font-semibold text-slate-500 hover:bg-slate-100">
               Cancel
             </button>
-            <button type="submit" className="px-5 py-2 rounded-xl bg-indigo-500 hover:bg-indigo-600 text-white text-xs font-semibold shadow-sm shadow-indigo-500/20">
-              Save Product
+            <button type="submit" disabled={creating} className="px-5 py-2 rounded-xl bg-indigo-500 hover:bg-indigo-600 disabled:opacity-50 text-white text-xs font-semibold shadow-sm shadow-indigo-500/20">
+              {creating ? 'Saving...' : 'Save Product'}
             </button>
           </div>
         </form>
@@ -1140,8 +1211,8 @@ export default function ProductsPage() {
               <button type="button" onClick={() => setEditing(null)} className="px-4 py-2 rounded-xl text-sm font-medium text-slate-500 hover:bg-slate-100">
                 Cancel
               </button>
-              <button type="submit" className="px-5 py-2 rounded-xl bg-indigo-500 hover:bg-indigo-600 text-white text-sm font-semibold shadow-sm shadow-indigo-500/20">
-                Save Changes
+              <button type="submit" disabled={editSaving} className="px-5 py-2 rounded-xl bg-indigo-500 hover:bg-indigo-600 disabled:opacity-50 text-white text-sm font-semibold shadow-sm shadow-indigo-500/20">
+                {editSaving ? 'Saving...' : 'Save Changes'}
               </button>
             </div>
           </form>
@@ -1313,7 +1384,7 @@ export default function ProductsPage() {
               {filtered.length === 0 && (
                 <tr>
                   <td colSpan={isAdmin ? 10 : 8} className="px-5 py-10 text-center text-xs text-slate-400">
-                    No products found.
+                    {loading ? 'Loading products...' : 'No products found.'}
                   </td>
                 </tr>
               )}

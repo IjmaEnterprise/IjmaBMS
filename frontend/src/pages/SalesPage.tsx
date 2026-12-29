@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { useOutletContext, useSearchParams } from 'react-router-dom';
 import { RefreshCw, Plus, Trash2, Printer, Save, XCircle, UserPlus, Edit2, Eye, EyeOff, ChevronDown, ChevronRight, FileText, Banknote, CheckCircle2, AlertTriangle, Wallet, WifiOff } from 'lucide-react';
 import { api, isNetworkError } from '../api';
@@ -174,7 +174,9 @@ export default function SalesPage() {
   const [accountId, setAccountId] = useState('1');
   const [notes, setNotes] = useState('');
   const [savedMsg, setSavedMsg] = useState('');
+  const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
+  const [savingDraft, setSavingDraft] = useState(false);
   const [clientRequestId, setClientRequestId] = useState(makeClientRequestId);
   const [memoNoManual, setMemoNoManual] = useState(false);
   const [isOnline, setIsOnline] = useState(() => (typeof navigator === 'undefined' ? true : navigator.onLine));
@@ -269,24 +271,33 @@ export default function SalesPage() {
       .catch(() => {});
   };
 
-  const load = () => {
-    api<{ memo_no: string }>('/api/sales/next-memo-no').then((r) => setMemoNo(r.memo_no));
-    api<{ items: VariantOption[] }>('/api/catalog/variants').then((r) => setVariants(r.items));
-    api<{ items: Customer[] }>('/api/parties/customers').then((r) => setCustomers(r.items));
-    api<{ items: SearchableReferrer[] }>('/api/referrers').then((r) => setReferrers(r.items || [])).catch(() => {});
-    api<{ accounts: Account[] }>('/api/settings/accounts').then((r) => setAccounts(r.accounts));
-    api<{ items: SaleRow[] }>('/api/sales').then((r) => setHistory(r.items));
-    api<{ settings: Record<string, string> }>('/api/settings').then((r) => {
-      if (r.settings.default_margin_pct) setMarginPct(Number(r.settings.default_margin_pct));
-      if (r.settings.cable_goj_per_coil) setGojPerCoil(Number(r.settings.cable_goj_per_coil));
-      setPreventNegativeStock(r.settings.prevent_negative_stock !== '0');
-    });
-    loadDrafts();
-    loadCounter(counterDate);
+  const load = (includeCounter = true) => {
+    const tasks: Promise<unknown>[] = [
+      api<{ memo_no: string }>('/api/sales/next-memo-no').then((r) => setMemoNo(r.memo_no)).catch(() => {}),
+      api<{ items: VariantOption[] }>('/api/catalog/variants').then((r) => setVariants(r.items)).catch(() => {}),
+      api<{ items: Customer[] }>('/api/parties/customers').then((r) => setCustomers(r.items)).catch(() => {}),
+      api<{ items: SearchableReferrer[] }>('/api/referrers').then((r) => setReferrers(r.items || [])).catch(() => {}),
+      api<{ accounts: Account[] }>('/api/settings/accounts').then((r) => setAccounts(r.accounts)).catch(() => {}),
+      api<{ items: SaleRow[] }>('/api/sales').then((r) => setHistory(r.items)).catch(() => {}),
+      api<{ settings: Record<string, string> }>('/api/settings').then((r) => {
+        if (r.settings.default_margin_pct) setMarginPct(Number(r.settings.default_margin_pct));
+        if (r.settings.cable_goj_per_coil) setGojPerCoil(Number(r.settings.cable_goj_per_coil));
+        setPreventNegativeStock(r.settings.prevent_negative_stock !== '0');
+      }).catch(() => {}),
+      api<{ items: SaleDraftRow[] }>('/api/sales/drafts').then((r) => setDrafts(r.items || [])).catch(() => {}),
+    ];
+    if (includeCounter) {
+      tasks.push(
+        api<CashCounterData>(`/api/sales/cash-counter?date=${counterDate}`)
+          .then(setCounterData)
+          .catch(() => {})
+      );
+    }
+    Promise.all(tasks).finally(() => setLoading(false));
   };
 
   useEffect(() => {
-    load();
+    load(false);
     // Check if an unsaved memo was locally backed up (e.g. after internet drop or browser refresh)
     try {
       const raw = localStorage.getItem(UNSAVED_SALE_KEY);
@@ -567,90 +578,96 @@ export default function SalesPage() {
   };
 
   const startEdit = async (id: number) => {
-    const res = await api<{
-      sale: {
-        id: number;
-        memo_no: string;
-        customer_id: number | null;
-        customer_name: string;
-        customer_phone: string;
-        customer_address: string;
-        reference: string;
-        referrer_id?: number | null;
-        date: string;
-        less_commission: number;
-        delivery_cost: number;
-        previous_balance: number;
-        paid_amount: number;
-        account_id: number | null;
-        notes: string;
-      };
-      items: Array<{
-        variant_id: number;
-        qty: number;
-        unit_price: number;
-        discount_pct: number;
-        unit?: string;
-        sell_unit?: string;
-        display_qty?: number;
-        display_unit?: string;
-        display_price?: number;
-      }>;
-      linked_payments?: LinkedPaymentItem[];
-      goj_per_coil?: number;
-    }>(`/api/sales/${id}`);
-    if (res.goj_per_coil) setGojPerCoil(res.goj_per_coil);
-    const activeGoj = res.goj_per_coil || gojPerCoil;
-    const s = res.sale;
-    const origMap: Record<number, number> = {};
-    for (const it of res.items || []) {
-      origMap[it.variant_id] = (origMap[it.variant_id] || 0) + Number(it.qty || 0);
+    try {
+      const res = await api<{
+        sale: {
+          id: number;
+          memo_no: string;
+          customer_id: number | null;
+          customer_name: string;
+          customer_phone: string;
+          customer_address: string;
+          reference: string;
+          referrer_id?: number | null;
+          date: string;
+          less_commission: number;
+          delivery_cost: number;
+          previous_balance: number;
+          paid_amount: number;
+          account_id: number | null;
+          notes: string;
+        };
+        items: Array<{
+          variant_id: number;
+          qty: number;
+          unit_price: number;
+          discount_pct: number;
+          unit?: string;
+          sell_unit?: string;
+          display_qty?: number;
+          display_unit?: string;
+          display_price?: number;
+        }>;
+        linked_payments?: LinkedPaymentItem[];
+        goj_per_coil?: number;
+      }>(`/api/sales/${id}`);
+      if (res.goj_per_coil) setGojPerCoil(res.goj_per_coil);
+      const activeGoj = res.goj_per_coil || gojPerCoil;
+      const s = res.sale;
+      const origMap: Record<number, number> = {};
+      for (const it of res.items || []) {
+        origMap[it.variant_id] = (origMap[it.variant_id] || 0) + Number(it.qty || 0);
+      }
+      setEditingId(s.id);
+      setEditOrigQtyByVariant(origMap);
+      setEditingDraftId(null);
+      setEditingDraftNo('');
+      setSaveNetworkErr('');
+      setMemoNoManual(false);
+      setSalesTab('memo');
+      setEditLinkedPayments(res.linked_payments || []);
+      setShowPayHist(false);
+      setShowQuickPay(false);
+      setMemoNo(s.memo_no);
+      setDate(s.date);
+      setCustomerId(s.customer_id ? String(s.customer_id) : '');
+      setCustomerName(s.customer_name || '');
+      setPhone(s.customer_phone || '');
+      setAddress(s.customer_address || '');
+      setReference(s.reference || '');
+      setReferrerId(s.referrer_id ? String(s.referrer_id) : '');
+      setPreviousDue(s.previous_balance || 0);
+      setDeliveryCost(String(s.delivery_cost || 0));
+      setLessCommission(String(s.less_commission || 0));
+      setPaidAmount(String(s.paid_amount || 0));
+      setAccountId(s.account_id ? String(s.account_id) : '1');
+      setNotes(s.notes || '');
+      setLines(
+        res.items.length > 0
+          ? res.items.map((it) => {
+              const unitName = it.display_unit || it.sell_unit;
+              const factor =
+                isCoilUnit(it.unit) && unitName === 'Goj'
+                  ? activeGoj
+                  : isCoilUnit(it.unit) && unitName === 'Meter'
+                  ? 100
+                  : 1;
+              const dispQty = it.display_qty !== undefined ? it.display_qty : +(it.qty * factor).toFixed(2);
+              const dispPrice = it.display_price !== undefined ? it.display_price : +(it.unit_price / factor).toFixed(2);
+              return {
+                variant_id: String(it.variant_id),
+                qty: dispQty,
+                unit_price: dispPrice,
+                discount_pct: it.discount_pct,
+                sell_unit: isCoilUnit(it.unit) ? ((unitName as 'Coil' | 'Goj' | 'Meter') || 'Coil') : undefined,
+              };
+            })
+          : Array.from({ length: 5 }, emptyLine)
+      );
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    } catch (err) {
+      alert(err instanceof Error ? err.message : 'Failed to load sales memo');
     }
-    setEditingId(s.id);
-    setEditOrigQtyByVariant(origMap);
-    setEditingDraftId(null);
-    setEditingDraftNo('');
-    setSalesTab('memo');
-    setEditLinkedPayments(res.linked_payments || []);
-    setShowPayHist(false);
-    setShowQuickPay(false);
-    setMemoNo(s.memo_no);
-    setDate(s.date);
-    setCustomerId(s.customer_id ? String(s.customer_id) : '');
-    setCustomerName(s.customer_name || '');
-    setPhone(s.customer_phone || '');
-    setAddress(s.customer_address || '');
-    setReference(s.reference || '');
-    setReferrerId(s.referrer_id ? String(s.referrer_id) : '');
-    setPreviousDue(s.previous_balance || 0);
-    setDeliveryCost(String(s.delivery_cost || 0));
-    setLessCommission(String(s.less_commission || 0));
-    setPaidAmount(String(s.paid_amount || 0));
-    setAccountId(s.account_id ? String(s.account_id) : '1');
-    setNotes(s.notes || '');
-    setLines(
-      res.items.length > 0
-        ? res.items.map((it) => {
-            const unitName = it.display_unit || it.sell_unit;
-            const factor =
-              isCoilUnit(it.unit) && unitName === 'Goj'
-                ? activeGoj
-                : isCoilUnit(it.unit) && unitName === 'Meter'
-                ? 100
-                : 1;
-            const dispQty = it.display_qty !== undefined ? it.display_qty : +(it.qty * factor).toFixed(2);
-            const dispPrice = it.display_price !== undefined ? it.display_price : +(it.unit_price / factor).toFixed(2);
-            return {
-              variant_id: String(it.variant_id),
-              qty: dispQty,
-              unit_price: dispPrice,
-              discount_pct: it.discount_pct,
-              sell_unit: isCoilUnit(it.unit) ? ((unitName as 'Coil' | 'Goj' | 'Meter') || 'Coil') : undefined,
-            };
-          })
-        : Array.from({ length: 5 }, emptyLine)
-    );
-    window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
   const openDraftInForm = (d: SaleDraftRow) => {
@@ -659,6 +676,9 @@ export default function SalesPage() {
     setEditLinkedPayments([]);
     setEditingDraftId(d.id);
     setEditingDraftNo(d.draft_no);
+    setSaveNetworkErr('');
+    setMemoNoManual(false);
+    setClientRequestId(makeClientRequestId());
     setDate(d.date || new Date().toISOString().slice(0, 10));
     setCustomerId(d.customer_id ? String(d.customer_id) : '');
     setCustomerName(d.customer_name || d.title || '');
@@ -690,11 +710,13 @@ export default function SalesPage() {
   };
 
   const handleSaveDraft = async () => {
+    if (savingDraft) return;
     const valid = lines.filter((l) => l.variant_id && l.qty > 0);
     if (valid.length === 0) {
       alert('Add at least one product with qty > 0 to save a draft.');
       return;
     }
+    setSavingDraft(true);
     const url = editingDraftId ? `/api/sales/drafts/${editingDraftId}` : '/api/sales/drafts';
     const method = editingDraftId ? 'PUT' : 'POST';
     try {
@@ -733,6 +755,8 @@ export default function SalesPage() {
       loadDrafts();
     } catch (err) {
       alert(err instanceof Error ? err.message : 'Failed to save draft');
+    } finally {
+      setSavingDraft(false);
     }
   };
 
@@ -908,6 +932,18 @@ export default function SalesPage() {
       setSaving(false);
     }
   };
+
+  const filteredHist = useMemo(() => {
+    const q = histSearch.trim().toLowerCase();
+    return history.filter((s) => {
+      const custName = (s.customer_display_name || s.customer_name || 'Walk-in').toLowerCase();
+      const matchSearch = !q || custName.includes(q) || s.memo_no.toLowerCase().includes(q);
+      const matchFrom = !histFrom || s.date >= histFrom;
+      const matchTo = !histTo || s.date <= histTo;
+      const matchCust = !histCustomer || (s.customer_display_name || s.customer_name) === histCustomer;
+      return matchSearch && matchFrom && matchTo && matchCust;
+    });
+  }, [history, histSearch, histFrom, histTo, histCustomer]);
 
   return (
     <div className="space-y-5">
@@ -2206,10 +2242,11 @@ export default function SalesPage() {
                 {!editingId && (
                   <button
                     type="button"
+                    disabled={savingDraft || saving}
                     onClick={handleSaveDraft}
-                    className="w-full flex items-center justify-center gap-2 py-2 rounded-xl bg-amber-50 hover:bg-amber-100 border border-amber-200 text-amber-800 font-semibold text-xs transition"
+                    className="w-full flex items-center justify-center gap-2 py-2 rounded-xl bg-amber-50 hover:bg-amber-100 disabled:opacity-50 border border-amber-200 text-amber-800 font-semibold text-xs transition"
                   >
-                    <FileText className="w-3.5 h-3.5" /> {editingDraftId ? `Update Draft (${editingDraftNo})` : 'Save as Draft (Quote)'}
+                    <FileText className="w-3.5 h-3.5" /> {savingDraft ? 'Saving Draft...' : editingDraftId ? `Update Draft (${editingDraftNo})` : 'Save as Draft (Quote)'}
                   </button>
                 )}
                 <div className="grid grid-cols-2 gap-2">
@@ -2486,17 +2523,6 @@ export default function SalesPage() {
         </div>
 
         {(() => {
-          const filteredHist = history.filter((s) => {
-            const custName = (s.customer_display_name || s.customer_name || 'Walk-in').toLowerCase();
-            const matchSearch =
-              !histSearch ||
-              custName.includes(histSearch.toLowerCase()) ||
-              s.memo_no.toLowerCase().includes(histSearch.toLowerCase());
-            const matchFrom = !histFrom || s.date >= histFrom;
-            const matchTo = !histTo || s.date <= histTo;
-            const matchCust = !histCustomer || (s.customer_display_name || s.customer_name) === histCustomer;
-            return matchSearch && matchFrom && matchTo && matchCust;
-          });
           const pagedHist = filteredHist.slice((histPage - 1) * histPerPage, histPage * histPerPage);
 
           return (
@@ -2599,7 +2625,7 @@ export default function SalesPage() {
                     {pagedHist.length === 0 && (
                       <tr>
                         <td colSpan={showProfit ? 9 : 8} className="px-4 py-6 text-center text-slate-400">
-                          No sales records found.
+                          {loading ? 'Loading sales...' : 'No sales records found.'}
                         </td>
                       </tr>
                     )}
