@@ -203,24 +203,31 @@ catalog.get('/variants', async (c) => {
      ORDER BY p.id DESC, v.id ASC`
   ).all<Record<string, unknown>>();
 
-  const [{ results: batches }, { results: historyRows }] = await Promise.all([
+  const [batchesRes, purHist, saleHist, retHist, ctrHist, moveHist, batchHist] = await Promise.all([
     c.env.DB.prepare(
       'SELECT variant_id, unit_cost, qty_remaining, batch_date FROM stock_batches WHERE qty_remaining > 0 ORDER BY id ASC'
     ).all<{ variant_id: number; unit_cost: number; qty_remaining: number; batch_date: string }>(),
     includeArchived
-      ? c.env.DB.prepare(
-          `SELECT variant_id, COUNT(*) as cnt FROM (
-             SELECT variant_id FROM purchase_items
-             UNION ALL SELECT variant_id FROM sale_items
-             UNION ALL SELECT variant_id FROM returns
-             UNION ALL SELECT variant_id FROM daily_cash_counter
-             UNION ALL SELECT variant_id FROM stock_moves
-             UNION ALL SELECT variant_id FROM stock_batches
-           ) GROUP BY variant_id`
-        ).all<{ variant_id: number; cnt: number }>()
+      ? c.env.DB.prepare('SELECT variant_id, COUNT(*) as cnt FROM purchase_items GROUP BY variant_id').all<{ variant_id: number; cnt: number }>()
+      : Promise.resolve({ results: [] as Array<{ variant_id: number; cnt: number }> }),
+    includeArchived
+      ? c.env.DB.prepare('SELECT variant_id, COUNT(*) as cnt FROM sale_items GROUP BY variant_id').all<{ variant_id: number; cnt: number }>()
+      : Promise.resolve({ results: [] as Array<{ variant_id: number; cnt: number }> }),
+    includeArchived
+      ? c.env.DB.prepare('SELECT variant_id, COUNT(*) as cnt FROM returns GROUP BY variant_id').all<{ variant_id: number; cnt: number }>().catch(() => ({ results: [] as Array<{ variant_id: number; cnt: number }> }))
+      : Promise.resolve({ results: [] as Array<{ variant_id: number; cnt: number }> }),
+    includeArchived
+      ? c.env.DB.prepare('SELECT variant_id, COUNT(*) as cnt FROM daily_cash_counter GROUP BY variant_id').all<{ variant_id: number; cnt: number }>().catch(() => ({ results: [] as Array<{ variant_id: number; cnt: number }> }))
+      : Promise.resolve({ results: [] as Array<{ variant_id: number; cnt: number }> }),
+    includeArchived
+      ? c.env.DB.prepare('SELECT variant_id, COUNT(*) as cnt FROM stock_moves GROUP BY variant_id').all<{ variant_id: number; cnt: number }>()
+      : Promise.resolve({ results: [] as Array<{ variant_id: number; cnt: number }> }),
+    includeArchived
+      ? c.env.DB.prepare('SELECT variant_id, COUNT(*) as cnt FROM stock_batches GROUP BY variant_id').all<{ variant_id: number; cnt: number }>()
       : Promise.resolve({ results: [] as Array<{ variant_id: number; cnt: number }> }),
   ]);
 
+  const batches = batchesRes.results;
   const batchMap = new Map<number, typeof batches>();
   for (const b of batches) {
     const arr = batchMap.get(b.variant_id) || [];
@@ -229,8 +236,11 @@ catalog.get('/variants', async (c) => {
   }
 
   const historyMap = new Map<number, number>();
-  for (const h of historyRows) {
-    historyMap.set(Number(h.variant_id), Number(h.cnt || 0));
+  for (const group of [purHist, saleHist, retHist, ctrHist, moveHist, batchHist]) {
+    for (const h of group.results) {
+      const vid = Number(h.variant_id);
+      historyMap.set(vid, (historyMap.get(vid) || 0) + Number(h.cnt || 0));
+    }
   }
 
   const items = results.map((r) => {
