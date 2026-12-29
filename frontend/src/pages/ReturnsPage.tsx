@@ -522,6 +522,9 @@ export default function ReturnsPage() {
       setCancelTarget(null);
       setCancelConfirm('');
       await loadAll();
+      if (selectedMemoId) {
+        await handleMemoChange(selectedMemoId);
+      }
     } catch (err) {
       alert(err instanceof Error ? err.message : 'Failed to reverse return');
     } finally {
@@ -564,9 +567,10 @@ export default function ReturnsPage() {
   }, [items, search, typeFilter, methodFilter]);
 
   const totalPages = Math.max(1, Math.ceil(filteredItems.length / perPage));
+  const safePage = Math.min(page, totalPages);
   const pagedItems = useMemo(
-    () => filteredItems.slice((page - 1) * perPage, page * perPage),
-    [filteredItems, page]
+    () => filteredItems.slice((safePage - 1) * perPage, safePage * perPage),
+    [filteredItems, safePage]
   );
 
   const money = (v: number) => (privacyMode ? '৳ •••' : `৳ ${v.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`);
@@ -982,7 +986,7 @@ export default function ReturnsPage() {
           </div>
 
           <div className="flex items-center gap-2">
-            {(form.party_id || selectedMemoId || form.variant_id || form.note) && (
+            {(form.party_id || selectedMemoId || form.variant_id || form.note || form.qty !== '1' || form.unit_price !== '') && (
               <button
                 type="button"
                 disabled={saving}
@@ -1177,24 +1181,24 @@ export default function ReturnsPage() {
         {filteredItems.length > perPage && (
           <div className="px-5 py-3 border-t border-[#f1f3f9] flex items-center justify-between text-xs text-slate-500">
             <span>
-              Showing {(page - 1) * perPage + 1}–{Math.min(page * perPage, filteredItems.length)} of {filteredItems.length}
+              Showing {(safePage - 1) * perPage + 1}–{Math.min(safePage * perPage, filteredItems.length)} of {filteredItems.length}
             </span>
             <div className="flex items-center gap-1.5">
               <button
                 type="button"
-                disabled={page <= 1}
-                onClick={() => setPage((p) => p - 1)}
+                disabled={safePage <= 1}
+                onClick={() => setPage(Math.max(1, safePage - 1))}
                 className="px-2.5 py-1 rounded-lg border border-[#eceef5] disabled:opacity-40 hover:bg-slate-50"
               >
                 Prev
               </button>
               <span className="px-2 font-semibold text-slate-700">
-                {page} / {totalPages}
+                {safePage} / {totalPages}
               </span>
               <button
                 type="button"
-                disabled={page >= totalPages}
-                onClick={() => setPage((p) => p + 1)}
+                disabled={safePage >= totalPages}
+                onClick={() => setPage(Math.min(totalPages, safePage + 1))}
                 className="px-2.5 py-1 rounded-lg border border-[#eceef5] disabled:opacity-40 hover:bg-slate-50"
               >
                 Next
@@ -1220,8 +1224,9 @@ export default function ReturnsPage() {
                 </div>
                 <button
                   type="button"
+                  disabled={cancelBusy}
                   onClick={() => setCancelTarget(null)}
-                  className="text-slate-400 hover:text-slate-600 text-base font-bold"
+                  className="text-slate-400 hover:text-slate-600 disabled:opacity-40 text-base font-bold"
                 >
                   ✕
                 </button>
@@ -1274,8 +1279,9 @@ export default function ReturnsPage() {
               <div className="flex justify-end gap-2 pt-1">
                 <button
                   type="button"
+                  disabled={cancelBusy}
                   onClick={() => setCancelTarget(null)}
-                  className="px-4 py-2 rounded-xl border border-[#eceef5] text-xs font-semibold text-slate-600 hover:bg-slate-50"
+                  className="px-4 py-2 rounded-xl border border-[#eceef5] disabled:opacity-40 text-xs font-semibold text-slate-600 hover:bg-slate-50"
                 >
                   Keep Return
                 </button>
