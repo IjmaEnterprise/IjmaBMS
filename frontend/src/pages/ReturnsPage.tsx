@@ -5,7 +5,7 @@ import {
   AlertTriangle,
   CheckCircle2,
   Search,
-  Trash2,
+  XCircle,
   WifiOff,
   ArrowDownLeft,
   ArrowUpRight,
@@ -981,14 +981,44 @@ export default function ReturnsPage() {
             </span>
           </div>
 
-          <button
-            type="submit"
-            disabled={saving || returnBlockedByStock || !hasValidItems}
-            className="inline-flex items-center justify-center gap-2 px-6 py-2.5 rounded-xl bg-indigo-500 hover:bg-indigo-600 disabled:bg-slate-300 disabled:cursor-not-allowed text-white text-sm font-bold shadow-sm shadow-indigo-500/20 transition"
-          >
-            <RotateCcw className="w-4 h-4" />
-            <span>{saving ? 'Saving...' : networkErr ? 'Retry Save Return' : 'Save Return'}</span>
-          </button>
+          <div className="flex items-center gap-2">
+            {(form.party_id || selectedMemoId || form.variant_id || form.note) && (
+              <button
+                type="button"
+                disabled={saving}
+                onClick={() => {
+                  setSelectedMemoId('');
+                  setPartyMemos([]);
+                  setMemoItems([]);
+                  setNetworkErr('');
+                  setClientRequestId(makeReqId());
+                  setForm({
+                    date: new Date().toISOString().slice(0, 10),
+                    party_id: '',
+                    variant_id: '',
+                    qty: '1',
+                    sell_unit: 'Coil',
+                    unit_price: '',
+                    refund_method: 'cash_refund',
+                    account_id: '1',
+                    note: '',
+                  });
+                }}
+                className="inline-flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-xl border border-[#eceef5] bg-[#f8f9fc] hover:bg-rose-50 hover:border-rose-200 hover:text-rose-600 text-slate-600 text-sm font-semibold transition"
+              >
+                <XCircle className="w-4 h-4" />
+                <span>Cancel</span>
+              </button>
+            )}
+            <button
+              type="submit"
+              disabled={saving || returnBlockedByStock || !hasValidItems}
+              className="inline-flex items-center justify-center gap-2 px-6 py-2.5 rounded-xl bg-indigo-500 hover:bg-indigo-600 disabled:bg-slate-300 disabled:cursor-not-allowed text-white text-sm font-bold shadow-sm shadow-indigo-500/20 transition"
+            >
+              <RotateCcw className="w-4 h-4" />
+              <span>{saving ? 'Saving...' : networkErr ? 'Retry Save Return' : 'Save Return'}</span>
+            </button>
+          </div>
         </div>
       </form>
 
@@ -1115,7 +1145,7 @@ export default function ReturnsPage() {
                     {r.note || '—'}
                   </td>
                   {isAdmin && (
-                    <td className="px-4 py-3 text-right">
+                    <td className="px-4 py-3 text-right whitespace-nowrap">
                       <button
                         type="button"
                         onClick={() => {
@@ -1123,10 +1153,11 @@ export default function ReturnsPage() {
                           setCancelReason(CANCEL_REASONS[0]);
                           setCancelConfirm('');
                         }}
-                        title="Reverse / Cancel Return"
-                        className="p-1.5 rounded-lg text-rose-500 hover:bg-rose-50 transition"
+                        title="Cancel & Reverse this Return"
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-600 text-xs font-semibold transition"
                       >
-                        <Trash2 className="w-3.5 h-3.5" />
+                        <XCircle className="w-3.5 h-3.5" />
+                        <span>Cancel</span>
                       </button>
                     </td>
                   )}
