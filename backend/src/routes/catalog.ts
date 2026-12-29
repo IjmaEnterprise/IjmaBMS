@@ -1,6 +1,8 @@
 import { Hono } from 'hono';
 import { authMiddleware, requireRole } from '../middleware/auth';
 import { recalculateVariants } from '../lib/inventory';
+import { assertPeriodOpen } from '../lib/journal';
+import { assertStockAvailable, StockShortageError } from '../lib/stockGuard';
 import { getGojPerCoil, parseReturnUnitTag, toDisplaySaleItem } from '../lib/units';
 import type { AppVariables, Env } from '../types';
 
@@ -419,6 +421,7 @@ catalog.patch('/variants/:id', requireRole('admin'), async (c) => {
     product_id: number;
     stock_qty: number;
     cost_wac: number;
+    sale_price: number;
   }>();
   if (!existing) return c.json({ error: 'Variant not found' }, 404);
 
@@ -454,8 +457,19 @@ catalog.patch('/variants/:id', requireRole('admin'), async (c) => {
     }
   }
 
-  // Stock Qty is LOCKED on Edit Product to prevent accidental manual stock corruption.
-  // Use the dedicated POST /api/catalog/variants/:id/adjust voucher with a mandatory reason!
+  // Stock Qty is ALWAYS LOCKED on Edit Product.
+  // Cost / WAC is ALSO LOCKED once the product has purchase or stock history (auto-driven from Purchase Memos / FIFO!).
+  const [purCnt, moveCnt] = await Promise.all([
+    c.env.DB.prepare('SELECT COUNT(*) as c FROM purchase_items WHERE variant_id = ?').bind(id).first<{ c: number }>(),
+    c.env.DB.prepare('SELECT COUNT(*) as c FROM stock_moves WHERE variant_id = ?').bind(id).first<{ c: number }>(),
+  ]);
+  const costLocked = Number(purCnt?.c || 0) + Number(moveCnt?.c || 0) > 0;
+  const effectiveCost = costLocked ? null : body.cost_wac !== undefined ? Math.max(0, Number(body.cost_wac)) : null;
+
+  if (body.sale_price !== undefined && (!Number.isFinite(Number(body.sale_price)) || Number(body.sale_price) < 0)) {
+    return c.json({ error: 'Sale price cannot be negative' }, 400);
+  }
+
   await c.env.DB.prepare(
     `UPDATE variants
      SET name_en = COALESCE(?, name_en),
@@ -472,23 +486,88 @@ catalog.patch('/variants/:id', requireRole('admin'), async (c) => {
       body.name_bn ?? null,
       body.sku ?? null,
       body.unit ?? null,
-      body.cost_wac ?? null,
-      body.sale_price ?? null,
+      effectiveCost,
+      body.sale_price !== undefined ? Number(body.sale_price) : null,
       body.reorder_qty ?? null,
       id
     )
     .run();
 
+  if (body.sale_price !== undefined && Math.abs(Number(body.sale_price) - Number(existing.sale_price || 0)) >= 0.005) {
+    await c.env.DB.prepare(
+      'INSERT INTO audit_log (user_id, action, table_name, row_id, details) VALUES (?, ?, ?, ?, ?)'
+    )
+      .bind(
+        user.id,
+        'price_change',
+        'variants',
+        id,
+        JSON.stringify({
+          old_sale_price: Number(existing.sale_price || 0),
+          new_sale_price: Number(body.sale_price),
+          by: user.name,
+          source: 'edit_product',
+        })
+      )
+      .run();
+  }
+
   await c.env.DB.prepare(
     'INSERT INTO audit_log (user_id, action, table_name, row_id, details) VALUES (?, ?, ?, ?, ?)'
   )
-    .bind(user.id, 'edit', 'variants', id, JSON.stringify({ ...body, stock_qty: undefined }))
+    .bind(
+      user.id,
+      'edit',
+      'variants',
+      id,
+      JSON.stringify({ ...body, stock_qty: undefined, cost_wac: costLocked ? undefined : effectiveCost })
+    )
     .run();
 
-  return c.json({ ok: true });
+  return c.json({ ok: true, cost_locked: costLocked });
 });
 
-// Dedicated Admin Stock Adjustment Voucher (mandatory reason + audit trail + FIFO replay)
+// Fast 1-click Admin Sale Price Update (with audit log price-change trail)
+catalog.patch('/variants/:id/price', requireRole('admin'), async (c) => {
+  const id = Number(c.req.param('id'));
+  const user = c.get('user');
+  const body = await c.req.json<{ sale_price: number }>();
+  const nextPrice = Number(body.sale_price);
+  if (!Number.isFinite(nextPrice) || nextPrice < 0) {
+    return c.json({ error: 'Sale price must be a non-negative number' }, 400);
+  }
+
+  const existing = await c.env.DB.prepare('SELECT id, sale_price, cost_wac FROM variants WHERE id = ?')
+    .bind(id)
+    .first<{ id: number; sale_price: number; cost_wac: number }>();
+  if (!existing) return c.json({ error: 'Variant not found' }, 404);
+
+  const roundedPrice = Math.round(nextPrice * 100) / 100;
+  await c.env.DB.prepare('UPDATE variants SET sale_price = ? WHERE id = ?').bind(roundedPrice, id).run();
+
+  if (Math.abs(roundedPrice - Number(existing.sale_price || 0)) >= 0.005) {
+    await c.env.DB.prepare(
+      'INSERT INTO audit_log (user_id, action, table_name, row_id, details) VALUES (?, ?, ?, ?, ?)'
+    )
+      .bind(
+        user.id,
+        'price_change',
+        'variants',
+        id,
+        JSON.stringify({
+          old_sale_price: Number(existing.sale_price || 0),
+          new_sale_price: roundedPrice,
+          by: user.name,
+          source: 'quick_edit',
+        })
+      )
+      .run();
+  }
+
+  return c.json({ ok: true, sale_price: roundedPrice });
+});
+
+// Dedicated Admin Stock Adjustment Voucher (mandatory reason + Period Lock + audit trail + FIFO replay)
 catalog.post('/variants/:id/adjust', requireRole('admin'), async (c) => {
   const id = Number(c.req.param('id'));
   const user = c.get('user');
@@ -523,7 +602,17 @@ catalog.post('/variants/:id/adjust', requireRole('admin'), async (c) => {
   }
 
   const adjDate = (body.date || new Date().toISOString().slice(0, 10)).slice(0, 10);
-  const unitCost = Number(body.unit_cost ?? existing.cost_wac ?? existing.last_purchase_cost ?? 0);
+  try {
+    await assertPeriodOpen(c.env.DB, adjDate);
+  } catch (err) {
+    return c.json({ error: err instanceof Error ? err.message : 'Accounting period is locked' }, 400);
+  }
+
+  const rawCost = body.unit_cost !== undefined && body.unit_cost !== null ? Number(body.unit_cost) : Number(existing.cost_wac || existing.last_purchase_cost || 0);
+  if (!Number.isFinite(rawCost) || rawCost < 0) {
+    return c.json({ error: 'Unit cost cannot be negative' }, 400);
+  }
+  const unitCost = Math.round(rawCost * 100) / 100;
   const fullNote = body.note?.trim() ? `${reason} — ${body.note.trim()} (by ${user.name})` : `${reason} (by ${user.name})`;
 
   const ins = await c.env.DB.prepare(
@@ -534,17 +623,82 @@ catalog.post('/variants/:id/adjust', requireRole('admin'), async (c) => {
 
   await recalculateVariants(c.env.DB, [id]);
 
+  const updated = await c.env.DB.prepare('SELECT stock_qty, cost_wac FROM variants WHERE id = ?')
+    .bind(id)
+    .first<{ stock_qty: number; cost_wac: number }>();
+
   await c.env.DB.prepare(
     'INSERT INTO audit_log (user_id, action, table_name, row_id, details) VALUES (?, ?, ?, ?, ?)'
   )
-    .bind(user.id, 'stock_adjust', 'variants', id, JSON.stringify({ delta, reason, note: body.note || '', date: adjDate }))
+    .bind(
+      user.id,
+      'stock_adjust',
+      'variants',
+      id,
+      JSON.stringify({
+        old_stock: Number(existing.stock_qty || 0),
+        new_stock: Number(updated?.stock_qty ?? 0),
+        delta,
+        unit_cost: unitCost,
+        reason,
+        note: body.note || '',
+        date: adjDate,
+      })
+    )
     .run();
 
-  const updated = await c.env.DB.prepare('SELECT stock_qty FROM variants WHERE id = ?')
-    .bind(id)
-    .first<{ stock_qty: number }>();
+  return c.json(
+    {
+      ok: true,
+      move_id: Number(ins.meta.last_row_id),
+      stock_qty: Number(updated?.stock_qty ?? 0),
+      cost_wac: Number(updated?.cost_wac ?? 0),
+    },
+    201
+  );
+});
 
-  return c.json({ ok: true, move_id: Number(ins.meta.last_row_id), stock_qty: Number(updated?.stock_qty ?? 0) }, 201);
+// Shop-Wide Manual Stock Adjustment History (Admin-only)
+catalog.get('/adjustments', requireRole('admin'), async (c) => {
+  const gojPerCoil = await getGojPerCoil(c.env.DB);
+  const { results } = await c.env.DB.prepare(
+    `SELECT sm.id, sm.variant_id, sm.date, sm.qty_delta, sm.unit_cost, sm.note,
+            p.name_en as product_en, v.name_en as variant_en,
+            COALESCE(v.unit, 'Pcs') as unit,
+            COALESCE(b.name_en, '') as brand_en
+     FROM stock_moves sm
+     JOIN variants v ON v.id = sm.variant_id
+     JOIN products p ON p.id = v.product_id
+     LEFT JOIN brands b ON b.id = p.brand_id
+     WHERE sm.type = 'adjust'
+     ORDER BY substr(sm.date, 1, 10) DESC, sm.id DESC
+     LIMIT 500`
+  ).all<{
+    id: number;
+    variant_id: number;
+    date: string;
+    qty_delta: number;
+    unit_cost: number;
+    note: string;
+    product_en: string;
+    variant_en: string;
+    unit: string;
+    brand_en: string;
+  }>();
+
+  const items = results.map((r) => {
+    const qtyDelta = Number(r.qty_delta || 0);
+    const unitCost = Number(r.unit_cost || 0);
+    const valueImpact = Math.round(qtyDelta * unitCost * 100) / 100;
+    return {
+      ...r,
+      qty_delta: qtyDelta,
+      unit_cost: unitCost,
+      value_impact: valueImpact,
+    };
+  });
+
+  return c.json({ items, goj_per_coil: gojPerCoil });
 });
 
 // Admin-only Safe Delete: ONLY allowed when variant has ZERO transaction / stock history
@@ -646,16 +800,43 @@ catalog.patch('/variants/:id/archive', requireRole('admin'), async (c) => {
   return c.json({ ok: true, is_active: nextActive });
 });
 
-// Admin-only Reverse / Delete a mistaken manual stock adjustment (never touches real Purchase/Sale rows!)
+// Admin-only Reverse / Delete a mistaken manual stock adjustment (Period Lock + Sold-Stock Guard!)
 catalog.delete('/stock-moves/:moveId', requireRole('admin'), async (c) => {
   const moveId = Number(c.req.param('moveId'));
   const user = c.get('user');
-  const move = await c.env.DB.prepare('SELECT id, variant_id, type, qty_delta, note FROM stock_moves WHERE id = ?')
+  const move = await c.env.DB.prepare('SELECT id, variant_id, date, type, qty_delta, note FROM stock_moves WHERE id = ?')
     .bind(moveId)
-    .first<{ id: number; variant_id: number; type: string; qty_delta: number; note: string }>();
+    .first<{ id: number; variant_id: number; date: string; type: string; qty_delta: number; note: string }>();
   if (!move) return c.json({ error: 'Stock move not found' }, 404);
   if (move.type !== 'adjust') {
     return c.json({ error: 'Only manual stock adjustments can be reversed here. Edit the Purchase or Sale memo instead.' }, 400);
+  }
+
+  const moveDate = String(move.date || '').slice(0, 10);
+  if (/^\d{4}-\d{2}-\d{2}$/.test(moveDate)) {
+    try {
+      await assertPeriodOpen(c.env.DB, moveDate);
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : 'Accounting period is locked' }, 400);
+    }
+  }
+
+  // Reversing a positive adjustment removes stock back out -> block if those units were already sold!
+  if (Number(move.qty_delta || 0) > 1e-6) {
+    try {
+      await assertStockAvailable(c.env.DB, [{ variant_id: move.variant_id, qty: Number(move.qty_delta) }]);
+    } catch (err) {
+      if (err instanceof StockShortageError) {
+        return c.json(
+          {
+            error: `Cannot reverse this +${move.qty_delta} adjustment because those units have already been sold (${err.message}).`,
+            shortfalls: err.shortfalls,
+          },
+          400
+        );
+      }
+      throw err;
+    }
   }
 
   await c.env.DB.prepare('DELETE FROM stock_moves WHERE id = ?').bind(moveId).run();
@@ -784,7 +965,7 @@ catalog.get('/variants/:id/history', async (c) => {
     .first<{ unit: string; stock_qty: number }>();
   const baseUnit = vRow?.unit || 'Pcs';
 
-  const [movesRes, purRes, salesRes, batchesRes] = await Promise.all([
+  const [movesRes, purRes, salesRes, batchesRes, priceLogRes] = await Promise.all([
     c.env.DB.prepare(
       `SELECT sm.*,
               (SELECT si.sell_unit FROM sale_items si WHERE sm.ref_type = 'sale' AND si.sale_id = sm.ref_id AND si.variant_id = sm.variant_id LIMIT 1) as sell_unit,
@@ -838,6 +1019,17 @@ catalog.get('/variants/:id/history', async (c) => {
         )
           .bind(id)
           .all<Record<string, unknown>>(),
+    c.env.DB.prepare(
+      `SELECT al.id, al.created_at, al.details, COALESCE(u.name, 'Admin') as user_name
+       FROM audit_log al
+       LEFT JOIN users u ON u.id = al.user_id
+       WHERE al.table_name = 'variants' AND al.row_id = ? AND al.action = 'price_change'
+       ORDER BY al.id DESC
+       LIMIT 50`
+    )
+      .bind(id)
+      .all<{ id: number; created_at: string; details: string; user_name: string }>()
+      .catch(() => ({ results: [] as Array<{ id: number; created_at: string; details: string; user_name: string }> })),
   ]);
 
   // Compute chronological running balance, then reverse to newest-first for display
@@ -893,11 +1085,29 @@ catalog.get('/variants/:id/history', async (c) => {
     };
   });
 
+  const priceChanges = priceLogRes.results.map((r) => {
+    let parsed: { old_sale_price?: number; new_sale_price?: number; source?: string } = {};
+    try {
+      parsed = JSON.parse(r.details || '{}');
+    } catch {
+      // ignore malformed json
+    }
+    return {
+      id: r.id,
+      created_at: r.created_at,
+      user_name: r.user_name,
+      old_sale_price: Number(parsed.old_sale_price ?? 0),
+      new_sale_price: Number(parsed.new_sale_price ?? 0),
+      source: parsed.source || 'edit',
+    };
+  });
+
   return c.json({
     items: enrichedAsc.reverse(),
     purchases: purRes.results,
     sales: salesHistory,
     batches: batchesRes.results,
+    price_changes: priceChanges,
     base_unit: baseUnit,
     current_stock: Number(vRow?.stock_qty ?? 0),
     goj_per_coil: gojPerCoil,

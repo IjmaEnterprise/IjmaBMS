@@ -33,6 +33,7 @@ interface VariantRow {
   sku: string;
   unit: string;
   cost_wac?: number;
+  last_purchase_cost?: number;
   sale_price: number;
   stock_qty: number;
   reorder_qty: number;
@@ -100,6 +101,29 @@ interface SaleHistoryRow {
   line_profit?: number;
 }
 
+interface PriceChangeRow {
+  id: number;
+  created_at: string;
+  user_name: string;
+  old_sale_price: number;
+  new_sale_price: number;
+  source: string;
+}
+
+interface ShopAdjustmentRow {
+  id: number;
+  variant_id: number;
+  date: string;
+  qty_delta: number;
+  unit_cost: number;
+  value_impact: number;
+  note: string;
+  product_en: string;
+  variant_en: string;
+  unit: string;
+  brand_en: string;
+}
+
 const ADJUST_REASONS = [
   'Opening Stock Correction',
   'Physical Count Audit',
@@ -133,7 +157,7 @@ export default function ProductsPage() {
   const [statusFilter, setStatusFilter] = useState<'all' | 'in' | 'low' | 'out' | 'negative' | 'price_alert' | 'archived'>('all');
   const [sortBy, setSortBy] = useState<'name' | 'stock_asc' | 'stock_desc' | 'value_desc' | 'margin_asc'>('name');
   const [page, setPage] = useState(1);
-  const [perPage, setPerPage] = useState(15);
+  const [perPage, setPerPage] = useState(10);
 
   const [mainCats, setMainCats] = useState<Option[]>([]);
   const [subCats, setSubCats] = useState<Option[]>([]);
@@ -150,19 +174,49 @@ export default function ProductsPage() {
   const [adjusting, setAdjusting] = useState<VariantRow | null>(null);
   const [adjForm, setAdjForm] = useState({
     new_stock_qty: '0',
+    coils: '0',
+    goj: '0',
+    unit_cost: '0',
     reason: ADJUST_REASONS[0],
     note: '',
     date: new Date().toISOString().slice(0, 10),
   });
   const [adjSaving, setAdjSaving] = useState(false);
 
+  // Quick 1-click Sale Price edit state
+  const [quickPriceTarget, setQuickPriceTarget] = useState<VariantRow | null>(null);
+  const [quickPriceVal, setQuickPriceVal] = useState('');
+  const [quickPriceSaving, setQuickPriceSaving] = useState(false);
+
+  // Shop-wide Adjustment History modal state
+  const [showShopAdj, setShowShopAdj] = useState(false);
+  const [shopAdjItems, setShopAdjItems] = useState<ShopAdjustmentRow[]>([]);
+  const [shopAdjLoading, setShopAdjLoading] = useState(false);
+  const [shopAdjSearch, setShopAdjSearch] = useState('');
+  const [shopAdjReason, setShopAdjReason] = useState('');
+  const [shopAdjPage, setShopAdjPage] = useState(1);
+
+  // Safe Reverse Adjustment modal state (with past-date CONFIRM guard)
+  const [reverseTarget, setReverseTarget] = useState<{
+    id: number;
+    date: string;
+    productLabel: string;
+    qtyLabel: string;
+    note: string;
+    fromShopModal?: boolean;
+  } | null>(null);
+  const [reverseConfirm, setReverseConfirm] = useState('');
+  const [reverseBusy, setReverseBusy] = useState(false);
+
   const [historyFor, setHistoryFor] = useState<VariantRow | null>(null);
-  const [historyTab, setHistoryTab] = useState<'moves' | 'purchases' | 'sales'>('moves');
+  const [historyTab, setHistoryTab] = useState<'moves' | 'adjusts' | 'purchases' | 'sales' | 'prices'>('moves');
   const [historyLoading, setHistoryLoading] = useState(false);
   const [moves, setMoves] = useState<StockMove[]>([]);
   const [historyPurchases, setHistoryPurchases] = useState<PurchaseHistoryRow[]>([]);
   const [historySales, setHistorySales] = useState<SaleHistoryRow[]>([]);
+  const [historyPrices, setHistoryPrices] = useState<PriceChangeRow[]>([]);
   const [importMsg, setImportMsg] = useState('');
+  const [lastAdjustedVariant, setLastAdjustedVariant] = useState<VariantRow | null>(null);
   const [gojPerCoil, setGojPerCoil] = useState(108);
 
   const [form, setForm] = useState({
@@ -179,6 +233,20 @@ export default function ProductsPage() {
     reorder_qty: '5',
   });
 
+  const loadShopAdjustments = async () => {
+    if (!isAdmin) return;
+    setShopAdjLoading(true);
+    try {
+      const res = await api<{ items: ShopAdjustmentRow[]; goj_per_coil?: number }>('/api/catalog/adjustments');
+      setShopAdjItems(res.items || []);
+      if (res.goj_per_coil) setGojPerCoil(Number(res.goj_per_coil));
+    } catch {
+      setShopAdjItems([]);
+    } finally {
+      setShopAdjLoading(false);
+    }
+  };
+
   const load = () => {
     Promise.all([
       api<{ items: VariantRow[] }>('/api/catalog/variants?include_archived=1').then((r) => setVariants(r.items)),
@@ -186,6 +254,11 @@ export default function ProductsPage() {
       api<{ items: Option[] }>('/api/catalog/sub-categories').then((r) => setSubCats(r.items)),
       api<{ items: Option[] }>('/api/catalog/brands').then((r) => setBrands(r.items)),
       api<{ items: Option[] }>('/api/catalog/discount-groups').then((r) => setGroups(r.items)),
+      isAdmin
+        ? api<{ items: ShopAdjustmentRow[] }>('/api/catalog/adjustments')
+            .then((r) => setShopAdjItems(r.items || []))
+            .catch(() => {})
+        : Promise.resolve(),
       api<{ settings: Record<string, string> }>('/api/settings')
         .then((r) => {
           if (r.settings?.cable_goj_per_coil) setGojPerCoil(Number(r.settings.cable_goj_per_coil));
@@ -200,20 +273,23 @@ export default function ProductsPage() {
     load();
   }, []);
 
-  const openHistory = async (v: VariantRow, keepTab = false) => {
+  const openHistory = async (v: VariantRow, keepTab = false, initialTab?: 'moves' | 'adjusts' | 'purchases' | 'sales' | 'prices') => {
     setHistoryFor(v);
-    if (!keepTab) setHistoryTab('moves');
+    if (initialTab) setHistoryTab(initialTab);
+    else if (!keepTab) setHistoryTab('moves');
     setHistoryLoading(true);
     try {
       const res = await api<{
         items: StockMove[];
         purchases?: PurchaseHistoryRow[];
         sales?: SaleHistoryRow[];
+        price_changes?: PriceChangeRow[];
         current_stock?: number;
       }>(`/api/catalog/variants/${v.id}/history`);
       setMoves(res.items || []);
       setHistoryPurchases(res.purchases || []);
       setHistorySales(res.sales || []);
+      setHistoryPrices(res.price_changes || []);
       if (res.current_stock !== undefined) {
         setHistoryFor((prev) => (prev && prev.id === v.id ? { ...prev, stock_qty: res.current_stock! } : prev));
       }
@@ -224,8 +300,16 @@ export default function ProductsPage() {
 
   const openAdjust = (v: VariantRow) => {
     setAdjusting(v);
+    const cur = Number(v.stock_qty ?? 0);
+    const sign = cur < 0 ? -1 : 1;
+    const absCur = Math.abs(cur);
+    const wholeCoils = Math.floor(absCur + 1e-9);
+    const remGoj = Math.round((absCur - wholeCoils) * gojPerCoil * 100) / 100;
     setAdjForm({
-      new_stock_qty: String(Number(v.stock_qty ?? 0)),
+      new_stock_qty: String(cur),
+      coils: String(sign < 0 ? -wholeCoils : wholeCoils),
+      goj: String(remGoj),
+      unit_cost: String(Number(v.cost_wac || v.last_purchase_cost || 0)),
       reason: ADJUST_REASONS[0],
       note: '',
       date: new Date().toISOString().slice(0, 10),
@@ -234,8 +318,11 @@ export default function ProductsPage() {
 
   const handleAdjustSave = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!adjusting) return;
-    const targetQty = Number(adjForm.new_stock_qty);
+    if (!adjusting || adjSaving) return;
+    const isCable = isCoilUnit(adjusting.unit);
+    const targetQty = isCable
+      ? Math.round((Number(adjForm.coils || 0) + Number(adjForm.goj || 0) / (gojPerCoil || 108)) * 1e6) / 1e6
+      : Number(adjForm.new_stock_qty);
     if (!Number.isFinite(targetQty)) {
       alert('Please enter a valid number for New Stock Qty.');
       return;
@@ -254,23 +341,29 @@ export default function ProductsPage() {
         return;
       }
     } else if (delta < 0) {
-      if (!confirm(`Confirm reducing stock of "${adjusting.product_en}" by ${Math.abs(delta)} ${adjusting.unit}?\nReason: ${adjForm.reason}`)) {
+      if (!confirm(`Confirm reducing stock of "${adjusting.product_en}" by ${formatStockQty(Math.abs(delta), adjusting.unit, gojPerCoil)}?\nReason: ${adjForm.reason}`)) {
         return;
       }
     }
     setAdjSaving(true);
     try {
-      await api(`/api/catalog/variants/${adjusting.id}/adjust`, {
+      const res = await api<{ stock_qty?: number }>(`/api/catalog/variants/${adjusting.id}/adjust`, {
         method: 'POST',
         body: JSON.stringify({
           new_stock_qty: targetQty,
+          unit_cost: delta > 0 ? Number(adjForm.unit_cost || 0) : undefined,
           reason: adjForm.reason,
           note: adjForm.note,
           date: adjForm.date,
         }),
       });
-      setImportMsg(`Stock adjusted for ${adjusting.product_en} (${delta > 0 ? `+${delta}` : delta} ${adjusting.unit}).`);
-      setTimeout(() => setImportMsg(''), 4000);
+      const updatedTarget = { ...adjusting, stock_qty: res.stock_qty ?? targetQty };
+      setLastAdjustedVariant(updatedTarget);
+      setImportMsg(`Stock adjusted for ${adjusting.product_en} (${delta > 0 ? '+' : ''}${formatStockQty(delta, adjusting.unit, gojPerCoil)}).`);
+      setTimeout(() => {
+        setImportMsg('');
+        setLastAdjustedVariant(null);
+      }, 7000);
       setAdjusting(null);
       load();
     } catch (err) {
@@ -280,25 +373,52 @@ export default function ProductsPage() {
     }
   };
 
-  const handleReverseAdjust = async (move: StockMove) => {
-    if (!historyFor) return;
-    const qtyVal = move.display_qty_delta !== undefined ? move.display_qty_delta : move.qty_delta;
-    const unitLbl = move.display_unit ? ` ${move.display_unit}` : '';
-    if (
-      !confirm(
-        `Reverse / delete this manual stock adjustment?\n\nDate: ${move.date}\nQty: ${qtyVal >= 0 ? `+${qtyVal}` : qtyVal}${unitLbl}\nNote: ${move.note || '—'}\n\nStock & FIFO batches will be recalculated automatically.`
-      )
-    ) {
-      return;
-    }
+  const handleConfirmReverseAdjust = async () => {
+    if (!reverseTarget || reverseBusy) return;
+    const isPastDate = String(reverseTarget.date || '').slice(0, 10) < new Date().toISOString().slice(0, 10);
+    if (isPastDate && reverseConfirm.trim().toUpperCase() !== 'CONFIRM') return;
+    setReverseBusy(true);
     try {
-      await api(`/api/catalog/stock-moves/${move.id}`, { method: 'DELETE' });
-      setImportMsg('Manual stock adjustment reversed and stock recalculated.');
-      setTimeout(() => setImportMsg(''), 4000);
-      await openHistory(historyFor, true);
+      await api(`/api/catalog/stock-moves/${reverseTarget.id}`, { method: 'DELETE' });
+      setImportMsg(`Reversed manual adjustment for ${reverseTarget.productLabel}. Stock & FIFO recalculated.`);
+      setLastAdjustedVariant(null);
+      setTimeout(() => setImportMsg(''), 5000);
+      const fromShop = reverseTarget.fromShopModal;
+      setReverseTarget(null);
+      setReverseConfirm('');
+      if (historyFor) await openHistory(historyFor, true);
+      if (fromShop) await loadShopAdjustments();
       load();
     } catch (err) {
       alert(err instanceof Error ? err.message : 'Failed to reverse adjustment');
+    } finally {
+      setReverseBusy(false);
+    }
+  };
+
+  const handleQuickPriceSave = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!quickPriceTarget || quickPriceSaving) return;
+    const nextPrice = Number(quickPriceVal);
+    if (!Number.isFinite(nextPrice) || nextPrice < 0) {
+      alert('Enter a valid non-negative sale price.');
+      return;
+    }
+    setQuickPriceSaving(true);
+    try {
+      await api(`/api/catalog/variants/${quickPriceTarget.id}/price`, {
+        method: 'PATCH',
+        body: JSON.stringify({ sale_price: nextPrice }),
+      });
+      setImportMsg(`Updated Sale Price for ${quickPriceTarget.product_en} → ৳${nextPrice.toFixed(2)}`);
+      setLastAdjustedVariant(null);
+      setTimeout(() => setImportMsg(''), 4000);
+      setQuickPriceTarget(null);
+      load();
+    } catch (err) {
+      alert(err instanceof Error ? err.message : 'Failed to update sale price');
+    } finally {
+      setQuickPriceSaving(false);
     }
   };
 
@@ -480,6 +600,41 @@ export default function ProductsPage() {
     URL.revokeObjectURL(url);
   };
 
+  const exportOrderListCsv = (rowsToExport: VariantRow[]) => {
+    const orderRows = rowsToExport.filter((v) => v.is_active !== 0 && v.stock_qty <= v.reorder_qty);
+    if (orderRows.length === 0) {
+      alert('No low or out-of-stock products in the current selection.');
+      return;
+    }
+    const esc = (val: unknown) => `"${String(val ?? '').replace(/"/g, '""')}"`;
+    const header = 'product,variant,brand,category,unit,current_stock,reorder_level,suggested_order_qty,last_purchase_cost,est_order_value\n';
+    const body = orderRows
+      .map((v) => {
+        const suggested = Math.max(1, Math.ceil(Math.max(v.reorder_qty * 2, 5) - Math.max(0, v.stock_qty)));
+        const cost = Number(v.last_purchase_cost || v.cost_wac || 0);
+        return [
+          esc(v.product_en),
+          esc(v.variant_en),
+          esc(v.brand_en || ''),
+          esc(v.sub_category_en),
+          esc(v.unit),
+          v.stock_qty,
+          v.reorder_qty,
+          suggested,
+          cost.toFixed(2),
+          (suggested * cost).toFixed(2),
+        ].join(',');
+      })
+      .join('\n');
+    const blob = new Blob(['\uFEFF' + header + body], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `low_stock_order_list_${new Date().toISOString().slice(0, 10)}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
   const handleCsvUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
@@ -625,7 +780,7 @@ export default function ProductsPage() {
                 .filter(Boolean)
             )
           ).sort((a, b) => a.localeCompare(b))
-        : subCats.map((s) => s.name_en || '').filter(Boolean),
+        : Array.from(new Set(subCats.map((s) => s.name_en || '').filter(Boolean))).sort((a, b) => a.localeCompare(b)),
     [brandFilter, activeVariants, subCats]
   );
 
@@ -691,6 +846,21 @@ export default function ProductsPage() {
     [filtered]
   );
 
+  const totalPages = Math.max(1, Math.ceil(filtered.length / perPage));
+  const safePage = Math.min(page, totalPages);
+
+  const filteredShopAdj = useMemo(() => {
+    const q = shopAdjSearch.trim().toLowerCase();
+    return shopAdjItems.filter((a) => {
+      if (shopAdjReason && !(a.note || '').toLowerCase().includes(shopAdjReason.toLowerCase())) return false;
+      if (!q) return true;
+      const hay = `${a.product_en} ${a.variant_en} ${a.brand_en} ${a.note} ${a.date}`.toLowerCase();
+      return q.split(/\s+/).every((tk) => hay.includes(tk));
+    });
+  }, [shopAdjItems, shopAdjSearch, shopAdjReason]);
+  const shopAdjTotalPages = Math.max(1, Math.ceil(filteredShopAdj.length / 10));
+  const safeShopAdjPage = Math.min(shopAdjPage, shopAdjTotalPages);
+
   return (
     <div className="space-y-5">
       {/* Header + Clean Actions */}
@@ -708,6 +878,23 @@ export default function ProductsPage() {
               className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-indigo-500 hover:bg-indigo-600 text-white text-xs font-semibold shadow-sm shadow-indigo-500/20 transition"
             >
               <Plus className="w-3.5 h-3.5" /> Add Product
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setShowShopAdj(true);
+                setShopAdjPage(1);
+                loadShopAdjustments();
+              }}
+              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-white hover:bg-amber-50 border border-[#eceef5] hover:border-amber-200 text-xs font-semibold text-slate-600 hover:text-amber-700 transition"
+            >
+              <SlidersHorizontal className="w-3.5 h-3.5 text-amber-500" />
+              <span>Adjustment History</span>
+              {shopAdjItems.length > 0 && (
+                <span className="px-1.5 py-0.2 rounded-md bg-amber-50 text-amber-700 text-[10px] font-bold tabular-nums">
+                  {shopAdjItems.length}
+                </span>
+              )}
             </button>
             <button
               type="button"
@@ -758,6 +945,13 @@ export default function ProductsPage() {
                       <Download className="w-3.5 h-3.5 text-indigo-500" /> Export Filtered ({filtered.length})
                     </button>
                   )}
+                  <button
+                    type="button"
+                    onClick={() => { setShowCsvMenu(false); exportOrderListCsv(filtered); }}
+                    className="w-full px-3.5 py-2 text-left hover:bg-[#f8f9fc] flex items-center gap-2 text-amber-700 font-semibold"
+                  >
+                    <Download className="w-3.5 h-3.5 text-amber-500" /> Low Stock Order List
+                  </button>
                   <button
                     type="button"
                     onClick={() => { setShowCsvMenu(false); downloadSampleCsv(); }}
@@ -895,8 +1089,21 @@ export default function ProductsPage() {
       )}
 
       {importMsg && (
-        <div className="p-3.5 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-700 text-xs font-semibold">
-          {importMsg}
+        <div className="p-3.5 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-700 text-xs font-semibold flex flex-wrap items-center justify-between gap-2">
+          <span>{importMsg}</span>
+          {lastAdjustedVariant && (
+            <button
+              type="button"
+              onClick={() => {
+                const v = lastAdjustedVariant;
+                setLastAdjustedVariant(null);
+                openHistory(v, false, 'adjusts');
+              }}
+              className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-semibold transition"
+            >
+              View in History →
+            </button>
+          )}
         </div>
       )}
 
@@ -1019,15 +1226,26 @@ export default function ProductsPage() {
               )}
             </div>
             {isAdmin && filtered.length > 0 && (
-              <button
-                type="button"
-                onClick={() =>
-                  exportCsv(filtered, `products_filtered_${new Date().toISOString().slice(0, 10)}.csv`)
-                }
-                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-[11px] font-semibold transition"
-              >
-                <Download className="w-3 h-3" /> Export Filtered CSV
-              </button>
+              <div className="flex items-center gap-2">
+                {(statusFilter === 'low' || statusFilter === 'out') && (
+                  <button
+                    type="button"
+                    onClick={() => exportOrderListCsv(filtered)}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-amber-50 hover:bg-amber-100 text-amber-700 text-[11px] font-semibold transition"
+                  >
+                    <Download className="w-3 h-3" /> Export Order List
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() =>
+                    exportCsv(filtered, `products_filtered_${new Date().toISOString().slice(0, 10)}.csv`)
+                  }
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-[11px] font-semibold transition"
+                >
+                  <Download className="w-3 h-3" /> Export Filtered CSV
+                </button>
+              </div>
             )}
           </div>
         )}
@@ -1165,12 +1383,84 @@ export default function ProductsPage() {
               <input type="text" value={editing.unit || 'Pcs'} onChange={(e) => setEditing({ ...editing, unit: e.target.value })} className={inputCls} />
             </div>
             <div>
-              <label className="block text-[11px] font-semibold text-slate-500 mb-1">Cost / WAC (৳)</label>
-              <input type="number" step="0.01" value={editing.cost_wac ?? 0} onChange={(e) => setEditing({ ...editing, cost_wac: Number(e.target.value) })} className={inputCls} />
+              <label className="flex items-center justify-between text-[11px] font-semibold text-slate-500 mb-1">
+                <span className="inline-flex items-center gap-1">
+                  {editing.has_history && <Lock className="w-3 h-3 text-slate-400" />}
+                  Cost / WAC (৳) {editing.has_history ? '(Auto)' : ''}
+                </span>
+                {editing.last_purchase_cost !== undefined && editing.last_purchase_cost > 0 && (
+                  <span className="text-[10px] font-medium text-slate-400">
+                    Last Pur: ৳{Number(editing.last_purchase_cost).toFixed(2)}
+                  </span>
+                )}
+              </label>
+              <input
+                type="number"
+                step="0.01"
+                disabled={Boolean(editing.has_history)}
+                value={editing.cost_wac ?? 0}
+                onChange={(e) => setEditing({ ...editing, cost_wac: Number(e.target.value) })}
+                className={
+                  editing.has_history
+                    ? 'w-full px-3 py-2 rounded-xl bg-slate-100 border border-[#eceef5] text-sm text-slate-500 font-semibold cursor-not-allowed'
+                    : inputCls
+                }
+              />
+              {editing.has_history && (
+                <p className="text-[10px] text-slate-400 mt-1">
+                  Auto-calculated from Purchase Memos (FIFO). Edit the Purchase Memo to change cost.
+                </p>
+              )}
             </div>
             <div>
-              <label className="block text-[11px] font-semibold text-slate-500 mb-1">Sale Price (৳)</label>
-              <input type="number" step="0.01" value={editing.sale_price} onChange={(e) => setEditing({ ...editing, sale_price: Number(e.target.value) })} className={inputCls} />
+              {(() => {
+                const c = Number(editing.cost_wac ?? 0);
+                const sp = Number(editing.sale_price ?? 0);
+                const profit = sp - c;
+                const mPct = sp > 0 && c > 0 ? (profit / sp) * 100 : null;
+                return (
+                  <>
+                    <label className="flex items-center justify-between text-[11px] font-semibold text-slate-500 mb-1">
+                      <span>Sale Price (৳)</span>
+                      {c > 0 && sp > 0 && (
+                        <span
+                          className={`text-[10px] font-bold px-1.5 py-0.2 rounded ${
+                            profit <= 0
+                              ? 'bg-rose-50 text-rose-600'
+                              : (mPct ?? 0) < 10
+                              ? 'bg-amber-50 text-amber-700'
+                              : 'bg-emerald-50 text-emerald-700'
+                          }`}
+                        >
+                          {profit <= 0 ? 'Below Cost!' : `+৳${profit.toFixed(0)} (${mPct?.toFixed(1)}%)`}
+                        </span>
+                      )}
+                    </label>
+                    <input
+                      type="number"
+                      step="0.01"
+                      min="0"
+                      value={editing.sale_price}
+                      onChange={(e) => setEditing({ ...editing, sale_price: Number(e.target.value) })}
+                      className={inputCls}
+                    />
+                    {c > 0 && (
+                      <div className="flex items-center gap-1 mt-1">
+                        {[10, 15, 20].map((pct) => (
+                          <button
+                            key={pct}
+                            type="button"
+                            onClick={() => setEditing({ ...editing, sale_price: Math.round(c * (1 + pct / 100) * 100) / 100 })}
+                            className="px-1.5 py-0.5 rounded bg-indigo-50 hover:bg-indigo-100 text-indigo-600 text-[10px] font-semibold"
+                          >
+                            +{pct}%
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </>
+                );
+              })()}
             </div>
             <div>
               <label className="block text-[11px] font-semibold text-slate-500 mb-1">SKU / Code</label>
@@ -1238,7 +1528,7 @@ export default function ProductsPage() {
               </tr>
             </thead>
             <tbody className="divide-y divide-[#f5f6fa] tabular-nums">
-              {filtered.slice((page - 1) * perPage, page * perPage).map((v, idx) => {
+              {filtered.slice((safePage - 1) * perPage, safePage * perPage).map((v, idx) => {
                 const isArchived = v.is_active === 0;
                 const canHardDelete = !v.has_history && Math.abs(v.stock_qty) < 1e-4;
                 const canArchive = !isArchived && Boolean(v.has_history) && Math.abs(v.stock_qty) < 1e-4;
@@ -1255,7 +1545,7 @@ export default function ProductsPage() {
                   : { label: 'In Stock', cls: 'bg-emerald-50 text-emerald-600' };
                 return (
                   <tr key={v.id} className={`hover:bg-[#f8f9fc] transition-colors ${isArchived ? 'opacity-75' : ''}`}>
-                    <td className="px-5 py-3 text-slate-400 text-xs">{(page - 1) * perPage + idx + 1}</td>
+                    <td className="px-5 py-3 text-slate-400 text-xs">{(safePage - 1) * perPage + idx + 1}</td>
                     <td className="px-3 py-3">
                       <div className="font-semibold text-slate-800">
                         {v.product_en}{v.variant_en && v.variant_en !== 'Standard' ? ` — ${v.variant_en}` : ''}
@@ -1276,9 +1566,26 @@ export default function ProductsPage() {
                       </td>
                     )}
                     <td className="px-3 py-3 text-right">
-                      <div className={`font-semibold ${v.sale_price <= 0 ? 'text-rose-600' : 'text-slate-800'}`}>
-                        ৳ {v.sale_price.toFixed(2)}
-                      </div>
+                      {isAdmin && !isArchived ? (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setQuickPriceTarget(v);
+                            setQuickPriceVal(String(v.sale_price));
+                          }}
+                          title="Click to quick-edit Sale Price"
+                          className={`group inline-flex items-center gap-1 font-semibold hover:text-indigo-600 transition ${
+                            v.sale_price <= 0 ? 'text-rose-600' : 'text-slate-800'
+                          }`}
+                        >
+                          <span>৳ {v.sale_price.toFixed(2)}</span>
+                          <Edit2 className="w-3 h-3 opacity-0 group-hover:opacity-70 text-indigo-500 transition" />
+                        </button>
+                      ) : (
+                        <div className={`font-semibold ${v.sale_price <= 0 ? 'text-rose-600' : 'text-slate-800'}`}>
+                          ৳ {v.sale_price.toFixed(2)}
+                        </div>
+                      )}
                       {showFinancials && (
                         <div className="mt-0.5">
                           {v.sale_price <= 0 ? (
@@ -1404,30 +1711,30 @@ export default function ProductsPage() {
               }}
               className="px-2 py-1 rounded-lg bg-[#f8f9fc] border border-[#eceef5] text-xs font-medium text-slate-700"
             >
-              <option value={15}>15</option>
+              <option value={10}>10</option>
               <option value={25}>25</option>
               <option value={50}>50</option>
             </select>
             <span>
-              Showing {filtered.length === 0 ? 0 : (page - 1) * perPage + 1}–{Math.min(page * perPage, filtered.length)} of {filtered.length}
+              Showing {filtered.length === 0 ? 0 : (safePage - 1) * perPage + 1}–{Math.min(safePage * perPage, filtered.length)} of {filtered.length}
             </span>
           </div>
           <div className="flex items-center gap-1.5">
             <button
               type="button"
-              disabled={page <= 1}
-              onClick={() => setPage((p) => p - 1)}
+              disabled={safePage <= 1}
+              onClick={() => setPage(Math.max(1, safePage - 1))}
               className="px-2.5 py-1 rounded-lg border border-[#eceef5] bg-white disabled:opacity-40 hover:bg-[#f8f9fc] font-semibold"
             >
               Prev
             </button>
             <span className="px-2 font-semibold text-slate-700 tabular-nums">
-              {page} / {Math.max(1, Math.ceil(filtered.length / perPage))}
+              {safePage} / {totalPages}
             </span>
             <button
               type="button"
-              disabled={page >= Math.ceil(filtered.length / perPage)}
-              onClick={() => setPage((p) => p + 1)}
+              disabled={safePage >= totalPages}
+              onClick={() => setPage(Math.min(totalPages, safePage + 1))}
               className="px-2.5 py-1 rounded-lg border border-[#eceef5] bg-white disabled:opacity-40 hover:bg-[#f8f9fc] font-semibold"
             >
               Next
@@ -1436,11 +1743,16 @@ export default function ProductsPage() {
         </div>
       </div>
 
-      {/* Dedicated Stock Adjustment Modal (Admin Only) */}
+      {/* Dedicated Stock Adjustment Modal (Admin Only — with Coil+Goj & Opening Cost support) */}
       {adjusting && (() => {
         const curQty = Number(adjusting.stock_qty || 0);
-        const targetQty = Number(adjForm.new_stock_qty);
-        const valid = adjForm.new_stock_qty.trim() !== '' && Number.isFinite(targetQty);
+        const isCable = isCoilUnit(adjusting.unit);
+        const targetQty = isCable
+          ? Math.round((Number(adjForm.coils || 0) + Number(adjForm.goj || 0) / (gojPerCoil || 108)) * 1e6) / 1e6
+          : Number(adjForm.new_stock_qty);
+        const valid = isCable
+          ? Number.isFinite(Number(adjForm.coils)) && Number.isFinite(Number(adjForm.goj))
+          : adjForm.new_stock_qty.trim() !== '' && Number.isFinite(targetQty);
         const delta = valid ? Math.round((targetQty - curQty) * 1e6) / 1e6 : 0;
         return (
           <div className="fixed inset-0 bg-slate-900/35 backdrop-blur-[2px] z-50 flex items-center justify-center p-4">
@@ -1472,9 +1784,7 @@ export default function ProductsPage() {
                   <div className={`text-base font-extrabold mt-0.5 ${curQty < 0 ? 'text-rose-600' : 'text-slate-900'}`}>
                     {formatStockQty(curQty, adjusting.unit, gojPerCoil)}
                   </div>
-                  {isCoilUnit(adjusting.unit) && (
-                    <div className="text-[10px] text-slate-400">{curQty.toFixed(4)} Coil</div>
-                  )}
+                  {isCable && <div className="text-[10px] text-slate-400">{curQty.toFixed(4)} Coil</div>}
                 </div>
                 <div className="text-right">
                   <div className="text-[11px] font-medium text-slate-400">Difference (Δ)</div>
@@ -1489,35 +1799,89 @@ export default function ProductsPage() {
                   >
                     {!valid || Math.abs(delta) < 1e-6
                       ? '0'
-                      : `${delta > 0 ? '+' : ''}${delta} ${adjusting.unit}`}
+                      : `${delta > 0 ? '+' : '−'}${formatStockQty(Math.abs(delta), adjusting.unit, gojPerCoil)}`}
                   </div>
                 </div>
               </div>
 
-              <div className="grid grid-cols-2 gap-3">
+              {isCable ? (
+                <div className="grid grid-cols-3 gap-2.5">
+                  <div>
+                    <label className="block text-[11px] font-semibold text-slate-500 mb-1">New Coils *</label>
+                    <input
+                      type="number"
+                      step="1"
+                      required
+                      value={adjForm.coils}
+                      onChange={(e) => setAdjForm({ ...adjForm, coils: e.target.value })}
+                      className={inputCls}
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-semibold text-slate-500 mb-1">+ Goj (/{gojPerCoil})</label>
+                    <input
+                      type="number"
+                      step="0.5"
+                      value={adjForm.goj}
+                      onChange={(e) => setAdjForm({ ...adjForm, goj: e.target.value })}
+                      className={inputCls}
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-semibold text-slate-500 mb-1">Date</label>
+                    <input
+                      type="date"
+                      value={adjForm.date}
+                      onChange={(e) => setAdjForm({ ...adjForm, date: e.target.value })}
+                      className={inputCls}
+                    />
+                  </div>
+                </div>
+              ) : (
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-[11px] font-semibold text-slate-500 mb-1">
+                      New Stock Qty ({adjusting.unit}) *
+                    </label>
+                    <input
+                      type="number"
+                      step="any"
+                      required
+                      value={adjForm.new_stock_qty}
+                      onChange={(e) => setAdjForm({ ...adjForm, new_stock_qty: e.target.value })}
+                      className={inputCls}
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-semibold text-slate-500 mb-1">Date</label>
+                    <input
+                      type="date"
+                      value={adjForm.date}
+                      onChange={(e) => setAdjForm({ ...adjForm, date: e.target.value })}
+                      className={inputCls}
+                    />
+                  </div>
+                </div>
+              )}
+
+              {delta > 1e-6 && (
                 <div>
                   <label className="block text-[11px] font-semibold text-slate-500 mb-1">
-                    New Stock Qty ({adjusting.unit}) *
+                    Unit Cost for Added Stock (৳ / {adjusting.unit})
                   </label>
                   <input
                     type="number"
-                    step="any"
-                    required
-                    value={adjForm.new_stock_qty}
-                    onChange={(e) => setAdjForm({ ...adjForm, new_stock_qty: e.target.value })}
+                    step="0.01"
+                    min="0"
+                    value={adjForm.unit_cost}
+                    onChange={(e) => setAdjForm({ ...adjForm, unit_cost: e.target.value })}
                     className={inputCls}
                   />
+                  <p className="text-[10px] text-slate-400 mt-0.5">
+                    Used to value this added stock in FIFO &amp; Balance Sheet (defaults to current WAC).
+                  </p>
                 </div>
-                <div>
-                  <label className="block text-[11px] font-semibold text-slate-500 mb-1">Date</label>
-                  <input
-                    type="date"
-                    value={adjForm.date}
-                    onChange={(e) => setAdjForm({ ...adjForm, date: e.target.value })}
-                    className={inputCls}
-                  />
-                </div>
-              </div>
+              )}
 
               <div>
                 <label className="block text-[11px] font-semibold text-slate-500 mb-1">Reason *</label>
@@ -1604,43 +1968,63 @@ export default function ProductsPage() {
               </div>
             </div>
 
-            {/* 3 Clean Pill Tabs */}
+            {/* 5 Clean Pill Tabs */}
             <div className="inline-flex flex-wrap rounded-xl bg-[#f5f6fa] p-1 gap-1 self-start">
               <button
                 type="button"
                 onClick={() => setHistoryTab('moves')}
-                className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold transition ${
+                className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition ${
                   historyTab === 'moves' ? 'bg-white text-indigo-600 shadow-xs' : 'text-slate-500 hover:text-slate-800'
                 }`}
               >
                 All Movements ({moves.length})
               </button>
+              <button
+                type="button"
+                onClick={() => setHistoryTab('adjusts')}
+                className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition ${
+                  historyTab === 'adjusts' ? 'bg-white text-amber-600 shadow-xs' : 'text-slate-500 hover:text-slate-800'
+                }`}
+              >
+                Adjustments ({moves.filter((m) => m.type === 'adjust').length})
+              </button>
               {!hideCost && (
                 <button
                   type="button"
                   onClick={() => setHistoryTab('purchases')}
-                  className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold transition ${
+                  className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition ${
                     historyTab === 'purchases' ? 'bg-white text-emerald-600 shadow-xs' : 'text-slate-500 hover:text-slate-800'
                   }`}
                 >
-                  Purchase History ({historyPurchases.length})
+                  Purchases ({historyPurchases.length})
                 </button>
               )}
               <button
                 type="button"
                 onClick={() => setHistoryTab('sales')}
-                className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold transition ${
+                className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition ${
                   historyTab === 'sales' ? 'bg-white text-indigo-600 shadow-xs' : 'text-slate-500 hover:text-slate-800'
                 }`}
               >
-                Sales History ({historySales.length})
+                Sales ({historySales.length})
               </button>
+              {isAdmin && (
+                <button
+                  type="button"
+                  onClick={() => setHistoryTab('prices')}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition ${
+                    historyTab === 'prices' ? 'bg-white text-violet-600 shadow-xs' : 'text-slate-500 hover:text-slate-800'
+                  }`}
+                >
+                  Price Log ({historyPrices.length})
+                </button>
+              )}
             </div>
 
             <div className="overflow-y-auto flex-1 border border-[#eef0f6] rounded-xl">
               {historyLoading ? (
                 <div className="p-10 text-center text-xs text-slate-400">Loading product history...</div>
-              ) : historyTab === 'moves' ? (
+              ) : historyTab === 'moves' || historyTab === 'adjusts' ? (
                 <table className="w-full text-xs text-left">
                   <thead className="bg-[#f8f9fc] border-b border-[#f1f3f9] text-[11px] font-semibold text-slate-400 uppercase sticky top-0">
                     <tr>
@@ -1655,7 +2039,7 @@ export default function ProductsPage() {
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-[#f5f6fa] tabular-nums">
-                    {moves.map((m) => {
+                    {(historyTab === 'adjusts' ? moves.filter((m) => m.type === 'adjust') : moves).map((m) => {
                       const qtyVal = m.display_qty_delta !== undefined ? m.display_qty_delta : m.qty_delta;
                       const unitLbl = m.display_unit ? ` ${m.display_unit}` : '';
                       const costVal = m.display_unit_cost !== undefined ? m.display_unit_cost : m.unit_cost;
@@ -1708,7 +2092,16 @@ export default function ProductsPage() {
                               {m.type === 'adjust' ? (
                                 <button
                                   type="button"
-                                  onClick={() => handleReverseAdjust(m)}
+                                  onClick={() => {
+                                    setReverseTarget({
+                                      id: m.id,
+                                      date: m.date,
+                                      productLabel: historyFor.product_en,
+                                      qtyLabel: `${qtyVal >= 0 ? `+${qtyVal}` : qtyVal}${unitLbl}`,
+                                      note: m.note || '—',
+                                    });
+                                    setReverseConfirm('');
+                                  }}
                                   title="Reverse / Delete this manual stock adjustment"
                                   className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-600 text-[11px] font-semibold transition"
                                 >
@@ -1722,10 +2115,51 @@ export default function ProductsPage() {
                         </tr>
                       );
                     })}
-                    {moves.length === 0 && (
+                    {(historyTab === 'adjusts' ? moves.filter((m) => m.type === 'adjust') : moves).length === 0 && (
                       <tr>
                         <td colSpan={isAdmin ? 8 : 6} className="px-3 py-8 text-center text-slate-400">
-                          No stock movements yet.
+                          {historyTab === 'adjusts' ? 'No manual stock adjustments for this product.' : 'No stock movements yet.'}
+                        </td>
+                      </tr>
+                    )}
+                  </tbody>
+                </table>
+              ) : historyTab === 'prices' ? (
+                <table className="w-full text-xs text-left">
+                  <thead className="bg-[#f8f9fc] border-b border-[#f1f3f9] text-[11px] font-semibold text-slate-400 uppercase sticky top-0">
+                    <tr>
+                      <th className="px-3 py-2.5">Date &amp; Time</th>
+                      <th className="px-3 py-2.5 text-right">Old Sale Price</th>
+                      <th className="px-3 py-2.5 text-right">New Sale Price</th>
+                      <th className="px-3 py-2.5 text-right">Change</th>
+                      <th className="px-3 py-2.5">Source</th>
+                      <th className="px-3 py-2.5">Changed By</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[#f5f6fa] tabular-nums">
+                    {historyPrices.map((pc) => {
+                      const diff = pc.new_sale_price - pc.old_sale_price;
+                      return (
+                        <tr key={pc.id} className="hover:bg-[#f8f9fc]">
+                          <td className="px-3 py-2 text-slate-500 whitespace-nowrap">{pc.created_at}</td>
+                          <td className="px-3 py-2 text-right text-slate-500">৳ {pc.old_sale_price.toFixed(2)}</td>
+                          <td className="px-3 py-2 text-right font-bold text-slate-900">৳ {pc.new_sale_price.toFixed(2)}</td>
+                          <td className={`px-3 py-2 text-right font-bold ${diff >= 0 ? 'text-emerald-600' : 'text-rose-600'}`}>
+                            {diff >= 0 ? `+৳${diff.toFixed(2)}` : `-৳${Math.abs(diff).toFixed(2)}`}
+                          </td>
+                          <td className="px-3 py-2">
+                            <span className="px-2 py-0.5 rounded-md bg-violet-50 text-violet-700 text-[10px] font-semibold">
+                              {pc.source === 'quick_edit' ? 'Quick Edit' : 'Edit Product'}
+                            </span>
+                          </td>
+                          <td className="px-3 py-2 text-slate-600 font-medium">{pc.user_name}</td>
+                        </tr>
+                      );
+                    })}
+                    {historyPrices.length === 0 && (
+                      <tr>
+                        <td colSpan={6} className="px-3 py-8 text-center text-slate-400">
+                          No Sale Price changes recorded yet.
                         </td>
                       </tr>
                     )}
@@ -1828,6 +2262,304 @@ export default function ProductsPage() {
           </div>
         </div>
       )}
+
+      {/* 1-Click Quick Sale Price Edit Modal (Admin) */}
+      {quickPriceTarget && (() => {
+        const c = Number(quickPriceTarget.cost_wac ?? 0);
+        const sp = Number(quickPriceVal || 0);
+        const profit = sp - c;
+        const mPct = sp > 0 && c > 0 ? (profit / sp) * 100 : null;
+        return (
+          <div className="fixed inset-0 bg-slate-900/35 backdrop-blur-[2px] z-50 flex items-center justify-center p-4" onClick={() => !quickPriceSaving && setQuickPriceTarget(null)}>
+            <form
+              onSubmit={handleQuickPriceSave}
+              onClick={(e) => e.stopPropagation()}
+              className="w-full max-w-sm bg-white rounded-2xl border border-[#eef0f6] shadow-2xl p-5 space-y-4"
+            >
+              <div className="flex items-start justify-between border-b border-[#f1f3f9] pb-3">
+                <div>
+                  <h3 className="text-sm font-bold text-slate-900">Quick Update Sale Price</h3>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    {quickPriceTarget.product_en}
+                    {quickPriceTarget.variant_en !== 'Standard' ? ` — ${quickPriceTarget.variant_en}` : ''}
+                  </p>
+                </div>
+                <button type="button" disabled={quickPriceSaving} onClick={() => setQuickPriceTarget(null)} className="p-1 rounded-lg text-slate-400 hover:bg-slate-100">
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="flex items-center justify-between bg-[#f8f9fc] border border-[#eceef5] rounded-xl px-3.5 py-2.5 text-xs tabular-nums">
+                <div>
+                  <div className="text-[10.5px] text-slate-400">Purchase Cost (WAC)</div>
+                  <div className="font-bold text-slate-800">৳ {c.toFixed(2)}</div>
+                </div>
+                <div className="text-right">
+                  <div className="text-[10.5px] text-slate-400">Live Profit / Margin</div>
+                  <div className={`font-bold ${c > 0 && profit <= 0 ? 'text-rose-600' : 'text-emerald-600'}`}>
+                    {c > 0 ? `${profit >= 0 ? '+' : ''}৳${profit.toFixed(2)} (${mPct !== null ? `${mPct.toFixed(1)}%` : '—'})` : '—'}
+                  </div>
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-semibold text-slate-500 mb-1">New Sale Price (৳) *</label>
+                <input
+                  type="number"
+                  step="0.01"
+                  min="0"
+                  required
+                  autoFocus
+                  value={quickPriceVal}
+                  onChange={(e) => setQuickPriceVal(e.target.value)}
+                  className={inputCls}
+                />
+                {c > 0 && (
+                  <div className="flex items-center gap-1.5 mt-2">
+                    <span className="text-[10.5px] text-slate-400">Quick markup:</span>
+                    {[10, 15, 20, 25].map((pct) => (
+                      <button
+                        key={pct}
+                        type="button"
+                        onClick={() => setQuickPriceVal(String(Math.round(c * (1 + pct / 100) * 100) / 100))}
+                        className="px-2 py-0.5 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-[11px] font-semibold"
+                      >
+                        +{pct}%
+                      </button>
+                    ))}
+                  </div>
+                )}
+                {c > 0 && sp > 0 && sp <= c && (
+                  <div className="mt-2 px-2.5 py-1.5 rounded-lg bg-rose-50 border border-rose-200 text-[11px] font-semibold text-rose-700">
+                    Warning: Sale price is at or below Purchase Cost (৳{c.toFixed(2)})!
+                  </div>
+                )}
+              </div>
+
+              <div className="flex justify-end gap-2 pt-2 border-t border-[#f1f3f9]">
+                <button type="button" disabled={quickPriceSaving} onClick={() => setQuickPriceTarget(null)} className="px-3.5 py-2 rounded-xl text-xs font-semibold text-slate-500 hover:bg-slate-100">
+                  Cancel
+                </button>
+                <button type="submit" disabled={quickPriceSaving} className="px-4 py-2 rounded-xl bg-indigo-500 hover:bg-indigo-600 disabled:opacity-50 text-white text-xs font-bold shadow-sm shadow-indigo-500/20">
+                  {quickPriceSaving ? 'Saving...' : 'Save Price'}
+                </button>
+              </div>
+            </form>
+          </div>
+        );
+      })()}
+
+      {/* Shop-Wide Stock Adjustment History Modal (Admin) */}
+      {showShopAdj && (
+        <div className="fixed inset-0 bg-slate-900/35 backdrop-blur-[2px] z-50 flex items-center justify-center p-4" onClick={() => setShowShopAdj(false)}>
+          <div className="w-full max-w-4xl bg-white rounded-2xl border border-[#eef0f6] shadow-2xl p-6 space-y-4 max-h-[88vh] flex flex-col" onClick={(e) => e.stopPropagation()}>
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#f1f3f9] pb-3">
+              <div>
+                <h3 className="text-base font-bold text-slate-900 flex items-center gap-2">
+                  <SlidersHorizontal className="w-4 h-4 text-amber-500" />
+                  <span>Shop-Wide Stock Adjustment History ({filteredShopAdj.length})</span>
+                </h3>
+                <p className="text-xs text-slate-400 mt-0.5">Every manual stock adjustment across all products with value impact &amp; safe reversal</p>
+              </div>
+              <button type="button" onClick={() => setShowShopAdj(false)} className="p-1 rounded-lg text-slate-400 hover:bg-slate-100">
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="relative flex-1 min-w-[180px]">
+                <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  placeholder="Search product, brand, note..."
+                  value={shopAdjSearch}
+                  onChange={(e) => { setShopAdjSearch(e.target.value); setShopAdjPage(1); }}
+                  className="w-full pl-8 pr-3 py-1.5 rounded-xl bg-[#f8f9fc] border border-[#eceef5] text-xs"
+                />
+              </div>
+              <select
+                value={shopAdjReason}
+                onChange={(e) => { setShopAdjReason(e.target.value); setShopAdjPage(1); }}
+                className="px-3 py-1.5 rounded-xl bg-[#f8f9fc] border border-[#eceef5] text-xs text-slate-700"
+              >
+                <option value="">All Reasons</option>
+                {ADJUST_REASONS.map((r) => (
+                  <option key={r} value={r}>{r}</option>
+                ))}
+              </select>
+              {(shopAdjSearch || shopAdjReason) && (
+                <button
+                  type="button"
+                  onClick={() => { setShopAdjSearch(''); setShopAdjReason(''); setShopAdjPage(1); }}
+                  className="px-2.5 py-1.5 rounded-xl border border-[#eceef5] text-xs font-semibold text-slate-500 hover:bg-slate-50"
+                >
+                  Reset
+                </button>
+              )}
+            </div>
+
+            <div className="overflow-y-auto flex-1 border border-[#eef0f6] rounded-xl">
+              {shopAdjLoading ? (
+                <div className="p-10 text-center text-xs text-slate-400">Loading adjustments...</div>
+              ) : (
+                <table className="w-full text-xs text-left">
+                  <thead className="bg-[#f8f9fc] border-b border-[#f1f3f9] text-[11px] font-semibold text-slate-400 uppercase sticky top-0">
+                    <tr>
+                      <th className="px-3 py-2.5">Date</th>
+                      <th className="px-3 py-2.5">Product</th>
+                      <th className="px-3 py-2.5 text-right">Δ Qty</th>
+                      <th className="px-3 py-2.5 text-right">Value Impact</th>
+                      <th className="px-3 py-2.5">Reason &amp; Note</th>
+                      <th className="px-3 py-2.5 text-right">Action</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[#f5f6fa] tabular-nums">
+                    {filteredShopAdj.slice((safeShopAdjPage - 1) * 10, safeShopAdjPage * 10).map((a) => {
+                      const prodLbl = `${a.product_en}${a.variant_en !== 'Standard' ? ` — ${a.variant_en}` : ''}`;
+                      const qtyLbl = `${a.qty_delta >= 0 ? '+' : '−'}${formatStockQty(Math.abs(a.qty_delta), a.unit, gojPerCoil)}`;
+                      return (
+                        <tr key={a.id} className="hover:bg-[#f8f9fc]">
+                          <td className="px-3 py-2.5 text-slate-500 whitespace-nowrap">{String(a.date || '').slice(0, 10)}</td>
+                          <td className="px-3 py-2.5">
+                            <div className="font-semibold text-slate-800">{prodLbl}</div>
+                            {a.brand_en && <div className="text-[10.5px] text-slate-400">{a.brand_en}</div>}
+                          </td>
+                          <td className={`px-3 py-2.5 text-right font-bold whitespace-nowrap ${a.qty_delta >= 0 ? 'text-emerald-600' : 'text-rose-600'}`}>
+                            {qtyLbl}
+                          </td>
+                          <td className={`px-3 py-2.5 text-right font-semibold whitespace-nowrap ${a.value_impact >= 0 ? 'text-slate-700' : 'text-rose-600'}`}>
+                            {showFinancials ? `${a.value_impact >= 0 ? '+' : '-'}৳ ${Math.abs(a.value_impact).toFixed(2)}` : '••••'}
+                          </td>
+                          <td className="px-3 py-2.5 text-slate-600 max-w-[260px]" title={a.note || ''}>
+                            {a.note || '—'}
+                          </td>
+                          <td className="px-3 py-2.5 text-right whitespace-nowrap">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setReverseTarget({
+                                  id: a.id,
+                                  date: String(a.date || '').slice(0, 10),
+                                  productLabel: prodLbl,
+                                  qtyLabel: qtyLbl,
+                                  note: a.note || '—',
+                                  fromShopModal: true,
+                                });
+                                setReverseConfirm('');
+                              }}
+                              className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-600 text-[11px] font-semibold transition"
+                            >
+                              <Trash2 className="w-3 h-3" /> Reverse
+                            </button>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                    {filteredShopAdj.length === 0 && (
+                      <tr>
+                        <td colSpan={6} className="px-3 py-10 text-center text-slate-400">
+                          No manual stock adjustments found.
+                        </td>
+                      </tr>
+                    )}
+                  </tbody>
+                </table>
+              )}
+            </div>
+
+            {filteredShopAdj.length > 10 && (
+              <div className="flex items-center justify-between text-xs text-slate-500 pt-1">
+                <span>
+                  Showing {(safeShopAdjPage - 1) * 10 + 1}–{Math.min(safeShopAdjPage * 10, filteredShopAdj.length)} of {filteredShopAdj.length}
+                </span>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={safeShopAdjPage <= 1}
+                    onClick={() => setShopAdjPage(Math.max(1, safeShopAdjPage - 1))}
+                    className="px-2.5 py-1 rounded-lg border border-[#eceef5] disabled:opacity-40"
+                  >
+                    Prev
+                  </button>
+                  <span className="px-2 font-semibold text-slate-700">{safeShopAdjPage} / {shopAdjTotalPages}</span>
+                  <button
+                    type="button"
+                    disabled={safeShopAdjPage >= shopAdjTotalPages}
+                    onClick={() => setShopAdjPage(Math.min(shopAdjTotalPages, safeShopAdjPage + 1))}
+                    className="px-2.5 py-1 rounded-lg border border-[#eceef5] disabled:opacity-40"
+                  >
+                    Next
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Enterprise-Safe Reverse Stock Adjustment Modal (with past-date CONFIRM guard) */}
+      {reverseTarget && (() => {
+        const isPastDate = String(reverseTarget.date || '').slice(0, 10) < new Date().toISOString().slice(0, 10);
+        const canConfirm = !isPastDate || reverseConfirm.trim().toUpperCase() === 'CONFIRM';
+        return (
+          <div className="fixed inset-0 bg-slate-900/45 z-[60] flex items-center justify-center p-4">
+            <div className="w-full max-w-md bg-white rounded-2xl border border-[#eef0f6] shadow-2xl p-5 space-y-4">
+              <div className="flex items-start justify-between border-b border-[#f1f3f9] pb-3">
+                <div>
+                  <h3 className="text-base font-extrabold text-slate-900">Reverse Stock Adjustment?</h3>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    {reverseTarget.productLabel} · <b>{reverseTarget.qtyLabel}</b> ({reverseTarget.date})
+                  </p>
+                </div>
+                <button type="button" disabled={reverseBusy} onClick={() => setReverseTarget(null)} className="p-1 rounded-lg text-slate-400 hover:bg-slate-100 disabled:opacity-40">
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="rounded-xl bg-rose-50 border border-rose-200 p-3 text-xs text-rose-800 space-y-1">
+                <div className="font-bold">Note: {reverseTarget.note}</div>
+                <div className="text-[11px]">
+                  This deletes the manual adjustment row and replays FIFO stock batches. Real Purchase &amp; Sale memos are never touched.
+                </div>
+              </div>
+
+              {isPastDate && (
+                <div>
+                  <label className="block text-[11px] font-semibold text-rose-600 mb-1">
+                    Past-date adjustment — type <b>CONFIRM</b> to unlock
+                  </label>
+                  <input
+                    type="text"
+                    placeholder="Type CONFIRM"
+                    value={reverseConfirm}
+                    onChange={(e) => setReverseConfirm(e.target.value)}
+                    className={inputCls}
+                  />
+                </div>
+              )}
+
+              <div className="flex justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  disabled={reverseBusy}
+                  onClick={() => setReverseTarget(null)}
+                  className="px-4 py-2 rounded-xl border border-[#eceef5] text-xs font-semibold text-slate-600 hover:bg-slate-50 disabled:opacity-40"
+                >
+                  Keep Adjustment
+                </button>
+                <button
+                  type="button"
+                  disabled={!canConfirm || reverseBusy}
+                  onClick={handleConfirmReverseAdjust}
+                  className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 disabled:bg-slate-300 disabled:cursor-not-allowed text-white text-xs font-bold transition"
+                >
+                  {reverseBusy ? 'Reversing...' : 'Yes, Reverse Adjustment'}
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
 
       {/* Manage Companies & Categories Modal */}
       {showManageModal && (
