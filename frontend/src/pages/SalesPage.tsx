@@ -6,7 +6,7 @@ import { useAuth } from '../AuthContext';
 import ProductSearchSelect from '../components/ProductSearchSelect';
 import PartySearchSelect from '../components/PartySearchSelect';
 import ReferrerSearchSelect, { type SearchableReferrer } from '../components/ReferrerSearchSelect';
-import { formatCoilStock, isCoilUnit } from '../lib/units';
+import { formatCoilStock, formatStockQty, isCoilUnit } from '../lib/units';
 import NumInput from '../components/NumInput';
 
 interface VariantOption {
@@ -154,7 +154,9 @@ export default function SalesPage() {
   const [savedMsg, setSavedMsg] = useState('');
   const [marginPct, setMarginPct] = useState(10);
   const [gojPerCoil, setGojPerCoil] = useState(108);
+  const [preventNegativeStock, setPreventNegativeStock] = useState(true);
   const [editingId, setEditingId] = useState<number | null>(null);
+  const [editOrigQtyByVariant, setEditOrigQtyByVariant] = useState<Record<number, number>>({});
   const initialSalesTab = searchParams.get('tab');
   const [salesTab, setSalesTab] = useState<'memo' | 'counter' | 'drafts'>(
     initialSalesTab === 'counter' || initialSalesTab === 'drafts' ? initialSalesTab : 'memo'
@@ -245,6 +247,7 @@ export default function SalesPage() {
     api<{ settings: Record<string, string> }>('/api/settings').then((r) => {
       if (r.settings.default_margin_pct) setMarginPct(Number(r.settings.default_margin_pct));
       if (r.settings.cable_goj_per_coil) setGojPerCoil(Number(r.settings.cable_goj_per_coil));
+      setPreventNegativeStock(r.settings.prevent_negative_stock !== '0');
     });
     loadDrafts();
     loadCounter(counterDate);
@@ -361,6 +364,40 @@ export default function SalesPage() {
     return s + (lineTotal - l.qty * cost);
   }, 0) - less;
 
+  // Real-time stock shortage evaluation across all lines (sums duplicate products + credits back qty when editing)
+  const requestedBaseByVariant: Record<number, number> = {};
+  for (const l of lines) {
+    if (!l.variant_id || l.qty <= 0) continue;
+    const vid = Number(l.variant_id);
+    const v = variants.find((x) => x.id === vid);
+    const factor = isCoilUnit(v?.unit) ? getUnitFactor(l.sell_unit) : 1;
+    requestedBaseByVariant[vid] = (requestedBaseByVariant[vid] || 0) + l.qty / (factor || 1);
+  }
+  const stockShortages: Array<{
+    variant_id: number;
+    label: string;
+    unit: string;
+    requestedBase: number;
+    availBase: number;
+  }> = [];
+  for (const [vidStr, reqBase] of Object.entries(requestedBaseByVariant)) {
+    const vid = Number(vidStr);
+    const v = variants.find((x) => x.id === vid);
+    if (!v) continue;
+    const availBase = Number(v.stock_qty || 0) + (editingId ? (editOrigQtyByVariant[vid] || 0) : 0);
+    if (reqBase > availBase + 1e-4) {
+      stockShortages.push({
+        variant_id: vid,
+        label: `${v.product_en}${v.variant_en !== 'Standard' ? ` — ${v.variant_en}` : ''}`,
+        unit: v.unit || 'Pcs',
+        requestedBase: reqBase,
+        availBase,
+      });
+    }
+  }
+  const shortVariantSet = new Set(stockShortages.map((s) => s.variant_id));
+  const saveBlockedByStock = preventNegativeStock && stockShortages.length > 0;
+
   const handleAddCustomer = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newCust.name.trim()) return;
@@ -391,6 +428,7 @@ export default function SalesPage() {
 
   const clearAll = () => {
     setEditingId(null);
+    setEditOrigQtyByVariant({});
     setEditingDraftId(null);
     setEditingDraftNo('');
     setEditLinkedPayments([]);
@@ -446,7 +484,12 @@ export default function SalesPage() {
     if (res.goj_per_coil) setGojPerCoil(res.goj_per_coil);
     const activeGoj = res.goj_per_coil || gojPerCoil;
     const s = res.sale;
+    const origMap: Record<number, number> = {};
+    for (const it of res.items || []) {
+      origMap[it.variant_id] = (origMap[it.variant_id] || 0) + Number(it.qty || 0);
+    }
     setEditingId(s.id);
+    setEditOrigQtyByVariant(origMap);
     setEditingDraftId(null);
     setEditingDraftNo('');
     setSalesTab('memo');
@@ -494,6 +537,7 @@ export default function SalesPage() {
 
   const openDraftInForm = (d: SaleDraftRow) => {
     setEditingId(null);
+    setEditOrigQtyByVariant({});
     setEditLinkedPayments([]);
     setEditingDraftId(d.id);
     setEditingDraftNo(d.draft_no);
@@ -648,6 +692,7 @@ export default function SalesPage() {
     e.preventDefault();
     const valid = lines.filter((l) => l.variant_id && l.qty > 0);
     if (valid.length === 0) return;
+    if (saveBlockedByStock) return;
 
     const url = editingId ? `/api/sales/${editingId}` : '/api/sales';
     const method = editingId ? 'PUT' : 'POST';
@@ -822,9 +867,28 @@ export default function SalesPage() {
 
             {/* Ultra-Fast 1-Row Quick Add Form */}
             {(() => {
-              const selV = variants.find((v) => v.id === Number(qEntry.variant_id));
+              const openReservedByVariant: Record<number, number> = {};
+              for (const row of counterData?.open_items || []) {
+                const v = variants.find((x) => x.id === row.variant_id);
+                const f = isCoilUnit(v?.unit) ? getUnitFactor(row.sell_unit) : 1;
+                openReservedByVariant[row.variant_id] =
+                  (openReservedByVariant[row.variant_id] || 0) + Number(row.sell_qty || 0) / (f || 1);
+              }
+              const counterVariants = variants.map((v) => ({
+                ...v,
+                stock_qty: Number(v.stock_qty || 0) - (openReservedByVariant[v.id] || 0),
+              }));
+              const selV = counterVariants.find((v) => v.id === Number(qEntry.variant_id));
               const selIsCoil = isCoilUnit(selV?.unit);
+              const selFactor = selIsCoil ? getUnitFactor(qEntry.sell_unit) : 1;
+              const selReqBase = Number(qEntry.sell_qty || 0) / (selFactor || 1);
+              const counterOverStock =
+                preventNegativeStock &&
+                Boolean(selV) &&
+                Number(qEntry.sell_qty || 0) > 0 &&
+                selReqBase > Number(selV?.stock_qty ?? 0) + 1e-4;
               return (
+                <div className="space-y-2">
                 <form
                   onSubmit={handleAddCounterItem}
                   className="bg-slate-50 rounded-xl border border-slate-200 p-3.5 grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-end"
@@ -832,8 +896,10 @@ export default function SalesPage() {
                   <div className={selIsCoil ? 'sm:col-span-4' : 'sm:col-span-5'}>
                     <label className="block text-[11px] font-medium text-slate-500 mb-1">Product *</label>
                     <ProductSearchSelect
-                      variants={variants}
+                      variants={counterVariants}
                       value={qEntry.variant_id}
+                      showStock
+                      blockOutOfStock={preventNegativeStock}
                       gojPerCoil={gojPerCoil}
                       onChange={(vid) => {
                         const v = variants.find((x) => x.id === Number(vid));
@@ -882,7 +948,9 @@ export default function SalesPage() {
                       required
                       value={qEntry.sell_qty}
                       onChange={(e) => setQEntry((p) => ({ ...p, sell_qty: e.target.value }))}
-                      className="w-full px-2.5 py-2 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-right"
+                      className={`w-full px-2.5 py-2 rounded-lg border bg-white text-xs font-semibold text-right ${
+                        counterOverStock ? 'border-rose-400 text-rose-700 bg-rose-50/40' : 'border-slate-300'
+                      }`}
                     />
                   </div>
                   <div className="sm:col-span-2">
@@ -911,13 +979,23 @@ export default function SalesPage() {
                   <div className="sm:col-span-2">
                     <button
                       type="submit"
-                      disabled={counterAdding || !qEntry.variant_id}
+                      disabled={counterAdding || !qEntry.variant_id || counterOverStock}
                       className="w-full inline-flex items-center justify-center gap-1 px-3 py-2 rounded-xl bg-indigo-500 hover:bg-indigo-600 text-white text-xs font-semibold shadow-sm shadow-indigo-500/20 disabled:opacity-40"
                     >
                       <Plus className="w-3.5 h-3.5" /> {counterAdding ? 'Adding...' : 'Add Cash'}
                     </button>
                   </div>
                 </form>
+                {counterOverStock && selV && (
+                  <div className="px-3.5 py-2 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 text-xs font-semibold flex items-center gap-2">
+                    <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                    <span>
+                      Insufficient stock for {selV.product_en}: available after open counter entries is{' '}
+                      {formatStockQty(Math.max(0, selV.stock_qty), selV.unit, gojPerCoil)}.
+                    </span>
+                  </div>
+                )}
+                </div>
               );
             })()}
 
@@ -1467,9 +1545,11 @@ export default function SalesPage() {
                   const netUnit = l.unit_price * (1 - l.discount_pct / 100);
                   const marginPct = netUnit > 0 ? ((netUnit - cost) / netUnit) * 100 : 0;
                   const isLowMargin = showProfit && v && netUnit > 0 && marginPct < 10;
+                  const isRowShort = Boolean(v && l.qty > 0 && shortVariantSet.has(v.id));
+                  const rowAvailBase = v ? Number(v.stock_qty || 0) + (editingId ? (editOrigQtyByVariant[v.id] || 0) : 0) : 0;
 
                   return (
-                    <tr key={idx} className={isLowMargin ? 'bg-amber-50/70' : ''}>
+                    <tr key={idx} className={preventNegativeStock && isRowShort ? 'bg-rose-50/50' : isLowMargin ? 'bg-amber-50/70' : ''}>
                       <td className="py-2 text-slate-400">{idx + 1}</td>
                       <td className="py-2 pr-2">
                         <ProductSearchSelect
@@ -1479,6 +1559,8 @@ export default function SalesPage() {
                           placeholder="Search product..."
                           showStock
                           gojPerCoil={gojPerCoil}
+                          blockOutOfStock={preventNegativeStock && !editingDraftId}
+                          extraCreditByVariant={editingId ? editOrigQtyByVariant : undefined}
                         />
                         {showProfit && v && netUnit > 0 && (
                           <div className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[11px] font-medium mt-1 ${
@@ -1514,7 +1596,11 @@ export default function SalesPage() {
                             min={0}
                             value={l.qty}
                             onChange={(val) => updateLine(idx, { qty: val })}
-                            className="w-20 px-2 py-1.5 rounded-lg border border-slate-300 text-sm"
+                            className={`w-20 px-2 py-1.5 rounded-lg border text-sm ${
+                              preventNegativeStock && isRowShort
+                                ? 'border-rose-400 bg-rose-50/60 text-rose-700 font-bold'
+                                : 'border-slate-300'
+                            }`}
                           />
                           {isCoilUnit(v?.unit) && (
                             <select
@@ -1540,19 +1626,31 @@ export default function SalesPage() {
                       <td className="py-2 text-center text-xs">
                         {v ? (() => {
                           const reqBase = factor > 0 ? l.qty / factor : l.qty;
-                          const overStock = l.qty > 0 && reqBase > v.stock_qty + 0.0001;
+                          const otherBase = Math.max(0, (requestedBaseByVariant[v.id] || 0) - reqBase);
+                          const maxRowBase = Math.max(0, rowAvailBase - otherBase);
+                          const maxRowDisplay = Math.floor(maxRowBase * factor * 100) / 100;
+                          const overStock = l.qty > 0 && isRowShort;
                           const label = isCoilUnit(v.unit)
                             ? factor > 1
-                              ? `${+(v.stock_qty * factor).toFixed(1)} ${l.sell_unit === 'Meter' ? 'M' : 'G'}`
-                              : formatCoilStock(v.stock_qty, gojPerCoil)
-                            : v.stock_qty;
+                              ? `${+(rowAvailBase * factor).toFixed(1)} ${l.sell_unit === 'Meter' ? 'M' : 'G'}`
+                              : formatCoilStock(rowAvailBase, gojPerCoil)
+                            : rowAvailBase;
                           return (
-                            <div className="inline-flex flex-col items-center">
+                            <div className="inline-flex flex-col items-center gap-0.5">
                               <span className={overStock ? 'font-bold text-rose-600' : 'text-slate-500'}>{label}</span>
                               {overStock && (
-                                <span className="text-[9.5px] font-bold px-1.5 py-0.2 rounded bg-rose-50 text-rose-600 whitespace-nowrap">
-                                  Low!
+                                <span className="text-[9.5px] font-bold px-1.5 py-0.2 rounded bg-rose-100 text-rose-700 whitespace-nowrap">
+                                  Short!
                                 </span>
+                              )}
+                              {overStock && maxRowDisplay > 0 && (
+                                <button
+                                  type="button"
+                                  onClick={() => updateLine(idx, { qty: maxRowDisplay })}
+                                  className="text-[9.5px] font-bold px-1.5 py-0.5 rounded bg-indigo-50 hover:bg-indigo-100 text-indigo-700 whitespace-nowrap print:hidden"
+                                >
+                                  Set Max ({maxRowDisplay})
+                                </button>
                               )}
                             </div>
                           );
@@ -1844,10 +1942,31 @@ export default function SalesPage() {
                 />
               </div>
 
+              {saveBlockedByStock && (
+                <div className="rounded-xl bg-rose-50 border border-rose-200 p-3 space-y-1.5 text-xs text-rose-800 print:hidden">
+                  <div className="font-bold flex items-center gap-1.5 text-rose-700">
+                    <AlertTriangle className="w-4 h-4 shrink-0" />
+                    <span>Insufficient Stock — Cannot Save Final Memo</span>
+                  </div>
+                  <ul className="list-disc pl-4 space-y-0.5 text-[11px] tabular-nums">
+                    {stockShortages.map((s) => (
+                      <li key={s.variant_id}>
+                        <b>{s.label}</b>: need {formatStockQty(s.requestedBase, s.unit, gojPerCoil)}, available{' '}
+                        {formatStockQty(s.availBase, s.unit, gojPerCoil)}
+                      </li>
+                    ))}
+                  </ul>
+                  <div className="text-[10.5px] text-rose-600">
+                    Use <b>Set Max</b>, add a Purchase first, or click <b>Save as Draft (Quote)</b> below.
+                  </div>
+                </div>
+              )}
+
               <div className="space-y-2 pt-1 print:hidden">
                 <button
                   type="submit"
-                  className="w-full flex items-center justify-center gap-2 py-2.5 rounded-xl bg-indigo-500 hover:bg-indigo-600 text-white font-bold text-sm shadow-sm shadow-indigo-500/25 transition"
+                  disabled={saveBlockedByStock}
+                  className="w-full flex items-center justify-center gap-2 py-2.5 rounded-xl bg-indigo-500 hover:bg-indigo-600 disabled:bg-slate-300 disabled:cursor-not-allowed text-white font-bold text-sm shadow-sm shadow-indigo-500/25 transition"
                 >
                   <Save className="w-4 h-4" />
                   <span>{editingId ? 'Update Memo' : editingDraftId ? 'Convert & Save Final Memo' : 'Save Memo'}</span>

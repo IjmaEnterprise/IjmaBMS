@@ -20,6 +20,7 @@ import {
   type DraftLineItem,
 } from '../lib/salesDrafts';
 import { ensureReferrerTables } from '../lib/referrers';
+import { assertStockAvailable, StockShortageError } from '../lib/stockGuard';
 import type { AppVariables, Env } from '../types';
 
 const sales = new Hono<{ Bindings: Env; Variables: AppVariables }>();
@@ -180,6 +181,19 @@ sales.post('/', requireRole('admin', 'sales', 'accounts'), async (c) => {
       line_total: priced.line_total,
       sell_unit: priced.sell_unit,
     });
+  }
+
+  // Strict stock check BEFORE saving sale memo (prevents negative stock!)
+  try {
+    await assertStockAvailable(
+      c.env.DB,
+      resolvedLines.map((l) => ({ variant_id: l.variant_id, qty: l.qty }))
+    );
+  } catch (err) {
+    if (err instanceof StockShortageError) {
+      return c.json({ error: err.message, shortfalls: err.shortfalls }, 400);
+    }
+    throw err;
   }
 
   const lessCommission = Number(body.less_commission ?? 0);
@@ -603,6 +617,19 @@ sales.post('/cash-counter', requireRole('admin', 'sales', 'accounts'), async (c)
     variant.unit,
     gojPerCoil
   );
+
+  // Check stock including already-open walk-in Cash Counter entries for this product
+  try {
+    await assertStockAvailable(c.env.DB, [{ variant_id: variantId, qty: priced.base_qty }], {
+      includeOpenCounter: true,
+    });
+  } catch (err) {
+    if (err instanceof StockShortageError) {
+      return c.json({ error: err.message, shortfalls: err.shortfalls }, 400);
+    }
+    throw err;
+  }
+
   const label = `${variant.product_en}${variant.variant_en !== 'Standard' ? ` — ${variant.variant_en}` : ''}`;
   const loggedTime =
     (body.logged_time || '').trim() ||
@@ -724,6 +751,19 @@ sales.post('/cash-counter/close', requireRole('admin', 'sales', 'accounts'), asy
       line_total: priced.line_total,
       sell_unit: priced.sell_unit,
     });
+  }
+
+  // Final stock verification before closing the day into an official sale memo
+  try {
+    await assertStockAvailable(
+      c.env.DB,
+      resolvedLines.map((l) => ({ variant_id: l.variant_id, qty: l.qty }))
+    );
+  } catch (err) {
+    if (err instanceof StockShortageError) {
+      return c.json({ error: err.message, shortfalls: err.shortfalls }, 400);
+    }
+    throw err;
   }
 
   const netTotal = Number((subtotal - itemDiscount).toFixed(2));
@@ -943,26 +983,7 @@ sales.put('/:id', requireRole('admin', 'sales', 'accounts'), async (c) => {
     return c.json({ error: err instanceof Error ? err.message : 'Accounting period is locked' }, 400);
   }
 
-  // 1. Capture old variants and clear old lines/moves
-  const { results: oldItems } = await c.env.DB.prepare(
-    'SELECT variant_id, qty FROM sale_items WHERE sale_id = ?'
-  )
-    .bind(id)
-    .all<{ variant_id: number; qty: number }>();
-
-  await c.env.DB.prepare("DELETE FROM stock_moves WHERE ref_type = 'sale' AND ref_id = ?").bind(id).run();
-  await c.env.DB.prepare("DELETE FROM account_transactions WHERE ref_type = 'sale' AND ref_id = ?").bind(id).run();
-  await c.env.DB.prepare("DELETE FROM party_payments WHERE memo_type = 'sale' AND memo_id = ? AND payment_type = 'cash_paid'").bind(id).run();
-  await c.env.DB.prepare('DELETE FROM sale_items WHERE sale_id = ?').bind(id).run();
-
-  // Reverse old receipt on old account so editing a paid sale never double-adds cash/bank
-  if (Number(old.paid_amount || 0) > 0 && old.account_id) {
-    await c.env.DB.prepare('UPDATE accounts SET opening_balance = ROUND(opening_balance - ?, 2) WHERE id = ?')
-      .bind(Number(old.paid_amount), old.account_id)
-      .run();
-  }
-
-  // 2. Apply updated sale (historical FIFO costs replayed chronologically; exact Goj/Meter/Coil pricing)
+  // 1. Resolve new lines & verify stock availability BEFORE modifying/deleting old lines!
   const gojPerCoil = await getGojPerCoil(c.env.DB);
   const editVariantIds = Array.from(new Set(body.items.map((it) => Number(it.variant_id)).filter((n) => n > 0)));
   const unitByVariant = new Map<number, string>();
@@ -1001,6 +1022,38 @@ sales.put('/:id', requireRole('admin', 'sales', 'accounts'), async (c) => {
       line_total: priced.line_total,
       sell_unit: priced.sell_unit,
     });
+  }
+
+  try {
+    await assertStockAvailable(
+      c.env.DB,
+      resolvedLines.map((l) => ({ variant_id: l.variant_id, qty: l.qty })),
+      { excludeSaleId: id }
+    );
+  } catch (err) {
+    if (err instanceof StockShortageError) {
+      return c.json({ error: err.message, shortfalls: err.shortfalls }, 400);
+    }
+    throw err;
+  }
+
+  // 2. Capture old variants and clear old lines/moves
+  const { results: oldItems } = await c.env.DB.prepare(
+    'SELECT variant_id, qty FROM sale_items WHERE sale_id = ?'
+  )
+    .bind(id)
+    .all<{ variant_id: number; qty: number }>();
+
+  await c.env.DB.prepare("DELETE FROM stock_moves WHERE ref_type = 'sale' AND ref_id = ?").bind(id).run();
+  await c.env.DB.prepare("DELETE FROM account_transactions WHERE ref_type = 'sale' AND ref_id = ?").bind(id).run();
+  await c.env.DB.prepare("DELETE FROM party_payments WHERE memo_type = 'sale' AND memo_id = ? AND payment_type = 'cash_paid'").bind(id).run();
+  await c.env.DB.prepare('DELETE FROM sale_items WHERE sale_id = ?').bind(id).run();
+
+  // Reverse old receipt on old account so editing a paid sale never double-adds cash/bank
+  if (Number(old.paid_amount || 0) > 0 && old.account_id) {
+    await c.env.DB.prepare('UPDATE accounts SET opening_balance = ROUND(opening_balance - ?, 2) WHERE id = ?')
+      .bind(Number(old.paid_amount), old.account_id)
+      .run();
   }
 
   const lessCommission = Number(body.less_commission ?? 0);

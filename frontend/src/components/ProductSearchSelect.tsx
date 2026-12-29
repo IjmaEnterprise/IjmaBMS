@@ -23,6 +23,8 @@ interface Props {
   placeholder?: string;
   showStock?: boolean;
   gojPerCoil?: number;
+  blockOutOfStock?: boolean;
+  extraCreditByVariant?: Record<number, number>;
 }
 
 export default function ProductSearchSelect({
@@ -32,6 +34,8 @@ export default function ProductSearchSelect({
   placeholder = 'Search product...',
   showStock = false,
   gojPerCoil = 108,
+  blockOutOfStock = false,
+  extraCreditByVariant,
 }: Props) {
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState('');
@@ -117,34 +121,51 @@ export default function ProductSearchSelect({
             {filtered.length === 0 ? (
               <div className="p-3 text-xs text-slate-500 text-center">No matching products found</div>
             ) : (
-              filtered.map((v) => (
-                <button
-                  key={v.id}
-                  type="button"
-                  onClick={() => {
-                    onChange(String(v.id));
-                    setOpen(false);
-                    setQuery('');
-                  }}
-                  className={`w-full text-left px-3 py-2 hover:bg-blue-50 transition-colors ${
-                    String(v.id) === String(value) ? 'bg-blue-50/70' : ''
-                  }`}
-                >
-                  <div className="text-sm font-medium text-slate-800 leading-snug">
-                    {v.product_en}
-                    {v.variant_en !== 'Standard' ? ` — ${v.variant_en}` : ''}
-                  </div>
-                  <div className="flex items-center gap-2 mt-0.5 text-[11px] text-slate-500">
-                    {v.brand_en && <span className="bg-slate-100 px-1.5 py-0.5 rounded">{v.brand_en}</span>}
-                    {v.sub_category_en && <span>{v.sub_category_en}</span>}
-                    {showStock && v.stock_qty !== undefined && (
-                      <span className="ml-auto font-medium text-slate-600">
-                        Stock: {formatStockQty(v.stock_qty, v.unit, gojPerCoil)}
-                      </span>
-                    )}
-                  </div>
-                </button>
-              ))
+              filtered.map((v) => {
+                const effectiveStock = Number(v.stock_qty ?? 0) + (extraCreditByVariant?.[v.id] ?? 0);
+                const isOutOfStock = v.stock_qty !== undefined && effectiveStock <= 1e-6;
+                const isDisabled = blockOutOfStock && isOutOfStock && String(v.id) !== String(value);
+                return (
+                  <button
+                    key={v.id}
+                    type="button"
+                    disabled={isDisabled}
+                    title={isDisabled ? 'Out of stock — add a Purchase first' : undefined}
+                    onClick={() => {
+                      if (isDisabled) return;
+                      onChange(String(v.id));
+                      setOpen(false);
+                      setQuery('');
+                    }}
+                    className={`w-full text-left px-3 py-2 transition-colors ${
+                      isDisabled
+                        ? 'opacity-55 cursor-not-allowed bg-slate-50/80'
+                        : 'hover:bg-blue-50'
+                    } ${String(v.id) === String(value) ? 'bg-blue-50/70' : ''}`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="text-sm font-medium text-slate-800 leading-snug">
+                        {v.product_en}
+                        {v.variant_en !== 'Standard' ? ` — ${v.variant_en}` : ''}
+                      </div>
+                      {showStock && isOutOfStock && (
+                        <span className="shrink-0 px-1.5 py-0.5 rounded bg-rose-100 text-rose-700 text-[10px] font-bold uppercase">
+                          Out of Stock
+                        </span>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-2 mt-0.5 text-[11px] text-slate-500">
+                      {v.brand_en && <span className="bg-slate-100 px-1.5 py-0.5 rounded">{v.brand_en}</span>}
+                      {v.sub_category_en && <span>{v.sub_category_en}</span>}
+                      {showStock && v.stock_qty !== undefined && (
+                        <span className={`ml-auto font-semibold ${isOutOfStock ? 'text-rose-600' : 'text-slate-600'}`}>
+                          Stock: {formatStockQty(effectiveStock, v.unit, gojPerCoil)}
+                        </span>
+                      )}
+                    </div>
+                  </button>
+                );
+              })
             )}
           </div>
         </div>

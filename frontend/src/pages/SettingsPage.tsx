@@ -502,6 +502,51 @@ export default function SettingsPage() {
               />
             </div>
           </div>
+
+          {/* Inventory Protection Toggle */}
+          <div
+            className={`rounded-xl border p-4 flex flex-wrap items-center justify-between gap-3 ${
+              settings.prevent_negative_stock === '0'
+                ? 'bg-amber-50/70 border-amber-200'
+                : 'bg-emerald-50/60 border-emerald-200'
+            }`}
+          >
+            <div>
+              <div className="flex items-center gap-2">
+                <span className="text-sm font-bold text-slate-900">Prevent Negative Stock</span>
+                <span
+                  className={`px-2 py-0.5 rounded-md text-[10px] font-bold uppercase ${
+                    settings.prevent_negative_stock === '0'
+                      ? 'bg-amber-100 text-amber-800'
+                      : 'bg-emerald-100 text-emerald-700'
+                  }`}
+                >
+                  {settings.prevent_negative_stock === '0' ? 'OFF — Warning' : 'ON (Recommended)'}
+                </span>
+              </div>
+              <p className="text-xs text-slate-600 mt-1">
+                {settings.prevent_negative_stock === '0'
+                  ? 'Selling out-of-stock products is currently allowed and may cause negative inventory & estimated FIFO profit.'
+                  : 'Blocks saving sales, cash-counter items, or purchase returns when stock is insufficient. Draft Quotes remain unrestricted.'}
+              </p>
+            </div>
+            <label className="inline-flex items-center gap-2 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={settings.prevent_negative_stock !== '0'}
+                onChange={(e) =>
+                  setSettings({
+                    ...settings,
+                    prevent_negative_stock: e.target.checked ? '1' : '0',
+                  })
+                }
+                className="w-4 h-4 rounded accent-indigo-600"
+              />
+              <span className="text-xs font-semibold text-slate-700">
+                {settings.prevent_negative_stock !== '0' ? 'Enabled' : 'Disabled'}
+              </span>
+            </label>
+          </div>
           <div className="flex flex-wrap items-center gap-2.5">
             <button
               type="submit"

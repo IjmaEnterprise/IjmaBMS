@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { RotateCcw } from 'lucide-react';
+import { RotateCcw, AlertTriangle } from 'lucide-react';
 import { api } from '../api';
 import ProductSearchSelect, { type SearchableVariant } from '../components/ProductSearchSelect';
 import { formatStockQty, getUnitFactor, isCoilUnit } from '../lib/units';
@@ -34,6 +34,7 @@ export default function ReturnsPage() {
   const [partyMemos, setPartyMemos] = useState<{ id: number; memo_no: string; date: string; total_amount: number }[]>([]);
   const [selectedMemoId, setSelectedMemoId] = useState('');
   const [gojPerCoil, setGojPerCoil] = useState(108);
+  const [preventNegativeStock, setPreventNegativeStock] = useState(true);
   const [memoItems, setMemoItems] = useState<
     {
       variant_id: number;
@@ -75,6 +76,7 @@ export default function ReturnsPage() {
     setSuppliers(supRes.items || []);
     setAccounts(accRes.accounts || []);
     if (setRes.settings?.cable_goj_per_coil) setGojPerCoil(Number(setRes.settings.cable_goj_per_coil));
+    setPreventNegativeStock(setRes.settings?.prevent_negative_stock !== '0');
   };
 
   useEffect(() => {
@@ -82,6 +84,44 @@ export default function ReturnsPage() {
   }, []);
 
   const parties = returnType === 'sale_return' ? customers : suppliers;
+
+  // Check stock shortage strictly for Purchase Returns (Shop -> Supplier deducts stock)
+  const purchaseReturnShortages: Array<{ label: string; requested: string; available: string }> = [];
+  if (returnType === 'purchase_return' && preventNegativeStock) {
+    if (selectedMemoId && memoItems.length > 0) {
+      for (const m of memoItems) {
+        if (m.return_qty <= 0) continue;
+        const v = variants.find((x) => x.id === m.variant_id);
+        if (!v) continue;
+        const factor = getUnitFactor(m.display_unit, v.unit, gojPerCoil);
+        const reqBase = m.return_qty / (factor || 1);
+        const avail = Number(v.stock_qty ?? 0);
+        if (reqBase > avail + 1e-4) {
+          purchaseReturnShortages.push({
+            label: `${m.product_en}${m.variant_en !== 'Standard' ? ` — ${m.variant_en}` : ''}`,
+            requested: formatStockQty(reqBase, v.unit, gojPerCoil),
+            available: formatStockQty(avail, v.unit, gojPerCoil),
+          });
+        }
+      }
+    } else if (form.variant_id && Number(form.qty) > 0) {
+      const v = variants.find((x) => String(x.id) === form.variant_id);
+      if (v) {
+        const effUnit = isCoilUnit(v.unit) ? form.sell_unit : (v.unit || 'Pcs');
+        const factor = getUnitFactor(effUnit, v.unit, gojPerCoil);
+        const reqBase = Number(form.qty) / (factor || 1);
+        const avail = Number(v.stock_qty ?? 0);
+        if (reqBase > avail + 1e-4) {
+          purchaseReturnShortages.push({
+            label: `${v.product_en}${v.variant_en !== 'Standard' ? ` — ${v.variant_en}` : ''}`,
+            requested: formatStockQty(reqBase, v.unit, gojPerCoil),
+            available: formatStockQty(avail, v.unit, gojPerCoil),
+          });
+        }
+      }
+    }
+  }
+  const returnBlockedByStock = purchaseReturnShortages.length > 0;
 
   const handleProductChange = (variantId: string) => {
     const v = variants.find((x) => String(x.id) === variantId);
@@ -157,6 +197,7 @@ export default function ReturnsPage() {
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (returnBlockedByStock) return;
     const p = parties.find((x) => String(x.id) === form.party_id);
     try {
       if (selectedMemoId && memoItems.length > 0) {
@@ -349,7 +390,14 @@ export default function ReturnsPage() {
           <>
             <div className="sm:col-span-3">
               <label className="block text-[11px] font-semibold text-slate-500 mb-1">Product *</label>
-              <ProductSearchSelect variants={variants} value={form.variant_id} onChange={handleProductChange} showStock gojPerCoil={gojPerCoil} />
+              <ProductSearchSelect
+                variants={variants}
+                value={form.variant_id}
+                onChange={handleProductChange}
+                showStock
+                blockOutOfStock={returnType === 'purchase_return' && preventNegativeStock}
+                gojPerCoil={gojPerCoil}
+              />
             </div>
             <div>
               <label className="block text-[11px] font-semibold text-slate-500 mb-1">Qty *</label>
@@ -400,10 +448,26 @@ export default function ReturnsPage() {
           <label className="block text-[11px] font-semibold text-slate-500 mb-1">Note</label>
           <input type="text" placeholder="Reason for return..." value={form.note} onChange={(e) => setForm({ ...form, note: e.target.value })} className={inputCls} />
         </div>
+        {returnBlockedByStock && (
+          <div className="sm:col-span-6 rounded-xl bg-rose-50 border border-rose-200 px-3.5 py-2.5 text-xs text-rose-800 space-y-1">
+            <div className="font-bold flex items-center gap-1.5 text-rose-700">
+              <AlertTriangle className="w-4 h-4 shrink-0" />
+              <span>Insufficient Stock for Purchase Return</span>
+            </div>
+            <ul className="list-disc pl-4 space-y-0.5 text-[11px] tabular-nums">
+              {purchaseReturnShortages.map((s, idx) => (
+                <li key={idx}>
+                  <b>{s.label}</b>: trying to return {s.requested}, but only {s.available} left in stock
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
         <div>
           <button
             type="submit"
-            className="w-full inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-xl bg-indigo-500 hover:bg-indigo-600 text-white text-sm font-semibold shadow-sm shadow-indigo-500/20 transition"
+            disabled={returnBlockedByStock}
+            className="w-full inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-xl bg-indigo-500 hover:bg-indigo-600 disabled:bg-slate-300 disabled:cursor-not-allowed text-white text-sm font-semibold shadow-sm shadow-indigo-500/20 transition"
           >
             <RotateCcw className="w-4 h-4" /> Save Return
           </button>

@@ -5,6 +5,7 @@ import { recalculateVariants } from '../lib/inventory';
 import { assertPeriodOpen } from '../lib/journal';
 import { getGojPerCoil, parseReturnUnitTag, resolveLinePricing, toDisplaySaleItem } from '../lib/units';
 import { recalculatePartyLedger } from '../lib/partyLedger';
+import { assertStockAvailable, StockShortageError } from '../lib/stockGuard';
 
 const returns = new Hono<{ Bindings: Env; Variables: AppVariables }>();
 returns.use('*', authMiddleware);
@@ -90,6 +91,17 @@ returns.post('/', async (c) => {
     await assertPeriodOpen(c.env.DB, date);
   } catch (err) {
     return c.json({ error: err instanceof Error ? err.message : 'Accounting period is locked' }, 400);
+  }
+
+  if (returnType === 'purchase_return') {
+    try {
+      await assertStockAvailable(c.env.DB, [{ variant_id: variantId, qty }]);
+    } catch (err) {
+      if (err instanceof StockShortageError) {
+        return c.json({ error: err.message, shortfalls: err.shortfalls }, 400);
+      }
+      throw err;
+    }
   }
   const refundMethod = body.refund_method === 'cash_refund' ? 'cash_refund' : 'due_adjust';
   const accountId = Number(body.account_id || 1);

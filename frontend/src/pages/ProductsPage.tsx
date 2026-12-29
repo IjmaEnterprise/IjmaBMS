@@ -14,6 +14,9 @@ import {
   ChevronDown,
   FolderCog,
   X,
+  Lock,
+  SlidersHorizontal,
+  Trash2,
 } from 'lucide-react';
 import { api } from '../api';
 import { useAuth } from '../AuthContext';
@@ -54,10 +57,51 @@ interface StockMove {
   qty_delta: number;
   unit_cost: number;
   note: string;
+  ref_type?: string;
+  ref_id?: number;
+  memo_no?: string;
+  party_name?: string;
+  running_balance?: number;
   display_qty_delta?: number;
   display_unit?: string;
   display_unit_cost?: number;
 }
+
+interface PurchaseHistoryRow {
+  id: number;
+  purchase_id: number;
+  date: string;
+  memo_no: string;
+  supplier_name: string;
+  qty: number;
+  unit_price: number;
+  discount_pct: number;
+  exact_unit_cost: number;
+  net_value: number;
+  qty_remaining: number;
+}
+
+interface SaleHistoryRow {
+  id: number;
+  sale_id: number;
+  date: string;
+  memo_no: string;
+  customer_name: string;
+  display_qty: number;
+  display_unit: string;
+  display_price: number;
+  line_total: number;
+  line_profit?: number;
+}
+
+const ADJUST_REASONS = [
+  'Opening Stock Correction',
+  'Physical Count Audit',
+  'Damaged / Defective',
+  'Lost / Missing',
+  'Wrong Entry Fix',
+  'Other',
+];
 
 const inputCls =
   'w-full px-3 py-2 rounded-xl bg-[#f8f9fc] border border-[#eceef5] text-sm text-slate-800 placeholder:text-slate-400 focus:outline-none focus:bg-white focus:border-indigo-400 focus:ring-2 focus:ring-indigo-500/15 transition';
@@ -66,12 +110,13 @@ export default function ProductsPage() {
   const { t } = useTranslation();
   const { user } = useAuth();
   const isAdmin = user?.role === 'admin';
+  const hideCost = user?.role === 'sales';
   const fileRef = useRef<HTMLInputElement>(null);
 
   const [variants, setVariants] = useState<VariantRow[]>([]);
   const [search, setSearch] = useState('');
   const [catFilter, setCatFilter] = useState('');
-  const [statusFilter, setStatusFilter] = useState<'all' | 'in' | 'low' | 'out'>('all');
+  const [statusFilter, setStatusFilter] = useState<'all' | 'in' | 'low' | 'out' | 'negative'>('all');
   const [sortBy, setSortBy] = useState<'name' | 'stock_asc' | 'stock_desc'>('name');
   const [page, setPage] = useState(1);
   const [perPage, setPerPage] = useState(15);
@@ -88,8 +133,21 @@ export default function ProductsPage() {
 
   const [showAdd, setShowAdd] = useState(false);
   const [editing, setEditing] = useState<VariantRow | null>(null);
+  const [adjusting, setAdjusting] = useState<VariantRow | null>(null);
+  const [adjForm, setAdjForm] = useState({
+    new_stock_qty: '0',
+    reason: ADJUST_REASONS[0],
+    note: '',
+    date: new Date().toISOString().slice(0, 10),
+  });
+  const [adjSaving, setAdjSaving] = useState(false);
+
   const [historyFor, setHistoryFor] = useState<VariantRow | null>(null);
+  const [historyTab, setHistoryTab] = useState<'moves' | 'purchases' | 'sales'>('moves');
+  const [historyLoading, setHistoryLoading] = useState(false);
   const [moves, setMoves] = useState<StockMove[]>([]);
+  const [historyPurchases, setHistoryPurchases] = useState<PurchaseHistoryRow[]>([]);
+  const [historySales, setHistorySales] = useState<SaleHistoryRow[]>([]);
   const [importMsg, setImportMsg] = useState('');
   const [gojPerCoil, setGojPerCoil] = useState(108);
 
@@ -124,10 +182,106 @@ export default function ProductsPage() {
     load();
   }, []);
 
-  const openHistory = async (v: VariantRow) => {
+  const openHistory = async (v: VariantRow, keepTab = false) => {
     setHistoryFor(v);
-    const res = await api<{ items: StockMove[] }>(`/api/catalog/variants/${v.id}/history`);
-    setMoves(res.items);
+    if (!keepTab) setHistoryTab('moves');
+    setHistoryLoading(true);
+    try {
+      const res = await api<{
+        items: StockMove[];
+        purchases?: PurchaseHistoryRow[];
+        sales?: SaleHistoryRow[];
+        current_stock?: number;
+      }>(`/api/catalog/variants/${v.id}/history`);
+      setMoves(res.items || []);
+      setHistoryPurchases(res.purchases || []);
+      setHistorySales(res.sales || []);
+      if (res.current_stock !== undefined) {
+        setHistoryFor((prev) => (prev && prev.id === v.id ? { ...prev, stock_qty: res.current_stock! } : prev));
+      }
+    } finally {
+      setHistoryLoading(false);
+    }
+  };
+
+  const openAdjust = (v: VariantRow) => {
+    setAdjusting(v);
+    setAdjForm({
+      new_stock_qty: String(Number(v.stock_qty ?? 0)),
+      reason: ADJUST_REASONS[0],
+      note: '',
+      date: new Date().toISOString().slice(0, 10),
+    });
+  };
+
+  const handleAdjustSave = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!adjusting) return;
+    const targetQty = Number(adjForm.new_stock_qty);
+    if (!Number.isFinite(targetQty)) {
+      alert('Please enter a valid number for New Stock Qty.');
+      return;
+    }
+    const delta = Math.round((targetQty - Number(adjusting.stock_qty || 0)) * 1e6) / 1e6;
+    if (Math.abs(delta) < 1e-6) {
+      alert('New stock is identical to current stock.');
+      return;
+    }
+    if (!adjForm.reason.trim()) {
+      alert('Please select a reason for this stock adjustment.');
+      return;
+    }
+    if (targetQty < 0) {
+      if (!confirm(`Warning: This will leave "${adjusting.product_en}" at NEGATIVE stock (${targetQty}). Continue?`)) {
+        return;
+      }
+    } else if (delta < 0) {
+      if (!confirm(`Confirm reducing stock of "${adjusting.product_en}" by ${Math.abs(delta)} ${adjusting.unit}?\nReason: ${adjForm.reason}`)) {
+        return;
+      }
+    }
+    setAdjSaving(true);
+    try {
+      await api(`/api/catalog/variants/${adjusting.id}/adjust`, {
+        method: 'POST',
+        body: JSON.stringify({
+          new_stock_qty: targetQty,
+          reason: adjForm.reason,
+          note: adjForm.note,
+          date: adjForm.date,
+        }),
+      });
+      setImportMsg(`Stock adjusted for ${adjusting.product_en} (${delta > 0 ? `+${delta}` : delta} ${adjusting.unit}).`);
+      setTimeout(() => setImportMsg(''), 4000);
+      setAdjusting(null);
+      load();
+    } catch (err) {
+      alert(err instanceof Error ? err.message : 'Stock adjustment failed');
+    } finally {
+      setAdjSaving(false);
+    }
+  };
+
+  const handleReverseAdjust = async (move: StockMove) => {
+    if (!historyFor) return;
+    const qtyVal = move.display_qty_delta !== undefined ? move.display_qty_delta : move.qty_delta;
+    const unitLbl = move.display_unit ? ` ${move.display_unit}` : '';
+    if (
+      !confirm(
+        `Reverse / delete this manual stock adjustment?\n\nDate: ${move.date}\nQty: ${qtyVal >= 0 ? `+${qtyVal}` : qtyVal}${unitLbl}\nNote: ${move.note || '—'}\n\nStock & FIFO batches will be recalculated automatically.`
+      )
+    ) {
+      return;
+    }
+    try {
+      await api(`/api/catalog/stock-moves/${move.id}`, { method: 'DELETE' });
+      setImportMsg('Manual stock adjustment reversed and stock recalculated.');
+      setTimeout(() => setImportMsg(''), 4000);
+      await openHistory(historyFor, true);
+      load();
+    } catch (err) {
+      alert(err instanceof Error ? err.message : 'Failed to reverse adjustment');
+    }
   };
 
   const quickSetupDefaults = async () => {
@@ -192,7 +346,6 @@ export default function ProductsPage() {
         sku: editing.sku,
         cost_wac: Number(editing.cost_wac ?? 0),
         sale_price: Number(editing.sale_price),
-        stock_qty: Number(editing.stock_qty),
         reorder_qty: Number(editing.reorder_qty),
       }),
     });
@@ -352,6 +505,7 @@ export default function ProductsPage() {
 
   const lowCount = variants.filter((v) => v.stock_qty > 0 && v.stock_qty <= v.reorder_qty).length;
   const outCount = variants.filter((v) => v.stock_qty <= 0).length;
+  const negativeCount = variants.filter((v) => v.stock_qty < -0.0001).length;
   const totalValue = variants.reduce((s, v) => s + Math.max(0, v.stock_qty) * (v.cost_wac || 0), 0);
 
   const filtered = variants
@@ -364,6 +518,8 @@ export default function ProductsPage() {
       const matchStatus =
         statusFilter === 'all'
           ? true
+          : statusFilter === 'negative'
+          ? v.stock_qty < -0.0001
           : statusFilter === 'out'
           ? v.stock_qty <= 0
           : statusFilter === 'low'
@@ -536,6 +692,38 @@ export default function ProductsPage() {
         </div>
       </div>
 
+      {negativeCount > 0 && (
+        <div className="p-3.5 rounded-2xl bg-rose-50 border border-rose-200 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5 text-xs text-rose-800">
+            <div className="w-8 h-8 rounded-full bg-rose-100 text-rose-600 flex items-center justify-center shrink-0">
+              <AlertTriangle className="w-4 h-4" />
+            </div>
+            <div>
+              <span className="font-bold">
+                {negativeCount} product{negativeCount > 1 ? 's' : ''} currently {negativeCount > 1 ? 'have' : 'has'} Negative Stock.
+              </span>{' '}
+              <span className="text-rose-700">
+                Inspect History (to undo mistaken adjustments) or add missing Purchases / Adjust Stock.
+              </span>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              setStatusFilter(statusFilter === 'negative' ? 'all' : 'negative');
+              setPage(1);
+            }}
+            className={`px-3 py-1.5 rounded-xl text-xs font-semibold transition ${
+              statusFilter === 'negative'
+                ? 'bg-rose-600 text-white'
+                : 'bg-white border border-rose-200 text-rose-700 hover:bg-rose-100'
+            }`}
+          >
+            {statusFilter === 'negative' ? 'Showing Negative Stock (Clear)' : `Filter ${negativeCount} Negative Stock`}
+          </button>
+        </div>
+      )}
+
       {importMsg && (
         <div className="p-3.5 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-700 text-xs font-semibold">
           {importMsg}
@@ -566,13 +754,14 @@ export default function ProductsPage() {
         </select>
         <select
           value={statusFilter}
-          onChange={(e) => { setStatusFilter(e.target.value as 'all' | 'in' | 'low' | 'out'); setPage(1); }}
+          onChange={(e) => { setStatusFilter(e.target.value as 'all' | 'in' | 'low' | 'out' | 'negative'); setPage(1); }}
           className="px-3 py-2 rounded-xl bg-[#f8f9fc] border border-[#eceef5] text-xs font-medium text-slate-700"
         >
           <option value="all">All Statuses</option>
           <option value="in">In Stock</option>
           <option value="low">Low Stock</option>
           <option value="out">Out of Stock</option>
+          {negativeCount > 0 && <option value="negative">Negative Stock ({negativeCount})</option>}
         </select>
         <select
           value={sortBy}
@@ -728,8 +917,31 @@ export default function ProductsPage() {
               <input type="text" value={editing.sku || ''} onChange={(e) => setEditing({ ...editing, sku: e.target.value })} className={inputCls} />
             </div>
             <div>
-              <label className="block text-[11px] font-semibold text-slate-500 mb-1">Stock Qty</label>
-              <input type="number" step="0.01" value={editing.stock_qty} onChange={(e) => setEditing({ ...editing, stock_qty: Number(e.target.value) })} className={inputCls} />
+              <label className="flex items-center justify-between text-[11px] font-semibold text-slate-500 mb-1">
+                <span className="inline-flex items-center gap-1">
+                  <Lock className="w-3 h-3 text-slate-400" /> Stock Qty (Locked)
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const target = editing;
+                    setEditing(null);
+                    openAdjust(target);
+                  }}
+                  className="text-[11px] font-semibold text-indigo-600 hover:underline"
+                >
+                  Adjust Stock →
+                </button>
+              </label>
+              <input
+                type="text"
+                disabled
+                value={formatStockQty(editing.stock_qty, editing.unit, gojPerCoil)}
+                className="w-full px-3 py-2 rounded-xl bg-slate-100 border border-[#eceef5] text-sm text-slate-500 font-semibold cursor-not-allowed"
+              />
+              <p className="text-[10px] text-slate-400 mt-1">
+                Protected from accidental edits. Use Adjust Stock with a reason.
+              </p>
             </div>
             <div>
               <label className="block text-[11px] font-semibold text-slate-500 mb-1">Low Stock Alert Qty</label>
@@ -767,7 +979,9 @@ export default function ProductsPage() {
             <tbody className="divide-y divide-[#f5f6fa] tabular-nums">
               {filtered.slice((page - 1) * perPage, page * perPage).map((v, idx) => {
                 const status =
-                  v.stock_qty <= 0
+                  v.stock_qty < -0.0001
+                    ? { label: 'Negative Stock', cls: 'bg-rose-100 text-rose-700 ring-1 ring-rose-200' }
+                    : v.stock_qty <= 0
                     ? { label: 'Out of Stock', cls: 'bg-rose-50 text-rose-600' }
                     : v.stock_qty <= v.reorder_qty
                     ? { label: 'Low Stock', cls: 'bg-amber-50 text-amber-600' }
@@ -791,7 +1005,7 @@ export default function ProductsPage() {
                     <td className="px-3 py-3 text-slate-500 text-xs">{v.unit}</td>
                     {isAdmin && <td className="px-3 py-3 text-right text-slate-600">৳ {(v.cost_wac ?? 0).toFixed(2)}</td>}
                     <td className="px-3 py-3 text-right font-semibold text-slate-800">৳ {v.sale_price.toFixed(2)}</td>
-                    <td className="px-3 py-3 text-right font-bold text-slate-900" title={isCoilUnit(v.unit) ? `${v.stock_qty} Coil` : undefined}>
+                    <td className={`px-3 py-3 text-right font-bold ${v.stock_qty < -0.0001 ? 'text-rose-600' : 'text-slate-900'}`} title={isCoilUnit(v.unit) ? `${v.stock_qty} Coil` : undefined}>
                       {formatStockQty(v.stock_qty, v.unit, gojPerCoil)}
                     </td>
                     <td className="px-3 py-3">
@@ -803,20 +1017,30 @@ export default function ProductsPage() {
                       <button
                         type="button"
                         onClick={() => openHistory(v)}
-                        title="Stock Movement History"
+                        title="360° Stock, Purchase & Sales History"
                         className="p-1.5 rounded-lg text-indigo-600 hover:bg-indigo-50 transition"
                       >
                         <History className="w-3.5 h-3.5" />
                       </button>
                       {isAdmin && (
-                        <button
-                          type="button"
-                          onClick={() => setEditing(v)}
-                          title="Edit"
-                          className="p-1.5 rounded-lg text-slate-500 hover:bg-slate-100 transition"
-                        >
-                          <Edit2 className="w-3.5 h-3.5" />
-                        </button>
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => openAdjust(v)}
+                            title="Adjust Stock (with Reason)"
+                            className="p-1.5 rounded-lg text-amber-600 hover:bg-amber-50 transition"
+                          >
+                            <SlidersHorizontal className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setEditing(v)}
+                            title="Edit Product Details"
+                            className="p-1.5 rounded-lg text-slate-500 hover:bg-slate-100 transition"
+                          >
+                            <Edit2 className="w-3.5 h-3.5" />
+                          </button>
+                        </>
                       )}
                     </td>
                   </tr>
@@ -877,59 +1101,394 @@ export default function ProductsPage() {
         </div>
       </div>
 
-      {/* Stock Movement History Modal */}
+      {/* Dedicated Stock Adjustment Modal (Admin Only) */}
+      {adjusting && (() => {
+        const curQty = Number(adjusting.stock_qty || 0);
+        const targetQty = Number(adjForm.new_stock_qty);
+        const valid = adjForm.new_stock_qty.trim() !== '' && Number.isFinite(targetQty);
+        const delta = valid ? Math.round((targetQty - curQty) * 1e6) / 1e6 : 0;
+        return (
+          <div className="fixed inset-0 bg-slate-900/35 backdrop-blur-[2px] z-50 flex items-center justify-center p-4">
+            <form
+              onSubmit={handleAdjustSave}
+              className="w-full max-w-md bg-white rounded-2xl border border-[#eef0f6] shadow-2xl p-6 space-y-4"
+            >
+              <div className="flex items-start justify-between border-b border-[#f1f3f9] pb-3">
+                <div>
+                  <div className="flex items-center gap-2">
+                    <span className="w-7 h-7 rounded-full bg-amber-50 text-amber-600 flex items-center justify-center">
+                      <SlidersHorizontal className="w-3.5 h-3.5" />
+                    </span>
+                    <h3 className="font-bold text-slate-900 text-base">Adjust Stock</h3>
+                  </div>
+                  <p className="text-xs text-slate-500 mt-1">
+                    {adjusting.product_en}
+                    {adjusting.variant_en !== 'Standard' ? ` — ${adjusting.variant_en}` : ''}
+                  </p>
+                </div>
+                <button type="button" onClick={() => setAdjusting(null)} className="p-1 rounded-lg text-slate-400 hover:bg-slate-100">
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3 bg-[#f8f9fc] rounded-xl border border-[#eceef5] p-3.5 tabular-nums">
+                <div>
+                  <div className="text-[11px] font-medium text-slate-400">Current Stock</div>
+                  <div className={`text-base font-extrabold mt-0.5 ${curQty < 0 ? 'text-rose-600' : 'text-slate-900'}`}>
+                    {formatStockQty(curQty, adjusting.unit, gojPerCoil)}
+                  </div>
+                  {isCoilUnit(adjusting.unit) && (
+                    <div className="text-[10px] text-slate-400">{curQty.toFixed(4)} Coil</div>
+                  )}
+                </div>
+                <div className="text-right">
+                  <div className="text-[11px] font-medium text-slate-400">Difference (Δ)</div>
+                  <div
+                    className={`text-base font-extrabold mt-0.5 ${
+                      !valid || Math.abs(delta) < 1e-6
+                        ? 'text-slate-400'
+                        : delta > 0
+                        ? 'text-emerald-600'
+                        : 'text-rose-600'
+                    }`}
+                  >
+                    {!valid || Math.abs(delta) < 1e-6
+                      ? '0'
+                      : `${delta > 0 ? '+' : ''}${delta} ${adjusting.unit}`}
+                  </div>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-[11px] font-semibold text-slate-500 mb-1">
+                    New Stock Qty ({adjusting.unit}) *
+                  </label>
+                  <input
+                    type="number"
+                    step="any"
+                    required
+                    value={adjForm.new_stock_qty}
+                    onChange={(e) => setAdjForm({ ...adjForm, new_stock_qty: e.target.value })}
+                    className={inputCls}
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-semibold text-slate-500 mb-1">Date</label>
+                  <input
+                    type="date"
+                    value={adjForm.date}
+                    onChange={(e) => setAdjForm({ ...adjForm, date: e.target.value })}
+                    className={inputCls}
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-semibold text-slate-500 mb-1">Reason *</label>
+                <select
+                  required
+                  value={adjForm.reason}
+                  onChange={(e) => setAdjForm({ ...adjForm, reason: e.target.value })}
+                  className={inputCls}
+                >
+                  {ADJUST_REASONS.map((r) => (
+                    <option key={r} value={r}>{r}</option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-semibold text-slate-500 mb-1">Additional Note (Optional)</label>
+                <input
+                  type="text"
+                  placeholder="e.g. Counted shelf physically, found 2 pcs..."
+                  value={adjForm.note}
+                  onChange={(e) => setAdjForm({ ...adjForm, note: e.target.value })}
+                  className={inputCls}
+                />
+              </div>
+
+              <div className="flex justify-end gap-2 pt-2 border-t border-[#f1f3f9]">
+                <button
+                  type="button"
+                  onClick={() => setAdjusting(null)}
+                  className="px-4 py-2 rounded-xl text-xs font-semibold text-slate-500 hover:bg-slate-100"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={adjSaving || !valid || Math.abs(delta) < 1e-6}
+                  className="px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-600 disabled:opacity-40 text-white text-xs font-semibold shadow-sm"
+                >
+                  {adjSaving ? 'Saving...' : 'Confirm Adjustment'}
+                </button>
+              </div>
+            </form>
+          </div>
+        );
+      })()}
+
+      {/* 360° Product History Modal (All Movements | Purchase History | Sales History) */}
       {historyFor && (
         <div className="fixed inset-0 bg-slate-900/35 backdrop-blur-[2px] z-50 flex items-center justify-center p-4">
-          <div className="w-full max-w-2xl bg-white rounded-2xl shadow-2xl border border-[#eef0f6] p-6 space-y-4 max-h-[85vh] flex flex-col">
-            <div className="flex items-center justify-between border-b border-[#f1f3f9] pb-3">
+          <div className="w-full max-w-4xl bg-white rounded-2xl shadow-2xl border border-[#eef0f6] p-6 space-y-4 max-h-[88vh] flex flex-col">
+            <div className="flex flex-wrap items-start justify-between gap-3 border-b border-[#f1f3f9] pb-3">
               <div>
                 <h3 className="text-base font-bold text-slate-900">
-                  Stock History — {historyFor.product_en} ({historyFor.variant_en})
+                  Product History — {historyFor.product_en}
+                  {historyFor.variant_en !== 'Standard' ? ` (${historyFor.variant_en})` : ''}
                 </h3>
                 <p className="text-xs text-slate-400 mt-0.5 tabular-nums">
-                  Current Stock: {formatStockQty(historyFor.stock_qty, historyFor.unit, gojPerCoil)}
+                  Current Stock:{' '}
+                  <span className={`font-bold ${historyFor.stock_qty < -0.0001 ? 'text-rose-600' : 'text-slate-700'}`}>
+                    {formatStockQty(historyFor.stock_qty, historyFor.unit, gojPerCoil)}
+                  </span>
                   {isCoilUnit(historyFor.unit) ? ` (${Number(historyFor.stock_qty).toFixed(4)} Coil)` : ` ${historyFor.unit}`}
+                  {historyFor.sku ? ` · SKU: ${historyFor.sku}` : ''}
                 </p>
               </div>
-              <button type="button" onClick={() => setHistoryFor(null)} className="p-1 rounded-lg text-slate-400 hover:bg-slate-100">
-                <X className="w-4 h-4" />
+              <div className="flex items-center gap-2">
+                {isAdmin && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const target = historyFor;
+                      setHistoryFor(null);
+                      openAdjust(target);
+                    }}
+                    className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-amber-50 hover:bg-amber-100 text-amber-700 text-xs font-semibold transition"
+                  >
+                    <SlidersHorizontal className="w-3.5 h-3.5" /> Adjust Stock
+                  </button>
+                )}
+                <button type="button" onClick={() => setHistoryFor(null)} className="p-1 rounded-lg text-slate-400 hover:bg-slate-100">
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+
+            {/* 3 Clean Pill Tabs */}
+            <div className="inline-flex flex-wrap rounded-xl bg-[#f5f6fa] p-1 gap-1 self-start">
+              <button
+                type="button"
+                onClick={() => setHistoryTab('moves')}
+                className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold transition ${
+                  historyTab === 'moves' ? 'bg-white text-indigo-600 shadow-xs' : 'text-slate-500 hover:text-slate-800'
+                }`}
+              >
+                All Movements ({moves.length})
+              </button>
+              {!hideCost && (
+                <button
+                  type="button"
+                  onClick={() => setHistoryTab('purchases')}
+                  className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold transition ${
+                    historyTab === 'purchases' ? 'bg-white text-emerald-600 shadow-xs' : 'text-slate-500 hover:text-slate-800'
+                  }`}
+                >
+                  Purchase History ({historyPurchases.length})
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setHistoryTab('sales')}
+                className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold transition ${
+                  historyTab === 'sales' ? 'bg-white text-indigo-600 shadow-xs' : 'text-slate-500 hover:text-slate-800'
+                }`}
+              >
+                Sales History ({historySales.length})
               </button>
             </div>
+
             <div className="overflow-y-auto flex-1 border border-[#eef0f6] rounded-xl">
-              <table className="w-full text-xs text-left">
-                <thead className="bg-[#f8f9fc] border-b border-[#f1f3f9] text-[11px] font-semibold text-slate-400 uppercase sticky top-0">
-                  <tr>
-                    <th className="px-3 py-2.5">Date</th>
-                    <th className="px-3 py-2.5">Type</th>
-                    <th className="px-3 py-2.5 text-right">Qty</th>
-                    <th className="px-3 py-2.5 text-right">Unit Cost</th>
-                    <th className="px-3 py-2.5">Note</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-[#f5f6fa] tabular-nums">
-                  {moves.map((m) => {
-                    const qtyVal = m.display_qty_delta !== undefined ? m.display_qty_delta : m.qty_delta;
-                    const unitLbl = m.display_unit ? ` ${m.display_unit}` : '';
-                    const costVal = m.display_unit_cost !== undefined ? m.display_unit_cost : m.unit_cost;
-                    return (
-                      <tr key={m.id}>
-                        <td className="px-3 py-2 text-slate-500">{m.date}</td>
-                        <td className="px-3 py-2 uppercase font-semibold text-slate-700">{m.type}</td>
-                        <td className={`px-3 py-2 text-right font-bold ${qtyVal >= 0 ? 'text-emerald-600' : 'text-rose-500'}`}>
-                          {qtyVal >= 0 ? `+${qtyVal}` : qtyVal}{unitLbl}
-                        </td>
-                        <td className="px-3 py-2 text-right">৳ {Number(costVal || 0).toFixed(2)}</td>
-                        <td className="px-3 py-2 text-slate-500">{m.note}</td>
-                      </tr>
-                    );
-                  })}
-                  {moves.length === 0 && (
+              {historyLoading ? (
+                <div className="p-10 text-center text-xs text-slate-400">Loading product history...</div>
+              ) : historyTab === 'moves' ? (
+                <table className="w-full text-xs text-left">
+                  <thead className="bg-[#f8f9fc] border-b border-[#f1f3f9] text-[11px] font-semibold text-slate-400 uppercase sticky top-0">
                     <tr>
-                      <td colSpan={5} className="px-3 py-8 text-center text-slate-400">No stock movements yet.</td>
+                      <th className="px-3 py-2.5">Date</th>
+                      <th className="px-3 py-2.5">Type</th>
+                      <th className="px-3 py-2.5">Memo / Party</th>
+                      <th className="px-3 py-2.5 text-right">Qty</th>
+                      {!hideCost && <th className="px-3 py-2.5 text-right">Unit Cost</th>}
+                      <th className="px-3 py-2.5 text-right">Running Stock</th>
+                      <th className="px-3 py-2.5">Note</th>
+                      {isAdmin && <th className="px-3 py-2.5 text-right">Undo</th>}
                     </tr>
-                  )}
-                </tbody>
-              </table>
+                  </thead>
+                  <tbody className="divide-y divide-[#f5f6fa] tabular-nums">
+                    {moves.map((m) => {
+                      const qtyVal = m.display_qty_delta !== undefined ? m.display_qty_delta : m.qty_delta;
+                      const unitLbl = m.display_unit ? ` ${m.display_unit}` : '';
+                      const costVal = m.display_unit_cost !== undefined ? m.display_unit_cost : m.unit_cost;
+                      const badgeCls =
+                        m.type === 'purchase'
+                          ? 'bg-emerald-50 text-emerald-700'
+                          : m.type === 'sale'
+                          ? 'bg-indigo-50 text-indigo-700'
+                          : m.type === 'adjust'
+                          ? 'bg-amber-50 text-amber-700'
+                          : m.type === 'return'
+                          ? 'bg-violet-50 text-violet-700'
+                          : 'bg-slate-100 text-slate-600';
+                      return (
+                        <tr key={m.id} className="hover:bg-[#f8f9fc]">
+                          <td className="px-3 py-2 text-slate-500 whitespace-nowrap">{m.date}</td>
+                          <td className="px-3 py-2">
+                            <span className={`px-2 py-0.5 rounded-md text-[10px] font-bold uppercase ${badgeCls}`}>
+                              {m.type}
+                            </span>
+                          </td>
+                          <td className="px-3 py-2">
+                            {m.memo_no ? (
+                              <div>
+                                <span className="font-semibold text-slate-800">{m.memo_no}</span>
+                                {m.party_name && <span className="text-slate-500 ml-1">· {m.party_name}</span>}
+                              </div>
+                            ) : (
+                              <span className="text-slate-400">—</span>
+                            )}
+                          </td>
+                          <td className={`px-3 py-2 text-right font-bold whitespace-nowrap ${qtyVal >= 0 ? 'text-emerald-600' : 'text-rose-500'}`}>
+                            {qtyVal >= 0 ? `+${qtyVal}` : qtyVal}{unitLbl}
+                          </td>
+                          {!hideCost && (
+                            <td className="px-3 py-2 text-right text-slate-600 whitespace-nowrap">
+                              ৳ {Number(costVal || 0).toFixed(2)}
+                            </td>
+                          )}
+                          <td className={`px-3 py-2 text-right font-bold whitespace-nowrap ${(m.running_balance ?? 0) < -0.0001 ? 'text-rose-600' : 'text-slate-800'}`}>
+                            {m.running_balance !== undefined
+                              ? formatStockQty(m.running_balance, historyFor.unit, gojPerCoil)
+                              : '—'}
+                          </td>
+                          <td className="px-3 py-2 text-slate-500 max-w-[200px] truncate" title={m.note || ''}>
+                            {m.note || '—'}
+                          </td>
+                          {isAdmin && (
+                            <td className="px-3 py-2 text-right">
+                              {m.type === 'adjust' ? (
+                                <button
+                                  type="button"
+                                  onClick={() => handleReverseAdjust(m)}
+                                  title="Reverse / Delete this manual stock adjustment"
+                                  className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-600 text-[11px] font-semibold transition"
+                                >
+                                  <Trash2 className="w-3 h-3" /> Reverse
+                                </button>
+                              ) : (
+                                <span className="text-slate-300">—</span>
+                              )}
+                            </td>
+                          )}
+                        </tr>
+                      );
+                    })}
+                    {moves.length === 0 && (
+                      <tr>
+                        <td colSpan={isAdmin ? 8 : 6} className="px-3 py-8 text-center text-slate-400">
+                          No stock movements yet.
+                        </td>
+                      </tr>
+                    )}
+                  </tbody>
+                </table>
+              ) : historyTab === 'purchases' ? (
+                <table className="w-full text-xs text-left">
+                  <thead className="bg-[#f8f9fc] border-b border-[#f1f3f9] text-[11px] font-semibold text-slate-400 uppercase sticky top-0">
+                    <tr>
+                      <th className="px-3 py-2.5">Date</th>
+                      <th className="px-3 py-2.5">Memo #</th>
+                      <th className="px-3 py-2.5">Supplier</th>
+                      <th className="px-3 py-2.5 text-right">Qty</th>
+                      <th className="px-3 py-2.5 text-right">List Rate</th>
+                      <th className="px-3 py-2.5 text-right">Disc %</th>
+                      <th className="px-3 py-2.5 text-right">Landed Cost</th>
+                      <th className="px-3 py-2.5 text-right">Net Total</th>
+                      <th className="px-3 py-2.5 text-right">FIFO Left</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[#f5f6fa] tabular-nums">
+                    {historyPurchases.map((p) => (
+                      <tr key={p.id} className="hover:bg-[#f8f9fc]">
+                        <td className="px-3 py-2 text-slate-500 whitespace-nowrap">{p.date}</td>
+                        <td className="px-3 py-2 font-semibold text-indigo-600 whitespace-nowrap">{p.memo_no}</td>
+                        <td className="px-3 py-2 font-medium text-slate-800">{p.supplier_name}</td>
+                        <td className="px-3 py-2 text-right font-bold text-emerald-600 whitespace-nowrap">
+                          {formatStockQty(p.qty, historyFor.unit, gojPerCoil)}
+                        </td>
+                        <td className="px-3 py-2 text-right text-slate-600">৳ {Number(p.unit_price || 0).toFixed(2)}</td>
+                        <td className="px-3 py-2 text-right text-slate-500">
+                          {Number(p.discount_pct || 0) > 0 ? `${Number(p.discount_pct).toFixed(1)}%` : '—'}
+                        </td>
+                        <td className="px-3 py-2 text-right font-semibold text-slate-800">
+                          ৳ {Number(p.exact_unit_cost || 0).toFixed(2)}
+                        </td>
+                        <td className="px-3 py-2 text-right font-bold text-slate-900">
+                          ৳ {Number(p.net_value || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                        </td>
+                        <td className="px-3 py-2 text-right">
+                          <span className={`px-2 py-0.5 rounded-md text-[10px] font-bold ${Number(p.qty_remaining) > 0 ? 'bg-emerald-50 text-emerald-700' : 'bg-slate-100 text-slate-400'}`}>
+                            {formatStockQty(Number(p.qty_remaining || 0), historyFor.unit, gojPerCoil)}
+                          </span>
+                        </td>
+                      </tr>
+                    ))}
+                    {historyPurchases.length === 0 && (
+                      <tr>
+                        <td colSpan={9} className="px-3 py-8 text-center text-slate-400">
+                          No purchase memos recorded for this product yet.
+                        </td>
+                      </tr>
+                    )}
+                  </tbody>
+                </table>
+              ) : (
+                <table className="w-full text-xs text-left">
+                  <thead className="bg-[#f8f9fc] border-b border-[#f1f3f9] text-[11px] font-semibold text-slate-400 uppercase sticky top-0">
+                    <tr>
+                      <th className="px-3 py-2.5">Date</th>
+                      <th className="px-3 py-2.5">Memo #</th>
+                      <th className="px-3 py-2.5">Customer</th>
+                      <th className="px-3 py-2.5 text-right">Qty</th>
+                      <th className="px-3 py-2.5 text-right">Sale Rate</th>
+                      <th className="px-3 py-2.5 text-right">Line Total</th>
+                      {!hideCost && <th className="px-3 py-2.5 text-right">Profit</th>}
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[#f5f6fa] tabular-nums">
+                    {historySales.map((s) => (
+                      <tr key={s.id} className="hover:bg-[#f8f9fc]">
+                        <td className="px-3 py-2 text-slate-500 whitespace-nowrap">{s.date}</td>
+                        <td className="px-3 py-2 font-semibold text-indigo-600 whitespace-nowrap">{s.memo_no}</td>
+                        <td className="px-3 py-2 font-medium text-slate-800">{s.customer_name}</td>
+                        <td className="px-3 py-2 text-right font-bold text-slate-800 whitespace-nowrap">
+                          {s.display_qty} {s.display_unit}
+                        </td>
+                        <td className="px-3 py-2 text-right text-slate-600">৳ {Number(s.display_price || 0).toFixed(2)}</td>
+                        <td className="px-3 py-2 text-right font-bold text-slate-900">
+                          ৳ {Number(s.line_total || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                        </td>
+                        {!hideCost && (
+                          <td className={`px-3 py-2 text-right font-bold ${(s.line_profit ?? 0) >= 0 ? 'text-emerald-600' : 'text-rose-600'}`}>
+                            ৳ {Number(s.line_profit || 0).toFixed(2)}
+                          </td>
+                        )}
+                      </tr>
+                    ))}
+                    {historySales.length === 0 && (
+                      <tr>
+                        <td colSpan={hideCost ? 6 : 7} className="px-3 py-8 text-center text-slate-400">
+                          No sales recorded for this product yet.
+                        </td>
+                      </tr>
+                    )}
+                  </tbody>
+                </table>
+              )}
             </div>
           </div>
         </div>

@@ -352,6 +352,8 @@ catalog.patch('/variants/:id', requireRole('admin'), async (c) => {
     }
   }
 
+  // Stock Qty is LOCKED on Edit Product to prevent accidental manual stock corruption.
+  // Use the dedicated POST /api/catalog/variants/:id/adjust voucher with a mandatory reason!
   await c.env.DB.prepare(
     `UPDATE variants
      SET name_en = COALESCE(?, name_en),
@@ -360,8 +362,7 @@ catalog.patch('/variants/:id', requireRole('admin'), async (c) => {
          unit = COALESCE(?, unit),
          cost_wac = COALESCE(?, cost_wac),
          sale_price = COALESCE(?, sale_price),
-         reorder_qty = COALESCE(?, reorder_qty),
-         stock_qty = COALESCE(?, stock_qty)
+         reorder_qty = COALESCE(?, reorder_qty)
      WHERE id = ?`
   )
     .bind(
@@ -372,25 +373,96 @@ catalog.patch('/variants/:id', requireRole('admin'), async (c) => {
       body.cost_wac ?? null,
       body.sale_price ?? null,
       body.reorder_qty ?? null,
-      body.stock_qty ?? null,
       id
     )
     .run();
 
-  if (body.stock_qty !== undefined && body.stock_qty !== existing.stock_qty) {
-    const delta = body.stock_qty - existing.stock_qty;
-    await c.env.DB.prepare(
-      "INSERT INTO stock_moves (variant_id, type, qty_delta, unit_cost, ref_type, note) VALUES (?, 'adjust', ?, ?, 'variant_edit', 'Manual stock correction')"
-    )
-      .bind(id, delta, body.cost_wac ?? existing.cost_wac)
-      .run();
-    await recalculateVariants(c.env.DB, [id]);
+  await c.env.DB.prepare(
+    'INSERT INTO audit_log (user_id, action, table_name, row_id, details) VALUES (?, ?, ?, ?, ?)'
+  )
+    .bind(user.id, 'edit', 'variants', id, JSON.stringify({ ...body, stock_qty: undefined }))
+    .run();
+
+  return c.json({ ok: true });
+});
+
+// Dedicated Admin Stock Adjustment Voucher (mandatory reason + audit trail + FIFO replay)
+catalog.post('/variants/:id/adjust', requireRole('admin'), async (c) => {
+  const id = Number(c.req.param('id'));
+  const user = c.get('user');
+  const body = await c.req.json<{
+    new_stock_qty?: number;
+    qty_delta?: number;
+    reason: string;
+    note?: string;
+    unit_cost?: number;
+    date?: string;
+  }>();
+
+  const existing = await c.env.DB.prepare('SELECT id, stock_qty, cost_wac, last_purchase_cost FROM variants WHERE id = ?')
+    .bind(id)
+    .first<{ id: number; stock_qty: number; cost_wac: number; last_purchase_cost: number }>();
+  if (!existing) return c.json({ error: 'Variant not found' }, 404);
+
+  const reason = (body.reason || '').trim();
+  if (!reason) {
+    return c.json({ error: 'A clear reason is required for manual stock adjustments' }, 400);
   }
+
+  let delta = 0;
+  if (body.qty_delta !== undefined && body.qty_delta !== null) {
+    delta = Number(body.qty_delta);
+  } else if (body.new_stock_qty !== undefined && body.new_stock_qty !== null) {
+    delta = Number(body.new_stock_qty) - Number(existing.stock_qty || 0);
+  }
+  delta = Math.round(delta * 1e6) / 1e6;
+  if (!Number.isFinite(delta) || Math.abs(delta) < 1e-6) {
+    return c.json({ error: 'Adjustment quantity must be non-zero' }, 400);
+  }
+
+  const adjDate = (body.date || new Date().toISOString().slice(0, 10)).slice(0, 10);
+  const unitCost = Number(body.unit_cost ?? existing.cost_wac ?? existing.last_purchase_cost ?? 0);
+  const fullNote = body.note?.trim() ? `${reason} — ${body.note.trim()} (by ${user.name})` : `${reason} (by ${user.name})`;
+
+  const ins = await c.env.DB.prepare(
+    "INSERT INTO stock_moves (variant_id, date, type, qty_delta, unit_cost, ref_type, note) VALUES (?, ?, 'adjust', ?, ?, 'stock_adjustment', ?)"
+  )
+    .bind(id, adjDate, delta, unitCost, fullNote)
+    .run();
+
+  await recalculateVariants(c.env.DB, [id]);
 
   await c.env.DB.prepare(
     'INSERT INTO audit_log (user_id, action, table_name, row_id, details) VALUES (?, ?, ?, ?, ?)'
   )
-    .bind(user.id, 'edit', 'variants', id, JSON.stringify(body))
+    .bind(user.id, 'stock_adjust', 'variants', id, JSON.stringify({ delta, reason, note: body.note || '', date: adjDate }))
+    .run();
+
+  const updated = await c.env.DB.prepare('SELECT stock_qty FROM variants WHERE id = ?')
+    .bind(id)
+    .first<{ stock_qty: number }>();
+
+  return c.json({ ok: true, move_id: Number(ins.meta.last_row_id), stock_qty: Number(updated?.stock_qty ?? 0) }, 201);
+});
+
+// Admin-only Reverse / Delete a mistaken manual stock adjustment (never touches real Purchase/Sale rows!)
+catalog.delete('/stock-moves/:moveId', requireRole('admin'), async (c) => {
+  const moveId = Number(c.req.param('moveId'));
+  const user = c.get('user');
+  const move = await c.env.DB.prepare('SELECT id, variant_id, type, qty_delta, note FROM stock_moves WHERE id = ?')
+    .bind(moveId)
+    .first<{ id: number; variant_id: number; type: string; qty_delta: number; note: string }>();
+  if (!move) return c.json({ error: 'Stock move not found' }, 404);
+  if (move.type !== 'adjust') {
+    return c.json({ error: 'Only manual stock adjustments can be reversed here. Edit the Purchase or Sale memo instead.' }, 400);
+  }
+
+  await c.env.DB.prepare('DELETE FROM stock_moves WHERE id = ?').bind(moveId).run();
+  await recalculateVariants(c.env.DB, [move.variant_id]);
+  await c.env.DB.prepare(
+    'INSERT INTO audit_log (user_id, action, table_name, row_id, details) VALUES (?, ?, ?, ?, ?)'
+  )
+    .bind(user.id, 'delete_adjust', 'stock_moves', moveId, JSON.stringify(move))
     .run();
 
   return c.json({ ok: true });
@@ -500,40 +572,135 @@ catalog.post('/import', requireRole('admin'), async (c) => {
   return c.json({ imported });
 });
 
-// Stock movement history for a variant (enriched with Goj/Meter/Coil display units)
+// 360° Product Stock, Purchase & Sales History (enriched with Supplier, Customer, Memo #, Discount %, Running Stock)
 catalog.get('/variants/:id/history', async (c) => {
   const id = Number(c.req.param('id'));
+  const user = c.get('user');
+  const hideCost = user.role === 'sales';
   const gojPerCoil = await getGojPerCoil(c.env.DB);
-  const vRow = await c.env.DB.prepare("SELECT COALESCE(unit, 'Pcs') as unit FROM variants WHERE id = ?")
+  const vRow = await c.env.DB.prepare("SELECT COALESCE(unit, 'Pcs') as unit, stock_qty FROM variants WHERE id = ?")
     .bind(id)
-    .first<{ unit: string }>();
+    .first<{ unit: string; stock_qty: number }>();
   const baseUnit = vRow?.unit || 'Pcs';
 
-  const { results } = await c.env.DB.prepare(
-    `SELECT sm.*,
-            (SELECT si.sell_unit FROM sale_items si WHERE sm.ref_type = 'sale' AND si.sale_id = sm.ref_id AND si.variant_id = sm.variant_id LIMIT 1) as sell_unit,
-            (SELECT r.product_name FROM returns r WHERE sm.ref_type = 'return' AND r.id = sm.ref_id LIMIT 1) as return_product_name
-     FROM stock_moves sm
-     WHERE sm.variant_id = ?
-     ORDER BY sm.id DESC LIMIT 100`
-  )
-    .bind(id)
-    .all<Record<string, unknown>>();
+  const [movesRes, purRes, salesRes, batchesRes] = await Promise.all([
+    c.env.DB.prepare(
+      `SELECT sm.*,
+              (SELECT si.sell_unit FROM sale_items si WHERE sm.ref_type = 'sale' AND si.sale_id = sm.ref_id AND si.variant_id = sm.variant_id LIMIT 1) as sell_unit,
+              (SELECT r.product_name FROM returns r WHERE sm.ref_type = 'return' AND r.id = sm.ref_id LIMIT 1) as return_product_name,
+              p.memo_no as pur_memo_no,
+              COALESCE(NULLIF(p.supplier_name, ''), sup.name, '') as pur_supplier,
+              s.memo_no as sale_memo_no,
+              COALESCE(NULLIF(s.customer_name, ''), cust.name, 'Walk-in') as sale_customer
+       FROM stock_moves sm
+       LEFT JOIN purchases p ON sm.ref_type = 'purchase' AND p.id = sm.ref_id
+       LEFT JOIN suppliers sup ON sup.id = p.supplier_id
+       LEFT JOIN sales s ON sm.ref_type = 'sale' AND s.id = sm.ref_id
+       LEFT JOIN customers cust ON cust.id = s.customer_id
+       WHERE sm.variant_id = ?
+       ORDER BY substr(sm.date, 1, 10) ASC, sm.id ASC`
+    )
+      .bind(id)
+      .all<Record<string, unknown>>(),
+    hideCost
+      ? Promise.resolve({ results: [] as Record<string, unknown>[] })
+      : c.env.DB.prepare(
+          `SELECT pi.id, p.id as purchase_id, p.date, p.memo_no,
+                  COALESCE(NULLIF(p.supplier_name, ''), sup.name, 'Cash Supplier') as supplier_name,
+                  pi.qty, pi.unit_price, pi.discount_pct, pi.exact_unit_cost, pi.net_value,
+                  COALESCE((SELECT SUM(sb.qty_remaining) FROM stock_batches sb WHERE sb.purchase_id = p.id AND sb.variant_id = pi.variant_id), 0) as qty_remaining
+           FROM purchase_items pi
+           JOIN purchases p ON p.id = pi.purchase_id
+           LEFT JOIN suppliers sup ON sup.id = p.supplier_id
+           WHERE pi.variant_id = ?
+           ORDER BY p.date DESC, p.id DESC`
+        )
+          .bind(id)
+          .all<Record<string, unknown>>(),
+    c.env.DB.prepare(
+      `SELECT si.id, s.id as sale_id, s.date, s.memo_no,
+              COALESCE(NULLIF(s.customer_name, ''), cust.name, 'Walk-in') as customer_name,
+              si.qty, si.unit_price, COALESCE(si.sell_unit, ?) as sell_unit,
+              si.line_total, si.line_profit
+       FROM sale_items si
+       JOIN sales s ON s.id = si.sale_id
+       LEFT JOIN customers cust ON cust.id = s.customer_id
+       WHERE si.variant_id = ?
+       ORDER BY s.date DESC, s.id DESC`
+    )
+      .bind(baseUnit, id)
+      .all<Record<string, unknown>>(),
+    hideCost
+      ? Promise.resolve({ results: [] as Record<string, unknown>[] })
+      : c.env.DB.prepare(
+          'SELECT id, purchase_id, batch_date, unit_cost, qty_initial, qty_remaining FROM stock_batches WHERE variant_id = ? AND qty_remaining > 0 ORDER BY batch_date ASC, id ASC'
+        )
+          .bind(id)
+          .all<Record<string, unknown>>(),
+  ]);
 
-  const items = results.map((m) => {
+  // Compute chronological running balance, then reverse to newest-first for display
+  let running = 0;
+  const enrichedAsc = movesRes.results.map((m) => {
     const qtyDelta = Number(m.qty_delta || 0);
+    running = Math.round((running + qtyDelta) * 1e6) / 1e6;
     const returnUnit = m.return_product_name ? parseReturnUnitTag(String(m.return_product_name)) : null;
-    const sellUnit = m.sell_unit ? String(m.sell_unit) : (returnUnit || baseUnit);
+    const sellUnit = m.sell_unit ? String(m.sell_unit) : returnUnit || baseUnit;
     const disp = toDisplaySaleItem(Math.abs(qtyDelta), Number(m.unit_cost || 0), sellUnit, baseUnit, gojPerCoil);
+    const party =
+      m.ref_type === 'purchase'
+        ? String(m.pur_supplier || '')
+        : m.ref_type === 'sale'
+        ? String(m.sale_customer || '')
+        : '';
+    const memoNo =
+      m.ref_type === 'purchase'
+        ? String(m.pur_memo_no || '')
+        : m.ref_type === 'sale'
+        ? String(m.sale_memo_no || '')
+        : '';
     return {
       ...m,
+      memo_no: memoNo,
+      party_name: party,
+      running_balance: running,
       display_qty_delta: qtyDelta < 0 ? -disp.display_qty : disp.display_qty,
       display_unit: disp.display_unit,
-      display_unit_cost: disp.display_price,
+      display_unit_cost: hideCost ? undefined : disp.display_price,
     };
   });
 
-  return c.json({ items, base_unit: baseUnit, goj_per_coil: gojPerCoil });
+  const salesHistory = salesRes.results.map((s) => {
+    const disp = toDisplaySaleItem(
+      Number(s.qty || 0),
+      Number(s.unit_price || 0),
+      String(s.sell_unit || baseUnit),
+      baseUnit,
+      gojPerCoil
+    );
+    return {
+      id: s.id,
+      sale_id: s.sale_id,
+      date: s.date,
+      memo_no: s.memo_no,
+      customer_name: s.customer_name,
+      display_qty: disp.display_qty,
+      display_unit: disp.display_unit,
+      display_price: disp.display_price,
+      line_total: Number(s.line_total || 0),
+      line_profit: hideCost ? undefined : Number(s.line_profit || 0),
+    };
+  });
+
+  return c.json({
+    items: enrichedAsc.reverse(),
+    purchases: purRes.results,
+    sales: salesHistory,
+    batches: batchesRes.results,
+    base_unit: baseUnit,
+    current_stock: Number(vRow?.stock_qty ?? 0),
+    goj_per_coil: gojPerCoil,
+  });
 });
 
 // Bulk Rename Export (with IDs + Bangla/Alias)

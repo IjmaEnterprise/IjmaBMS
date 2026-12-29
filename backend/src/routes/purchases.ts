@@ -2,6 +2,7 @@ import { Hono } from 'hono';
 import { authMiddleware, requireRole } from '../middleware/auth';
 import { recalculateVariants } from '../lib/inventory';
 import { assertPeriodOpen } from '../lib/journal';
+import { assertPurchaseReductionSafe, StockShortageError } from '../lib/stockGuard';
 import { logAudit } from '../lib/audit';
 import { computeAllPartyMemosLedger, getMemoLedgerSnapshot, recalculatePartyLedger } from '../lib/partyLedger';
 import {
@@ -361,12 +362,25 @@ purchases.put('/:id', requireRole('admin', 'accounts'), async (c) => {
     return c.json({ error: err instanceof Error ? err.message : 'Accounting period is locked' }, 400);
   }
 
-  // 1. Capture old variants and clear old line items / stock moves
+  // 1. Capture old variants and guard against reducing/removing already-sold stock BEFORE deleting!
   const { results: oldItems } = await c.env.DB.prepare(
     'SELECT variant_id, qty FROM purchase_items WHERE purchase_id = ?'
   )
     .bind(id)
     .all<{ variant_id: number; qty: number }>();
+
+  try {
+    await assertPurchaseReductionSafe(
+      c.env.DB,
+      oldItems,
+      body.items.map((it) => ({ variant_id: Number(it.variant_id), qty: Number(it.qty) }))
+    );
+  } catch (err) {
+    if (err instanceof StockShortageError) {
+      return c.json({ error: err.message, shortfalls: err.shortfalls }, 400);
+    }
+    throw err;
+  }
 
   await c.env.DB.prepare("DELETE FROM stock_moves WHERE ref_type = 'purchase' AND ref_id = ?").bind(id).run();
   await c.env.DB.prepare("DELETE FROM account_transactions WHERE ref_type = 'purchase' AND ref_id = ?").bind(id).run();
