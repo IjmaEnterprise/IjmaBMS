@@ -132,6 +132,9 @@ purchases.post('/', requireRole('admin', 'accounts'), async (c) => {
       qty: number;
       unit_price: number;
       discount_pct?: number;
+      basic_pct?: number;
+      spec1_pct?: number;
+      spec2_pct?: number;
       selling_price?: number;
     }>;
   }>();
@@ -148,6 +151,9 @@ purchases.post('/', requireRole('admin', 'accounts'), async (c) => {
     const qty = Number(item.qty);
     const unitPrice = Number(item.unit_price);
     const discPct = Number(item.discount_pct ?? 0);
+    const basicPct = item.basic_pct !== undefined ? Number(item.basic_pct) : discPct;
+    const spec1Pct = item.spec1_pct !== undefined ? Number(item.spec1_pct) : 0;
+    const spec2Pct = item.spec2_pct !== undefined ? Number(item.spec2_pct) : 0;
     const orderVal = qty * unitPrice;
     const discAmt = Number(((orderVal * discPct) / 100).toFixed(2));
     const netVal = Number((orderVal - discAmt).toFixed(2));
@@ -161,6 +167,9 @@ purchases.post('/', requireRole('admin', 'accounts'), async (c) => {
       qty,
       unit_price: unitPrice,
       discount_pct: discPct,
+      basic_pct: basicPct,
+      spec1_pct: spec1Pct,
+      spec2_pct: spec2Pct,
       discount_amount: discAmt,
       net_value: netVal,
       selling_price: Number(item.selling_price ?? 0),
@@ -224,8 +233,9 @@ purchases.post('/', requireRole('admin', 'accounts'), async (c) => {
     await c.env.DB.prepare(
       `INSERT INTO purchase_items (
          purchase_id, variant_id, qty, unit_price, discount_pct,
+         basic_pct, spec1_pct, spec2_pct,
          discount_amount, net_value, exact_unit_cost, line_final_cost, selling_price
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     )
       .bind(
         purchaseId,
@@ -233,6 +243,9 @@ purchases.post('/', requireRole('admin', 'accounts'), async (c) => {
         line.qty,
         line.unit_price,
         line.discount_pct,
+        line.basic_pct,
+        line.spec1_pct,
+        line.spec2_pct,
         line.discount_amount,
         line.net_value,
         exactUnitCost,
@@ -346,6 +359,9 @@ purchases.put('/:id', requireRole('admin', 'accounts'), async (c) => {
       qty: number;
       unit_price: number;
       discount_pct?: number;
+      basic_pct?: number;
+      spec1_pct?: number;
+      spec2_pct?: number;
       selling_price?: number;
     }>;
   }>();
@@ -403,6 +419,9 @@ purchases.put('/:id', requireRole('admin', 'accounts'), async (c) => {
     const qty = Number(item.qty);
     const unitPrice = Number(item.unit_price);
     const discPct = Number(item.discount_pct ?? 0);
+    const basicPct = item.basic_pct !== undefined ? Number(item.basic_pct) : discPct;
+    const spec1Pct = item.spec1_pct !== undefined ? Number(item.spec1_pct) : 0;
+    const spec2Pct = item.spec2_pct !== undefined ? Number(item.spec2_pct) : 0;
     const orderVal = qty * unitPrice;
     const discAmt = Number(((orderVal * discPct) / 100).toFixed(2));
     const netVal = Number((orderVal - discAmt).toFixed(2));
@@ -414,6 +433,9 @@ purchases.put('/:id', requireRole('admin', 'accounts'), async (c) => {
       qty,
       unit_price: unitPrice,
       discount_pct: discPct,
+      basic_pct: basicPct,
+      spec1_pct: spec1Pct,
+      spec2_pct: spec2Pct,
       discount_amount: discAmt,
       net_value: netVal,
       selling_price: Number(item.selling_price ?? 0),
@@ -454,11 +476,13 @@ purchases.put('/:id', requireRole('admin', 'accounts'), async (c) => {
     await c.env.DB.prepare(
       `INSERT INTO purchase_items (
          purchase_id, variant_id, qty, unit_price, discount_pct,
+         basic_pct, spec1_pct, spec2_pct,
          discount_amount, net_value, exact_unit_cost, line_final_cost, selling_price
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     )
       .bind(
         id, line.variant_id, line.qty, line.unit_price, line.discount_pct,
+        line.basic_pct, line.spec1_pct, line.spec2_pct,
         line.discount_amount, line.net_value, exactUnitCost, lineFinalCost, line.selling_price
       )
       .run();

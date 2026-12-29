@@ -12,6 +12,12 @@ interface VariantOption {
   unit: string;
   cost_wac?: number;
   last_purchase_cost?: number;
+  last_list_price?: number | null;
+  last_discount_pct?: number | null;
+  last_basic_pct?: number | null;
+  last_spec1_pct?: number | null;
+  last_spec2_pct?: number | null;
+  last_exact_cost?: number | null;
   sale_price: number;
   discount_pct: number | null;
   discount_spec1_pct?: number | null;
@@ -207,10 +213,29 @@ export default function PurchasesPage() {
           const v = variants.find((x) => x.id === Number(patch.variant_id));
           if (v) {
             next.unit = v.unit || 'Pcs';
-            next.unit_price = v.last_purchase_cost ?? v.cost_wac ?? 0;
-            next.basic_pct = v.discount_pct ?? 0;
-            next.spec_pct = v.discount_spec1_pct ?? 0;
-            next.spec2_pct = v.discount_spec2_pct ?? 0;
+            const hasLastInvoice = v.last_list_price !== null && v.last_list_price !== undefined && v.last_list_price > 0;
+            if (hasLastInvoice) {
+              // Auto-fill exact original invoice rate + its actual Basic/Spec % (never double-discount!)
+              next.unit_price = Number(v.last_list_price);
+              next.basic_pct =
+                v.last_basic_pct !== null && v.last_basic_pct !== undefined
+                  ? Number(v.last_basic_pct)
+                  : Number(v.last_discount_pct ?? v.discount_pct ?? 0);
+              next.spec_pct =
+                v.last_spec1_pct !== null && v.last_spec1_pct !== undefined
+                  ? Number(v.last_spec1_pct)
+                  : 0;
+              next.spec2_pct =
+                v.last_spec2_pct !== null && v.last_spec2_pct !== undefined
+                  ? Number(v.last_spec2_pct)
+                  : 0;
+            } else {
+              // Brand-new product with no past purchase history
+              next.unit_price = v.cost_wac ?? 0;
+              next.basic_pct = v.discount_pct ?? 0;
+              next.spec_pct = v.discount_spec1_pct ?? 0;
+              next.spec2_pct = v.discount_spec2_pct ?? 0;
+            }
             if (next.qty === 0) next.qty = 1;
           }
         }
@@ -323,16 +348,19 @@ export default function PurchasesPage() {
     }
     setLines(
       res.items.length > 0
-        ? res.items.map((it) => ({
-            variant_id: String(it.variant_id),
-            unit: it.unit || 'Pcs',
-            qty: it.qty,
-            unit_price: it.unit_price,
-            basic_pct: it.discount_pct,
-            spec_pct: 0,
-            spec2_pct: 0,
-            selling_price: it.selling_price || undefined,
-          }))
+        ? res.items.map((it) => {
+            const raw = it as typeof it & { basic_pct?: number | null; spec1_pct?: number | null; spec2_pct?: number | null };
+            return {
+              variant_id: String(it.variant_id),
+              unit: it.unit || 'Pcs',
+              qty: it.qty,
+              unit_price: it.unit_price,
+              basic_pct: raw.basic_pct !== null && raw.basic_pct !== undefined ? Number(raw.basic_pct) : it.discount_pct,
+              spec_pct: raw.spec1_pct !== null && raw.spec1_pct !== undefined ? Number(raw.spec1_pct) : 0,
+              spec2_pct: raw.spec2_pct !== null && raw.spec2_pct !== undefined ? Number(raw.spec2_pct) : 0,
+              selling_price: it.selling_price || undefined,
+            };
+          })
         : Array.from({ length: 5 }, emptyLine)
     );
     window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -383,6 +411,9 @@ export default function PurchasesPage() {
             qty: Number(l.qty),
             unit_price: Number(l.unit_price),
             discount_pct: Number(combinedPct.toFixed(2)),
+            basic_pct: Number(l.basic_pct || 0),
+            spec1_pct: Number(l.spec_pct || 0),
+            spec2_pct: Number(l.spec2_pct || 0),
             selling_price: l.selling_price ?? autoSell,
           };
         }),
@@ -578,7 +609,9 @@ export default function PurchasesPage() {
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
-                {lines.map((l, idx) => (
+                {lines.map((l, idx) => {
+                  const selV = l.variant_id ? variants.find((x) => x.id === Number(l.variant_id)) : undefined;
+                  return (
                   <tr key={idx}>
                     <td className="py-2 text-slate-400">{idx + 1}</td>
                     <td className="py-2 pr-2">
@@ -588,6 +621,17 @@ export default function PurchasesPage() {
                         onChange={(variantId) => updateLine(idx, { variant_id: variantId })}
                         placeholder="Search product..."
                       />
+                      {selV && selV.last_list_price != null && selV.last_list_price > 0 && (
+                        <div className="text-[10.5px] text-slate-400 mt-0.5 tabular-nums">
+                          Last bill: <span className="font-semibold text-slate-600">৳{Number(selV.last_list_price).toFixed(2)}</span>
+                          {Number(selV.last_discount_pct || 0) > 0 && (
+                            <> − <span className="font-semibold text-indigo-600">{Number(selV.last_discount_pct)}%</span></>
+                          )}
+                          {selV.last_exact_cost != null && (
+                            <> (Net ৳{Number(selV.last_exact_cost).toFixed(2)})</>
+                          )}
+                        </div>
+                      )}
                     </td>
                     <td className="py-2 pr-2 text-xs text-slate-500">{l.unit}</td>
                     <td className="py-2 pr-2">
@@ -659,7 +703,8 @@ export default function PurchasesPage() {
                       </button>
                     </td>
                   </tr>
-                ))}
+                  );
+                })}
               </tbody>
             </table>
           </div>

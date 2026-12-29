@@ -7,6 +7,21 @@ import type { AppVariables, Env } from '../types';
 const catalog = new Hono<{ Bindings: Env; Variables: AppVariables }>();
 catalog.use('*', authMiddleware);
 
+let purSplitColsChecked = false;
+async function ensurePurchaseDiscountSplitCols(db: D1Database) {
+  if (purSplitColsChecked) return;
+  try {
+    const info = await db.prepare('PRAGMA table_info(purchase_items)').all<{ name: string }>();
+    const cols = new Set(info.results.map((r) => r.name));
+    if (!cols.has('basic_pct')) await db.prepare('ALTER TABLE purchase_items ADD COLUMN basic_pct REAL').run();
+    if (!cols.has('spec1_pct')) await db.prepare('ALTER TABLE purchase_items ADD COLUMN spec1_pct REAL').run();
+    if (!cols.has('spec2_pct')) await db.prepare('ALTER TABLE purchase_items ADD COLUMN spec2_pct REAL').run();
+    purSplitColsChecked = true;
+  } catch {
+    purSplitColsChecked = true;
+  }
+}
+
 // --- Main Categories ---
 catalog.get('/main-categories', async (c) => {
   const { results } = await c.env.DB.prepare('SELECT * FROM main_categories ORDER BY id ASC').all();
@@ -203,10 +218,40 @@ catalog.get('/variants', async (c) => {
      ORDER BY p.id DESC, v.id ASC`
   ).all<Record<string, unknown>>();
 
-  const [batchesRes, purHist, saleHist, retHist, ctrHist, moveHist, batchHist] = await Promise.all([
+  if (!hideCost) {
+    await ensurePurchaseDiscountSplitCols(c.env.DB);
+  }
+
+  const [batchesRes, lastPurRes, purHist, saleHist, retHist, ctrHist, moveHist, batchHist] = await Promise.all([
     c.env.DB.prepare(
       'SELECT variant_id, unit_cost, qty_remaining, batch_date FROM stock_batches WHERE qty_remaining > 0 ORDER BY id ASC'
     ).all<{ variant_id: number; unit_cost: number; qty_remaining: number; batch_date: string }>(),
+    !hideCost
+      ? c.env.DB.prepare(
+          `SELECT pi.variant_id, pi.unit_price, pi.discount_pct, pi.basic_pct, pi.spec1_pct, pi.spec2_pct, pi.exact_unit_cost
+           FROM purchase_items pi
+           JOIN purchases p ON p.id = pi.purchase_id
+           ORDER BY p.date DESC, p.id DESC, pi.id DESC`
+        ).all<{
+          variant_id: number;
+          unit_price: number;
+          discount_pct: number;
+          basic_pct: number | null;
+          spec1_pct: number | null;
+          spec2_pct: number | null;
+          exact_unit_cost: number;
+        }>()
+      : Promise.resolve({
+          results: [] as Array<{
+            variant_id: number;
+            unit_price: number;
+            discount_pct: number;
+            basic_pct: number | null;
+            spec1_pct: number | null;
+            spec2_pct: number | null;
+            exact_unit_cost: number;
+          }>,
+        }),
     includeArchived
       ? c.env.DB.prepare('SELECT variant_id, COUNT(*) as cnt FROM purchase_items GROUP BY variant_id').all<{ variant_id: number; cnt: number }>()
       : Promise.resolve({ results: [] as Array<{ variant_id: number; cnt: number }> }),
@@ -235,6 +280,12 @@ catalog.get('/variants', async (c) => {
     batchMap.set(b.variant_id, arr);
   }
 
+  const lastPurMap = new Map<number, (typeof lastPurRes.results)[number]>();
+  for (const row of lastPurRes.results) {
+    const vid = Number(row.variant_id);
+    if (!lastPurMap.has(vid)) lastPurMap.set(vid, row);
+  }
+
   const historyMap = new Map<number, number>();
   for (const group of [purHist, saleHist, retHist, ctrHist, moveHist, batchHist]) {
     for (const h of group.results) {
@@ -254,9 +305,16 @@ catalog.get('/variants', async (c) => {
         ...(includeArchived ? { history_count: histCount, has_history: (histCount || 0) > 0 } : {}),
       };
     }
+    const lp = lastPurMap.get(vid);
     return {
       ...r,
       batches: batchMap.get(vid) || [],
+      last_list_price: lp ? Number(lp.unit_price) : null,
+      last_discount_pct: lp ? Number(lp.discount_pct ?? 0) : null,
+      last_basic_pct: lp && lp.basic_pct !== null && lp.basic_pct !== undefined ? Number(lp.basic_pct) : null,
+      last_spec1_pct: lp && lp.spec1_pct !== null && lp.spec1_pct !== undefined ? Number(lp.spec1_pct) : null,
+      last_spec2_pct: lp && lp.spec2_pct !== null && lp.spec2_pct !== undefined ? Number(lp.spec2_pct) : null,
+      last_exact_cost: lp ? Number(lp.exact_unit_cost ?? 0) : null,
       ...(includeArchived ? { history_count: histCount, has_history: (histCount || 0) > 0 } : {}),
     };
   });
