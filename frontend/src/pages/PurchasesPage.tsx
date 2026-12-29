@@ -80,6 +80,7 @@ interface Line {
   spec_pct: number;
   spec2_pct: number;
   selling_price?: number;
+  sell_price_touched?: boolean;
 }
 
 const emptyLine = (): Line => ({
@@ -91,6 +92,7 @@ const emptyLine = (): Line => ({
   spec_pct: 0,
   spec2_pct: 0,
   selling_price: undefined,
+  sell_price_touched: false,
 });
 
 export default function PurchasesPage() {
@@ -199,17 +201,21 @@ export default function PurchasesPage() {
       const updated = prev.map((l, i) => {
         if (i !== idx) return l;
         const next = { ...l, ...patch };
-        if (
-          patch.selling_price === undefined &&
-          (patch.qty !== undefined ||
-            patch.unit_price !== undefined ||
-            patch.basic_pct !== undefined ||
-            patch.spec_pct !== undefined ||
-            patch.spec2_pct !== undefined)
-        ) {
-          next.selling_price = undefined;
+        if (patch.basic_pct !== undefined) next.basic_pct = Math.min(100, Math.max(0, Number(patch.basic_pct) || 0));
+        if (patch.spec_pct !== undefined) next.spec_pct = Math.min(100, Math.max(0, Number(patch.spec_pct) || 0));
+        if (patch.spec2_pct !== undefined) next.spec2_pct = Math.min(100, Math.max(0, Number(patch.spec2_pct) || 0));
+        if (patch.selling_price !== undefined) {
+          next.sell_price_touched = true;
         }
-        if (patch.variant_id) {
+        if (patch.variant_id === '') {
+          next.qty = 0;
+          next.unit_price = 0;
+          next.basic_pct = 0;
+          next.spec_pct = 0;
+          next.spec2_pct = 0;
+          next.selling_price = undefined;
+          next.sell_price_touched = false;
+        } else if (patch.variant_id) {
           const v = variants.find((x) => x.id === Number(patch.variant_id));
           if (v) {
             next.unit = v.unit || 'Pcs';
@@ -236,6 +242,9 @@ export default function PurchasesPage() {
               next.spec_pct = v.discount_spec1_pct ?? 0;
               next.spec2_pct = v.discount_spec2_pct ?? 0;
             }
+            // Keep existing master selling price untouched unless product has no price yet (<= 0)
+            next.selling_price = v.sale_price > 0 ? Number(v.sale_price) : undefined;
+            next.sell_price_touched = false;
             if (next.qty === 0) next.qty = 1;
           }
         }
@@ -359,6 +368,7 @@ export default function PurchasesPage() {
               spec_pct: raw.spec1_pct !== null && raw.spec1_pct !== undefined ? Number(raw.spec1_pct) : 0,
               spec2_pct: raw.spec2_pct !== null && raw.spec2_pct !== undefined ? Number(raw.spec2_pct) : 0,
               selling_price: it.selling_price || undefined,
+              sell_price_touched: false,
             };
           })
         : Array.from({ length: 5 }, emptyLine)
@@ -375,9 +385,29 @@ export default function PurchasesPage() {
       return;
     }
 
+    // Mistake Guards before saving!
+    const zeroPriceLines = valid.filter((l) => Number(l.unit_price || 0) <= 0);
+    if (zeroPriceLines.length > 0) {
+      if (!confirm(`${zeroPriceLines.length} item(s) have Price = ৳0. Are you sure you want to save with ৳0 purchase price?`)) {
+        return;
+      }
+    }
+    if (!supplierId && finalPayable - paid > 0.01) {
+      alert(
+        `Unpaid Due of ৳${(finalPayable - paid).toFixed(2)} cannot be saved without a Supplier.\n\nPlease select a Supplier / SR, or click "Full Bill" to pay in cash.`
+      );
+      return;
+    }
+    if (editingId) {
+      if (!confirm(`Update existing Purchase Memo #${memoNo} (${date})?\n\nStock, FIFO costs, and supplier ledger will be recalculated.`)) {
+        return;
+      }
+    }
+
     setSaving(true);
     const url = editingId ? `/api/purchases/${editingId}` : '/api/purchases';
     const method = editingId ? 'PUT' : 'POST';
+    const selSup = suppliers.find((s) => String(s.id) === String(supplierId));
     try {
       const res = await api<{
         memo_no: string;
@@ -388,6 +418,7 @@ export default function PurchasesPage() {
       body: JSON.stringify({
         memo_no: memoNo,
         supplier_id: supplierId ? Number(supplierId) : null,
+        supplier_name: selSup?.name || '',
         date,
         extra_deduction_1_label: 'Extra Discount',
         extra_deduction_1_amount: disc,
@@ -395,7 +426,7 @@ export default function PurchasesPage() {
         extra_deduction_2_amount: memoPctAmt,
         transport_cost: transport,
         paid_amount: paid,
-        account_id: accountId ? Number(accountId) : null,
+        account_id: accountId ? Number(accountId) : 1,
         notes: reference ? `${reference}${notes ? ' | ' + notes : ''}` : notes,
         items: valid.map((l) => {
           const combinedPct =
@@ -415,6 +446,7 @@ export default function PurchasesPage() {
             spec1_pct: Number(l.spec_pct || 0),
             spec2_pct: Number(l.spec2_pct || 0),
             selling_price: l.selling_price ?? autoSell,
+            update_sale_price: Boolean(l.sell_price_touched),
           };
         }),
       }),
@@ -682,6 +714,11 @@ export default function PurchasesPage() {
                       <input
                         type="number"
                         step="0.01"
+                        title={
+                          l.sell_price_touched
+                            ? 'Edited — will update product master selling price'
+                            : 'Existing selling price (edit to update master price)'
+                        }
                         value={
                           l.selling_price !== undefined
                             ? l.selling_price
@@ -690,7 +727,11 @@ export default function PurchasesPage() {
                             : 0
                         }
                         onChange={(e) => updateLine(idx, { selling_price: Number(e.target.value) })}
-                        className="w-full px-2 py-1.5 rounded-lg border border-emerald-300 bg-emerald-50/40 text-sm font-medium"
+                        className={`w-full px-2 py-1.5 rounded-lg border text-sm font-medium ${
+                          l.sell_price_touched
+                            ? 'border-indigo-400 bg-indigo-50/40 text-indigo-900'
+                            : 'border-emerald-300 bg-emerald-50/40'
+                        }`}
                       />
                     </td>
                     <td className="py-2 text-center print:hidden">
@@ -968,13 +1009,21 @@ export default function PurchasesPage() {
                 />
               </div>
 
+              {!supplierId && finalPayable - paid > 0.01 && (
+                <div className="rounded-xl bg-amber-50 border border-amber-200 px-3 py-2 text-[11px] font-semibold text-amber-800 flex items-center gap-1.5 print:hidden">
+                  <AlertTriangle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                  <span>Unpaid Due (৳{(finalPayable - paid).toFixed(2)}) requires selecting a Supplier, or click Full Bill.</span>
+                </div>
+              )}
+
               <div className="space-y-2 pt-1 print:hidden">
                 <button
                   type="submit"
-                  className="w-full flex items-center justify-center gap-2 py-2.5 rounded-xl bg-indigo-500 hover:bg-indigo-600 text-white font-bold text-sm shadow-sm shadow-indigo-500/25 transition"
+                  disabled={saving}
+                  className="w-full flex items-center justify-center gap-2 py-2.5 rounded-xl bg-indigo-500 hover:bg-indigo-600 disabled:opacity-50 text-white font-bold text-sm shadow-sm shadow-indigo-500/25 transition"
                 >
                   <Save className="w-4 h-4" />
-                  <span>{editingId ? 'Update Memo' : 'Save Memo'}</span>
+                  <span>{saving ? 'Saving...' : editingId ? 'Update Memo' : 'Save Memo'}</span>
                   <span className="text-[10px] font-medium opacity-75 hidden sm:inline">(Ctrl+Enter)</span>
                 </button>
                 <div className="grid grid-cols-2 gap-2">
@@ -987,7 +1036,13 @@ export default function PurchasesPage() {
                   </button>
                   <button
                     type="button"
-                    onClick={clearAll}
+                    onClick={() => {
+                      const hasWork = lines.some((l) => l.variant_id && l.qty > 0);
+                      if (hasWork && !confirm(editingId ? 'Discard unsaved edits to this memo?' : 'Clear all entered items in this purchase form?')) {
+                        return;
+                      }
+                      clearAll();
+                    }}
                     className="flex items-center justify-center gap-1.5 py-2 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-600 font-semibold text-xs transition"
                   >
                     <XCircle className="w-3.5 h-3.5" /> {editingId ? 'Cancel Edit' : 'Clear All'}

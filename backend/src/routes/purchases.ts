@@ -4,6 +4,7 @@ import { recalculateVariants } from '../lib/inventory';
 import { assertPeriodOpen } from '../lib/journal';
 import { assertPurchaseReductionSafe, StockShortageError } from '../lib/stockGuard';
 import { logAudit } from '../lib/audit';
+import { syncAccountBalances } from '../lib/cashflow';
 import { computeAllPartyMemosLedger, getMemoLedgerSnapshot, recalculatePartyLedger } from '../lib/partyLedger';
 import {
   capAllocationsForMemo,
@@ -16,12 +17,27 @@ import type { AppVariables, Env } from '../types';
 const purchases = new Hono<{ Bindings: Env; Variables: AppVariables }>();
 purchases.use('*', authMiddleware);
 
+let purColsEnsured = false;
+async function ensurePurchaseItemSplitCols(db: D1Database) {
+  if (purColsEnsured) return;
+  try {
+    const info = await db.prepare('PRAGMA table_info(purchase_items)').all<{ name: string }>();
+    const cols = new Set(info.results.map((r) => r.name));
+    if (!cols.has('basic_pct')) await db.prepare('ALTER TABLE purchase_items ADD COLUMN basic_pct REAL').run();
+    if (!cols.has('spec1_pct')) await db.prepare('ALTER TABLE purchase_items ADD COLUMN spec1_pct REAL').run();
+    if (!cols.has('spec2_pct')) await db.prepare('ALTER TABLE purchase_items ADD COLUMN spec2_pct REAL').run();
+    purColsEnsured = true;
+  } catch {
+    purColsEnsured = true;
+  }
+}
+
 purchases.get('/', requireRole('admin', 'accounts'), async (c) => {
   const { results } = await c.env.DB.prepare(
     `SELECT p.*, s.name as supplier_display_name
      FROM purchases p
      LEFT JOIN suppliers s ON s.id = p.supplier_id
-     ORDER BY p.id DESC LIMIT 100`
+     ORDER BY p.id DESC LIMIT 500`
   ).all<Record<string, unknown>>();
   const [ledgerByMemoId, laterPaidByMemo] = await Promise.all([
     computeAllPartyMemosLedger(c.env.DB, 'supplier'),
@@ -142,6 +158,23 @@ purchases.post('/', requireRole('admin', 'accounts'), async (c) => {
   if (!body.items?.length) {
     return c.json({ error: 'At least one item is required' }, 400);
   }
+  await ensurePurchaseItemSplitCols(c.env.DB);
+
+  // Strict server-side input validation against negative / NaN / >100% mistakes
+  for (const item of body.items) {
+    const q = Number(item.qty);
+    const up = Number(item.unit_price);
+    const dp = Number(item.discount_pct ?? 0);
+    if (!Number(item.variant_id) || !Number.isFinite(q) || q <= 0) {
+      return c.json({ error: 'Every item must have a valid product and quantity > 0' }, 400);
+    }
+    if (!Number.isFinite(up) || up < 0) {
+      return c.json({ error: 'Item unit price cannot be negative' }, 400);
+    }
+    if (!Number.isFinite(dp) || dp < 0 || dp > 100) {
+      return c.json({ error: 'Discount percentage must be between 0% and 100%' }, 400);
+    }
+  }
 
   let subtotal = 0;
   let groupDiscountTotal = 0;
@@ -150,10 +183,10 @@ purchases.post('/', requireRole('admin', 'accounts'), async (c) => {
   const computedLines = body.items.map((item) => {
     const qty = Number(item.qty);
     const unitPrice = Number(item.unit_price);
-    const discPct = Number(item.discount_pct ?? 0);
-    const basicPct = item.basic_pct !== undefined ? Number(item.basic_pct) : discPct;
-    const spec1Pct = item.spec1_pct !== undefined ? Number(item.spec1_pct) : 0;
-    const spec2Pct = item.spec2_pct !== undefined ? Number(item.spec2_pct) : 0;
+    const discPct = Math.min(100, Math.max(0, Number(item.discount_pct ?? 0)));
+    const basicPct = Math.min(100, Math.max(0, item.basic_pct !== undefined ? Number(item.basic_pct) : discPct));
+    const spec1Pct = Math.min(100, Math.max(0, item.spec1_pct !== undefined ? Number(item.spec1_pct) : 0));
+    const spec2Pct = Math.min(100, Math.max(0, item.spec2_pct !== undefined ? Number(item.spec2_pct) : 0));
     const orderVal = qty * unitPrice;
     const discAmt = Number(((orderVal * discPct) / 100).toFixed(2));
     const netVal = Number((orderVal - discAmt).toFixed(2));
@@ -163,7 +196,7 @@ purchases.post('/', requireRole('admin', 'accounts'), async (c) => {
     netAmount += netVal;
 
     return {
-      variant_id: item.variant_id,
+      variant_id: Number(item.variant_id),
       qty,
       unit_price: unitPrice,
       discount_pct: discPct,
@@ -173,19 +206,38 @@ purchases.post('/', requireRole('admin', 'accounts'), async (c) => {
       discount_amount: discAmt,
       net_value: netVal,
       selling_price: Number(item.selling_price ?? 0),
+      update_sale_price: Boolean((item as { update_sale_price?: boolean }).update_sale_price),
     };
   });
 
-  const ded1 = Number(body.extra_deduction_1_amount ?? 0);
-  const ded2 = Number(body.extra_deduction_2_amount ?? 0);
-  const transportCost = Number(body.transport_cost ?? 0);
+  const ded1 = Math.max(0, Number(body.extra_deduction_1_amount ?? 0));
+  const ded2 = Math.max(0, Number(body.extra_deduction_2_amount ?? 0));
+  const transportCost = Math.max(0, Number(body.transport_cost ?? 0));
   const finalPayable = Number(Math.max(0, netAmount - ded1 - ded2 + transportCost).toFixed(2));
   const allocationFactor = netAmount > 0 ? Number((finalPayable / netAmount).toFixed(6)) : 1;
 
   const paidAmount = Number(body.paid_amount ?? 0);
+  if (!Number.isFinite(paidAmount) || paidAmount < 0) {
+    return c.json({ error: 'Paid amount cannot be negative' }, 400);
+  }
   const dueAmount = Number((finalPayable - paidAmount).toFixed(2));
+  if (!body.supplier_id && dueAmount > 0.01) {
+    return c.json(
+      { error: 'Please select a Supplier when leaving an unpaid Due balance (or pay the full bill for Cash Purchase).' },
+      400
+    );
+  }
   const memoNo = (body.memo_no || `PUR-${Date.now().toString().slice(-6)}`).trim();
   const date = body.date || new Date().toISOString().slice(0, 10);
+  const payAccountId = paidAmount > 0 ? Number(body.account_id || 1) : (body.account_id ? Number(body.account_id) : null);
+
+  let resolvedSupplierName = (body.supplier_name ?? '').trim();
+  if (body.supplier_id && !resolvedSupplierName) {
+    const supRow = await c.env.DB.prepare('SELECT name FROM suppliers WHERE id = ?')
+      .bind(Number(body.supplier_id))
+      .first<{ name: string }>();
+    if (supRow?.name) resolvedSupplierName = supRow.name;
+  }
 
   try {
     await assertPeriodOpen(c.env.DB, date);
@@ -204,7 +256,7 @@ purchases.post('/', requireRole('admin', 'accounts'), async (c) => {
     .bind(
       memoNo,
       body.supplier_id || null,
-      (body.supplier_name ?? '').trim(),
+      resolvedSupplierName,
       date,
       subtotal,
       groupDiscountTotal,
@@ -218,7 +270,7 @@ purchases.post('/', requireRole('admin', 'accounts'), async (c) => {
       allocationFactor,
       paidAmount,
       dueAmount,
-      body.account_id || null,
+      payAccountId,
       (body.notes ?? '').trim(),
       user.id
     )
@@ -255,9 +307,16 @@ purchases.post('/', requireRole('admin', 'accounts'), async (c) => {
       .run();
 
     if (line.selling_price > 0) {
-      await c.env.DB.prepare('UPDATE variants SET sale_price = ? WHERE id = ?')
-        .bind(line.selling_price, line.variant_id)
-        .run();
+      // Only update master selling price if explicitly edited OR product currently has no selling price (<= 0)
+      if (line.update_sale_price) {
+        await c.env.DB.prepare('UPDATE variants SET sale_price = ? WHERE id = ?')
+          .bind(line.selling_price, line.variant_id)
+          .run();
+      } else {
+        await c.env.DB.prepare('UPDATE variants SET sale_price = ? WHERE id = ? AND COALESCE(sale_price, 0) <= 0')
+          .bind(line.selling_price, line.variant_id)
+          .run();
+      }
     }
 
     await c.env.DB.prepare(
@@ -276,15 +335,12 @@ purchases.post('/', requireRole('admin', 'accounts'), async (c) => {
     ? await recalculatePartyLedger(c.env.DB, 'supplier', [body.supplier_id], purchaseId)
     : { affected_later_memos_count: 0 };
 
-  if (paidAmount > 0 && body.account_id) {
-    await c.env.DB.prepare('UPDATE accounts SET opening_balance = ROUND(opening_balance - ?, 2) WHERE id = ?')
-      .bind(paidAmount, body.account_id)
-      .run();
+  if (paidAmount > 0 && payAccountId) {
     await c.env.DB.prepare(
       "INSERT INTO account_transactions (account_id, date, direction, category, amount, party_type, party_id, ref_type, ref_id, note, user_id) VALUES (?, ?, 'out', 'supplier_payment', ?, 'supplier', ?, 'purchase', ?, ?, ?)"
     )
       .bind(
-        body.account_id,
+        payAccountId,
         date,
         paidAmount,
         body.supplier_id || null,
@@ -302,13 +358,23 @@ purchases.post('/', requireRole('admin', 'accounts'), async (c) => {
           purchaseId,
           memoNo,
           paidAmount,
-          body.account_id,
-          new Date().toISOString().slice(0, 16).replace('T', ' '),
+          payAccountId,
+          `${date} 12:00`,
           `Cash paid on Purchase ${memoNo}`
         )
         .run();
     }
   }
+
+  await syncAccountBalances(c.env.DB);
+  await logAudit(
+    c.env.DB,
+    user.id,
+    'create',
+    'purchases',
+    purchaseId,
+    JSON.stringify({ memo_no: memoNo, date, supplier_id: body.supplier_id || null, final_payable: finalPayable, paid_amount: paidAmount })
+  );
 
   return c.json(
     {
@@ -367,6 +433,45 @@ purchases.put('/:id', requireRole('admin', 'accounts'), async (c) => {
   }>();
 
   if (!body.items?.length) return c.json({ error: 'At least one item is required' }, 400);
+  await ensurePurchaseItemSplitCols(c.env.DB);
+
+  // Strict server-side input validation BEFORE modifying existing items!
+  for (const item of body.items) {
+    const q = Number(item.qty);
+    const up = Number(item.unit_price);
+    const dp = Number(item.discount_pct ?? 0);
+    if (!Number(item.variant_id) || !Number.isFinite(q) || q <= 0) {
+      return c.json({ error: 'Every item must have a valid product and quantity > 0' }, 400);
+    }
+    if (!Number.isFinite(up) || up < 0) {
+      return c.json({ error: 'Item unit price cannot be negative' }, 400);
+    }
+    if (!Number.isFinite(dp) || dp < 0 || dp > 100) {
+      return c.json({ error: 'Discount percentage must be between 0% and 100%' }, 400);
+    }
+  }
+  const paidCheck = Number(body.paid_amount ?? 0);
+  if (!Number.isFinite(paidCheck) || paidCheck < 0) {
+    return c.json({ error: 'Paid amount cannot be negative' }, 400);
+  }
+  const previewNet = body.items.reduce((s, it) => {
+    const ov = Number(it.qty) * Number(it.unit_price);
+    const dp = Math.min(100, Math.max(0, Number(it.discount_pct ?? 0)));
+    return s + (ov - Number(((ov * dp) / 100).toFixed(2)));
+  }, 0);
+  const previewPayable = Math.max(
+    0,
+    previewNet -
+      Math.max(0, Number(body.extra_deduction_1_amount ?? 0)) -
+      Math.max(0, Number(body.extra_deduction_2_amount ?? 0)) +
+      Math.max(0, Number(body.transport_cost ?? 0))
+  );
+  if (!body.supplier_id && previewPayable - paidCheck > 0.01) {
+    return c.json(
+      { error: 'Please select a Supplier when leaving an unpaid Due balance (or pay the full bill for Cash Purchase).' },
+      400
+    );
+  }
 
   const date = body.date || new Date().toISOString().slice(0, 10);
   try {
@@ -418,10 +523,10 @@ purchases.put('/:id', requireRole('admin', 'accounts'), async (c) => {
   const computedLines = body.items.map((item) => {
     const qty = Number(item.qty);
     const unitPrice = Number(item.unit_price);
-    const discPct = Number(item.discount_pct ?? 0);
-    const basicPct = item.basic_pct !== undefined ? Number(item.basic_pct) : discPct;
-    const spec1Pct = item.spec1_pct !== undefined ? Number(item.spec1_pct) : 0;
-    const spec2Pct = item.spec2_pct !== undefined ? Number(item.spec2_pct) : 0;
+    const discPct = Math.min(100, Math.max(0, Number(item.discount_pct ?? 0)));
+    const basicPct = Math.min(100, Math.max(0, item.basic_pct !== undefined ? Number(item.basic_pct) : discPct));
+    const spec1Pct = Math.min(100, Math.max(0, item.spec1_pct !== undefined ? Number(item.spec1_pct) : 0));
+    const spec2Pct = Math.min(100, Math.max(0, item.spec2_pct !== undefined ? Number(item.spec2_pct) : 0));
     const orderVal = qty * unitPrice;
     const discAmt = Number(((orderVal * discPct) / 100).toFixed(2));
     const netVal = Number((orderVal - discAmt).toFixed(2));
@@ -429,7 +534,7 @@ purchases.put('/:id', requireRole('admin', 'accounts'), async (c) => {
     groupDiscountTotal += discAmt;
     netAmount += netVal;
     return {
-      variant_id: item.variant_id,
+      variant_id: Number(item.variant_id),
       qty,
       unit_price: unitPrice,
       discount_pct: discPct,
@@ -439,17 +544,27 @@ purchases.put('/:id', requireRole('admin', 'accounts'), async (c) => {
       discount_amount: discAmt,
       net_value: netVal,
       selling_price: Number(item.selling_price ?? 0),
+      update_sale_price: Boolean((item as { update_sale_price?: boolean }).update_sale_price),
     };
   });
 
-  const ded1 = Number(body.extra_deduction_1_amount ?? 0);
-  const ded2 = Number(body.extra_deduction_2_amount ?? 0);
-  const transportCost = Number(body.transport_cost ?? 0);
+  const ded1 = Math.max(0, Number(body.extra_deduction_1_amount ?? 0));
+  const ded2 = Math.max(0, Number(body.extra_deduction_2_amount ?? 0));
+  const transportCost = Math.max(0, Number(body.transport_cost ?? 0));
   const finalPayable = Number(Math.max(0, netAmount - ded1 - ded2 + transportCost).toFixed(2));
   const allocationFactor = netAmount > 0 ? Number((finalPayable / netAmount).toFixed(6)) : 1;
-  const paidAmount = Number(body.paid_amount ?? 0);
+  const paidAmount = Math.max(0, Number(body.paid_amount ?? 0));
   const dueAmount = Number((finalPayable - paidAmount).toFixed(2));
   const memoNo = (body.memo_no || old.memo_no).trim();
+  const payAccountId = paidAmount > 0 ? Number(body.account_id || 1) : (body.account_id ? Number(body.account_id) : null);
+
+  let resolvedSupplierName = (body.supplier_name ?? '').trim();
+  if (body.supplier_id && !resolvedSupplierName) {
+    const supRow = await c.env.DB.prepare('SELECT name FROM suppliers WHERE id = ?')
+      .bind(Number(body.supplier_id))
+      .first<{ name: string }>();
+    if (supRow?.name) resolvedSupplierName = supRow.name;
+  }
 
   await c.env.DB.prepare(
     `UPDATE purchases SET
@@ -461,10 +576,10 @@ purchases.put('/:id', requireRole('admin', 'accounts'), async (c) => {
      WHERE id = ?`
   )
     .bind(
-      memoNo, body.supplier_id || null, (body.supplier_name ?? '').trim(), date,
+      memoNo, body.supplier_id || null, resolvedSupplierName, date,
       subtotal, groupDiscountTotal, netAmount, (body.extra_deduction_1_label ?? '').trim(),
       ded1, (body.extra_deduction_2_label ?? '').trim(), ded2, transportCost,
-      finalPayable, allocationFactor, paidAmount, dueAmount, body.account_id || null,
+      finalPayable, allocationFactor, paidAmount, dueAmount, payAccountId,
       (body.notes ?? '').trim(), id
     )
     .run();
@@ -487,7 +602,8 @@ purchases.put('/:id', requireRole('admin', 'accounts'), async (c) => {
       )
       .run();
 
-    if (line.selling_price > 0) {
+    // When editing a purchase memo, NEVER silently overwrite the product's current master sale_price unless explicitly edited!
+    if (line.selling_price > 0 && line.update_sale_price) {
       await c.env.DB.prepare('UPDATE variants SET sale_price = ? WHERE id = ?')
         .bind(line.selling_price, line.variant_id)
         .run();
@@ -516,14 +632,11 @@ purchases.put('/:id', requireRole('admin', 'accounts'), async (c) => {
     id
   );
 
-  if (paidAmount > 0 && body.account_id) {
-    await c.env.DB.prepare('UPDATE accounts SET opening_balance = ROUND(opening_balance - ?, 2) WHERE id = ?')
-      .bind(paidAmount, body.account_id)
-      .run();
+  if (paidAmount > 0 && payAccountId) {
     await c.env.DB.prepare(
       "INSERT INTO account_transactions (account_id, date, direction, category, amount, party_type, party_id, ref_type, ref_id, note, user_id) VALUES (?, ?, 'out', 'supplier_payment', ?, 'supplier', ?, 'purchase', ?, ?, ?)"
     )
-      .bind(body.account_id, date, paidAmount, body.supplier_id || null, id, `Purchase ${memoNo} (Edited)`, user.id)
+      .bind(payAccountId, date, paidAmount, body.supplier_id || null, id, `Purchase ${memoNo} (Edited)`, user.id)
       .run();
     if (body.supplier_id) {
       await c.env.DB.prepare(
@@ -534,13 +647,15 @@ purchases.put('/:id', requireRole('admin', 'accounts'), async (c) => {
           id,
           memoNo,
           paidAmount,
-          body.account_id,
-          new Date().toISOString().slice(0, 16).replace('T', ' '),
+          payAccountId,
+          `${date} 12:00`,
           `Cash paid on Purchase ${memoNo}`
         )
         .run();
     }
   }
+
+  await syncAccountBalances(c.env.DB);
 
   await logAudit(
     c.env.DB,
