@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { useOutletContext } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import {
   Plus,
@@ -114,15 +115,20 @@ const inputCls =
 export default function ProductsPage() {
   const { t } = useTranslation();
   const { user } = useAuth();
+  const outletCtx = useOutletContext<{ privacyMode?: boolean } | null>();
+  const privacyMode = Boolean(outletCtx?.privacyMode);
   const isAdmin = user?.role === 'admin';
   const hideCost = user?.role === 'sales';
+  const showFinancials = isAdmin && !privacyMode;
   const fileRef = useRef<HTMLInputElement>(null);
 
   const [variants, setVariants] = useState<VariantRow[]>([]);
   const [search, setSearch] = useState('');
+  const [brandFilter, setBrandFilter] = useState('');
   const [catFilter, setCatFilter] = useState('');
-  const [statusFilter, setStatusFilter] = useState<'all' | 'in' | 'low' | 'out' | 'negative' | 'archived'>('all');
-  const [sortBy, setSortBy] = useState<'name' | 'stock_asc' | 'stock_desc'>('name');
+  const [unitFilter, setUnitFilter] = useState('');
+  const [statusFilter, setStatusFilter] = useState<'all' | 'in' | 'low' | 'out' | 'negative' | 'price_alert' | 'archived'>('all');
+  const [sortBy, setSortBy] = useState<'name' | 'stock_asc' | 'stock_desc' | 'value_desc' | 'margin_asc'>('name');
   const [page, setPage] = useState(1);
   const [perPage, setPerPage] = useState(15);
 
@@ -406,29 +412,31 @@ export default function ProductsPage() {
     URL.revokeObjectURL(url);
   };
 
-  const exportCsv = () => {
-    const header = 'product,variant,sku,category,brand,unit,cost_wac,sale_price,stock_qty,reorder_qty\n';
-    const body = variants
+  const exportCsv = (rowsToExport: VariantRow[] = variants, filename = 'products_export.csv') => {
+    const esc = (val: unknown) => `"${String(val ?? '').replace(/"/g, '""')}"`;
+    const header = 'product,variant,sku,category,brand,unit,cost_wac,sale_price,stock_qty,stock_value,reorder_qty\n';
+    const body = rowsToExport
       .map((v) =>
         [
-          v.product_en,
-          v.variant_en,
-          v.sku,
-          v.sub_category_en,
-          v.brand_en || '',
-          v.unit,
+          esc(v.product_en),
+          esc(v.variant_en),
+          esc(v.sku),
+          esc(v.sub_category_en),
+          esc(v.brand_en || ''),
+          esc(v.unit),
           v.cost_wac ?? 0,
           v.sale_price,
           v.stock_qty,
+          +(Math.max(0, v.stock_qty) * (v.cost_wac ?? 0)).toFixed(2),
           v.reorder_qty,
         ].join(',')
       )
       .join('\n');
-    const blob = new Blob([header + body], { type: 'text/csv' });
+    const blob = new Blob(['\uFEFF' + header + body], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = 'products_export.csv';
+    a.download = filename;
     a.click();
     URL.revokeObjectURL(url);
   };
@@ -543,12 +551,39 @@ export default function ProductsPage() {
     load();
   };
 
+  const getMarginPct = (v: VariantRow): number | null => {
+    if (v.sale_price <= 0) return -999;
+    const cost = Number(v.cost_wac ?? 0);
+    if (cost <= 0) return null;
+    return ((v.sale_price - cost) / v.sale_price) * 100;
+  };
+  const hasPriceAlert = (v: VariantRow): boolean =>
+    v.sale_price <= 0 || (v.cost_wac !== undefined && v.cost_wac > 0 && v.sale_price <= v.cost_wac);
+
   const activeVariants = variants.filter((v) => v.is_active !== 0);
   const archivedCount = variants.filter((v) => v.is_active === 0).length;
   const lowCount = activeVariants.filter((v) => v.stock_qty > 0 && v.stock_qty <= v.reorder_qty).length;
   const outCount = activeVariants.filter((v) => v.stock_qty <= 0).length;
   const negativeCount = activeVariants.filter((v) => v.stock_qty < -0.0001).length;
+  const priceAlertCount = activeVariants.filter(hasPriceAlert).length;
   const totalValue = activeVariants.reduce((s, v) => s + Math.max(0, v.stock_qty) * (v.cost_wac || 0), 0);
+
+  // Auto-narrow categories when a Brand is selected
+  const availableSubCatNames = brandFilter
+    ? Array.from(
+        new Set(
+          activeVariants
+            .filter((v) => (v.brand_en || '__none__') === brandFilter)
+            .map((v) => v.sub_category_en)
+            .filter(Boolean)
+        )
+      ).sort((a, b) => a.localeCompare(b))
+    : subCats.map((s) => s.name_en || '').filter(Boolean);
+
+  const availableUnits = Array.from(new Set(activeVariants.map((v) => v.unit || 'Pcs'))).sort();
+  const hasActiveFilter = Boolean(search || brandFilter || catFilter || unitFilter || statusFilter !== 'all');
+
+  const searchTokens = search.trim().toLowerCase().split(/\s+/).filter(Boolean);
 
   const filtered = variants
     .filter((v) => {
@@ -559,13 +594,20 @@ export default function ProductsPage() {
         return false;
       }
       const matchSearch =
-        v.product_en.toLowerCase().includes(search.toLowerCase()) ||
-        v.variant_en.toLowerCase().includes(search.toLowerCase()) ||
-        (v.sku || '').toLowerCase().includes(search.toLowerCase());
+        searchTokens.length === 0 ||
+        (() => {
+          const hay = `${v.product_en} ${v.variant_en !== 'Standard' ? v.variant_en : ''} ${v.brand_en || ''} ${v.sub_category_en || ''} ${v.sku || ''} ${v.unit || ''}`.toLowerCase();
+          return searchTokens.every((tk) => hay.includes(tk));
+        })();
+      const matchBrand =
+        !brandFilter || (brandFilter === '__none__' ? !v.brand_en : v.brand_en === brandFilter);
       const matchCat = !catFilter || v.sub_category_en === catFilter;
+      const matchUnit = !unitFilter || (v.unit || 'Pcs') === unitFilter;
       const matchStatus =
         statusFilter === 'all' || statusFilter === 'archived'
           ? true
+          : statusFilter === 'price_alert'
+          ? hasPriceAlert(v)
           : statusFilter === 'negative'
           ? v.stock_qty < -0.0001
           : statusFilter === 'out'
@@ -573,13 +615,25 @@ export default function ProductsPage() {
           : statusFilter === 'low'
           ? v.stock_qty > 0 && v.stock_qty <= v.reorder_qty
           : v.stock_qty > v.reorder_qty;
-      return matchSearch && matchCat && matchStatus;
+      return matchSearch && matchBrand && matchCat && matchUnit && matchStatus;
     })
     .sort((a, b) => {
       if (sortBy === 'stock_asc') return a.stock_qty - b.stock_qty;
       if (sortBy === 'stock_desc') return b.stock_qty - a.stock_qty;
+      if (sortBy === 'value_desc') {
+        const va = Math.max(0, a.stock_qty) * (a.cost_wac || 0);
+        const vb = Math.max(0, b.stock_qty) * (b.cost_wac || 0);
+        return vb - va;
+      }
+      if (sortBy === 'margin_asc') {
+        const ma = getMarginPct(a) ?? 9999;
+        const mb = getMarginPct(b) ?? 9999;
+        return ma - mb;
+      }
       return a.product_en.localeCompare(b.product_en);
     });
+
+  const filteredStockValue = filtered.reduce((s, v) => s + Math.max(0, v.stock_qty) * (v.cost_wac || 0), 0);
 
   return (
     <div className="space-y-5">
@@ -631,11 +685,23 @@ export default function ProductsPage() {
                   </button>
                   <button
                     type="button"
-                    onClick={() => { setShowCsvMenu(false); exportCsv(); }}
+                    onClick={() => { setShowCsvMenu(false); exportCsv(variants, 'products_export.csv'); }}
                     className="w-full px-3.5 py-2 text-left hover:bg-[#f8f9fc] flex items-center gap-2 text-slate-700 font-medium"
                   >
-                    <Download className="w-3.5 h-3.5 text-emerald-500" /> Export Products CSV
+                    <Download className="w-3.5 h-3.5 text-emerald-500" /> Export All CSV
                   </button>
+                  {hasActiveFilter && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowCsvMenu(false);
+                        exportCsv(filtered, `products_filtered_${new Date().toISOString().slice(0, 10)}.csv`);
+                      }}
+                      className="w-full px-3.5 py-2 text-left hover:bg-[#f8f9fc] flex items-center gap-2 text-indigo-600 font-semibold"
+                    >
+                      <Download className="w-3.5 h-3.5 text-indigo-500" /> Export Filtered ({filtered.length})
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => { setShowCsvMenu(false); downloadSampleCsv(); }}
@@ -734,7 +800,7 @@ export default function ProductsPage() {
           <div>
             <div className="text-xs font-medium text-slate-400">Stock Value</div>
             <div className="text-2xl font-extrabold text-slate-900 tabular-nums mt-0.5">
-              ৳ {Math.round(totalValue).toLocaleString()}
+              {showFinancials ? `৳ ${Math.round(totalValue).toLocaleString()}` : '•••••'}
             </div>
           </div>
         </div>
@@ -778,62 +844,136 @@ export default function ProductsPage() {
         </div>
       )}
 
-      {/* Filter Bar */}
-      <div className="bg-white rounded-2xl border border-[#eef0f6] shadow-[0_2px_10px_rgba(15,23,42,0.025)] p-3.5 flex flex-wrap items-center gap-2.5">
-        <div className="relative flex-1 min-w-[200px]">
-          <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-          <input
-            type="text"
-            placeholder="Search product name, variant, SKU..."
-            value={search}
-            onChange={(e) => { setSearch(e.target.value); setPage(1); }}
-            className="w-full pl-9 pr-3 py-2 rounded-xl bg-[#f8f9fc] border border-[#eceef5] text-xs font-medium text-slate-700 placeholder:text-slate-400 focus:outline-none focus:bg-white focus:border-indigo-400"
-          />
-        </div>
-        <select
-          value={catFilter}
-          onChange={(e) => { setCatFilter(e.target.value); setPage(1); }}
-          className="px-3 py-2 rounded-xl bg-[#f8f9fc] border border-[#eceef5] text-xs font-medium text-slate-700"
-        >
-          <option value="">All Categories</option>
-          {subCats.map((s) => (
-            <option key={s.id} value={s.name_en}>{s.name_en}</option>
-          ))}
-        </select>
-        <select
-          value={statusFilter}
-          onChange={(e) => { setStatusFilter(e.target.value as 'all' | 'in' | 'low' | 'out' | 'negative' | 'archived'); setPage(1); }}
-          className="px-3 py-2 rounded-xl bg-[#f8f9fc] border border-[#eceef5] text-xs font-medium text-slate-700"
-        >
-          <option value="all">All Active</option>
-          <option value="in">In Stock</option>
-          <option value="low">Low Stock</option>
-          <option value="out">Out of Stock</option>
-          {negativeCount > 0 && <option value="negative">Negative Stock ({negativeCount})</option>}
-          {archivedCount > 0 && <option value="archived">Archived ({archivedCount})</option>}
-        </select>
-        <select
-          value={sortBy}
-          onChange={(e) => setSortBy(e.target.value as 'name' | 'stock_asc' | 'stock_desc')}
-          className="px-3 py-2 rounded-xl bg-[#f8f9fc] border border-[#eceef5] text-xs font-medium text-slate-700"
-        >
-          <option value="name">Name (A - Z)</option>
-          <option value="stock_asc">Stock (Low - High)</option>
-          <option value="stock_desc">Stock (High - Low)</option>
-        </select>
-        {(search || catFilter || statusFilter !== 'all') && (
-          <button
-            type="button"
-            onClick={() => {
-              setSearch('');
-              setCatFilter('');
-              setStatusFilter('all');
+      {/* Clean 1-Row Filter Bar */}
+      <div className="bg-white rounded-2xl border border-[#eef0f6] shadow-[0_2px_10px_rgba(15,23,42,0.025)] p-3.5 space-y-2.5">
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="relative flex-1 min-w-[200px]">
+            <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+            <input
+              type="text"
+              placeholder="Search name, brand, category, SKU (e.g. sq 12/76)..."
+              value={search}
+              onChange={(e) => { setSearch(e.target.value); setPage(1); }}
+              className="w-full pl-9 pr-3 py-2 rounded-xl bg-[#f8f9fc] border border-[#eceef5] text-xs font-medium text-slate-700 placeholder:text-slate-400 focus:outline-none focus:bg-white focus:border-indigo-400"
+            />
+          </div>
+          <select
+            value={brandFilter}
+            onChange={(e) => {
+              const nextBrand = e.target.value;
+              setBrandFilter(nextBrand);
+              if (nextBrand && catFilter) {
+                const validCats = new Set(
+                  activeVariants
+                    .filter((v) => (v.brand_en || '__none__') === nextBrand)
+                    .map((v) => v.sub_category_en)
+                );
+                if (!validCats.has(catFilter)) setCatFilter('');
+              }
               setPage(1);
             }}
-            className="px-3 py-2 rounded-xl bg-[#f4f5fb] hover:bg-indigo-50 text-xs font-semibold text-indigo-600 transition"
+            className="px-3 py-2 rounded-xl bg-[#f8f9fc] border border-[#eceef5] text-xs font-medium text-slate-700"
           >
-            Reset
-          </button>
+            <option value="">All Brands ({brands.length})</option>
+            {brands.map((b) => (
+              <option key={b.id} value={b.name_en}>{b.name_en}</option>
+            ))}
+            <option value="__none__">No Brand</option>
+          </select>
+          <select
+            value={catFilter}
+            onChange={(e) => { setCatFilter(e.target.value); setPage(1); }}
+            className="px-3 py-2 rounded-xl bg-[#f8f9fc] border border-[#eceef5] text-xs font-medium text-slate-700 max-w-[190px]"
+          >
+            <option value="">
+              {brandFilter ? `All in Brand (${availableSubCatNames.length})` : `All Categories (${availableSubCatNames.length})`}
+            </option>
+            {availableSubCatNames.map((name) => (
+              <option key={name} value={name}>{name}</option>
+            ))}
+          </select>
+          {availableUnits.length > 1 && (
+            <select
+              value={unitFilter}
+              onChange={(e) => { setUnitFilter(e.target.value); setPage(1); }}
+              className="px-3 py-2 rounded-xl bg-[#f8f9fc] border border-[#eceef5] text-xs font-medium text-slate-700"
+            >
+              <option value="">All Units</option>
+              {availableUnits.map((u) => (
+                <option key={u} value={u}>{isCoilUnit(u) ? `${u} (Cable)` : u}</option>
+              ))}
+            </select>
+          )}
+          <select
+            value={statusFilter}
+            onChange={(e) => { setStatusFilter(e.target.value as 'all' | 'in' | 'low' | 'out' | 'negative' | 'price_alert' | 'archived'); setPage(1); }}
+            className="px-3 py-2 rounded-xl bg-[#f8f9fc] border border-[#eceef5] text-xs font-medium text-slate-700"
+          >
+            <option value="all">All Active</option>
+            <option value="in">In Stock</option>
+            <option value="low">Low Stock ({lowCount})</option>
+            <option value="out">Out of Stock ({outCount})</option>
+            {negativeCount > 0 && <option value="negative">Negative Stock ({negativeCount})</option>}
+            {isAdmin && priceAlertCount > 0 && (
+              <option value="price_alert">Price Alert — Loss / ৳0 ({priceAlertCount})</option>
+            )}
+            {archivedCount > 0 && <option value="archived">Archived ({archivedCount})</option>}
+          </select>
+          <select
+            value={sortBy}
+            onChange={(e) => setSortBy(e.target.value as 'name' | 'stock_asc' | 'stock_desc' | 'value_desc' | 'margin_asc')}
+            className="px-3 py-2 rounded-xl bg-[#f8f9fc] border border-[#eceef5] text-xs font-medium text-slate-700"
+          >
+            <option value="name">Name (A – Z)</option>
+            <option value="stock_asc">Stock (Low → High)</option>
+            <option value="stock_desc">Stock (High → Low)</option>
+            {showFinancials && <option value="value_desc">Stock Value (High → Low)</option>}
+            {showFinancials && <option value="margin_asc">Margin % (Low → High)</option>}
+          </select>
+          {hasActiveFilter && (
+            <button
+              type="button"
+              onClick={() => {
+                setSearch('');
+                setBrandFilter('');
+                setCatFilter('');
+                setUnitFilter('');
+                setStatusFilter('all');
+                setPage(1);
+              }}
+              className="px-3 py-2 rounded-xl bg-[#f4f5fb] hover:bg-indigo-50 text-xs font-semibold text-indigo-600 transition"
+            >
+              Reset
+            </button>
+          )}
+        </div>
+
+        {/* Filtered Summary Strip (only shown when a filter is active) */}
+        {hasActiveFilter && (
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[#f1f3f9] text-xs">
+            <div className="text-slate-600 tabular-nums">
+              Showing <b className="text-slate-900">{filtered.length}</b> matching product{filtered.length === 1 ? '' : 's'}
+              {isAdmin && (
+                <>
+                  {' '}· Filtered Stock Value:{' '}
+                  <b className="text-indigo-600">
+                    {showFinancials ? `৳ ${Math.round(filteredStockValue).toLocaleString()}` : '•••••'}
+                  </b>
+                </>
+              )}
+            </div>
+            {isAdmin && filtered.length > 0 && (
+              <button
+                type="button"
+                onClick={() =>
+                  exportCsv(filtered, `products_filtered_${new Date().toISOString().slice(0, 10)}.csv`)
+                }
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-[11px] font-semibold transition"
+              >
+                <Download className="w-3 h-3" /> Export Filtered CSV
+              </button>
+            )}
+          </div>
         )}
       </div>
 
@@ -1021,6 +1161,7 @@ export default function ProductsPage() {
                 {isAdmin && <th className="px-3 py-3 text-right">Purchase Price</th>}
                 <th className="px-3 py-3 text-right">Selling Price</th>
                 <th className="px-3 py-3 text-right">Stock</th>
+                {isAdmin && <th className="px-3 py-3 text-right">Stock Value</th>}
                 <th className="px-3 py-3">Status</th>
                 <th className="px-5 py-3 text-right">Actions</th>
               </tr>
@@ -1030,6 +1171,8 @@ export default function ProductsPage() {
                 const isArchived = v.is_active === 0;
                 const canHardDelete = !v.has_history && Math.abs(v.stock_qty) < 1e-4;
                 const canArchive = !isArchived && Boolean(v.has_history) && Math.abs(v.stock_qty) < 1e-4;
+                const marginPct = getMarginPct(v);
+                const lineVal = Math.max(0, v.stock_qty) * (v.cost_wac || 0);
                 const status = isArchived
                   ? { label: 'Archived', cls: 'bg-slate-100 text-slate-500' }
                   : v.stock_qty < -0.0001
@@ -1056,11 +1199,45 @@ export default function ProductsPage() {
                       </span>
                     </td>
                     <td className="px-3 py-3 text-slate-500 text-xs">{v.unit}</td>
-                    {isAdmin && <td className="px-3 py-3 text-right text-slate-600">৳ {(v.cost_wac ?? 0).toFixed(2)}</td>}
-                    <td className="px-3 py-3 text-right font-semibold text-slate-800">৳ {v.sale_price.toFixed(2)}</td>
+                    {isAdmin && (
+                      <td className="px-3 py-3 text-right text-slate-600">
+                        {showFinancials ? `৳ ${(v.cost_wac ?? 0).toFixed(2)}` : '••••'}
+                      </td>
+                    )}
+                    <td className="px-3 py-3 text-right">
+                      <div className={`font-semibold ${v.sale_price <= 0 ? 'text-rose-600' : 'text-slate-800'}`}>
+                        ৳ {v.sale_price.toFixed(2)}
+                      </div>
+                      {showFinancials && (
+                        <div className="mt-0.5">
+                          {v.sale_price <= 0 ? (
+                            <span className="px-1.5 py-0.2 rounded bg-rose-50 text-rose-600 text-[10px] font-bold">
+                              Set Price!
+                            </span>
+                          ) : marginPct !== null ? (
+                            <span
+                              className={`px-1.5 py-0.2 rounded text-[10px] font-bold ${
+                                marginPct <= 0
+                                  ? 'bg-rose-50 text-rose-600'
+                                  : marginPct < 10
+                                  ? 'bg-amber-50 text-amber-700'
+                                  : 'bg-emerald-50 text-emerald-700'
+                              }`}
+                            >
+                              {marginPct <= 0 ? `${marginPct.toFixed(1)}% Loss` : `+${marginPct.toFixed(1)}%`}
+                            </span>
+                          ) : null}
+                        </div>
+                      )}
+                    </td>
                     <td className={`px-3 py-3 text-right font-bold ${v.stock_qty < -0.0001 ? 'text-rose-600' : 'text-slate-900'}`} title={isCoilUnit(v.unit) ? `${v.stock_qty} Coil` : undefined}>
                       {formatStockQty(v.stock_qty, v.unit, gojPerCoil)}
                     </td>
+                    {isAdmin && (
+                      <td className="px-3 py-3 text-right font-semibold text-slate-700">
+                        {showFinancials ? `৳ ${Math.round(lineVal).toLocaleString()}` : '••••'}
+                      </td>
+                    )}
                     <td className="px-3 py-3">
                       <span className={`px-2.5 py-0.5 rounded-lg text-[11px] font-semibold ${status.cls}`}>
                         {status.label}
@@ -1135,7 +1312,7 @@ export default function ProductsPage() {
               })}
               {filtered.length === 0 && (
                 <tr>
-                  <td colSpan={9} className="px-5 py-10 text-center text-xs text-slate-400">
+                  <td colSpan={isAdmin ? 10 : 8} className="px-5 py-10 text-center text-xs text-slate-400">
                     No products found.
                   </td>
                 </tr>
