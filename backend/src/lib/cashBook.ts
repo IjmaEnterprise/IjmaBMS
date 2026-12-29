@@ -518,7 +518,7 @@ export async function getCashBookData(
   const cashBankIds = new Set<number>();
   for (const a of openingLedger.accounts) {
     accNameMap.set(a.id, a.name);
-    if (a.is_active && (a.type === 'cash' || a.type === 'bank')) {
+    if (a.type === 'cash' || a.type === 'bank') {
       cashBankIds.add(a.id);
     }
   }
