@@ -84,7 +84,7 @@ export default function Layout() {
         label: 'Inventory & Khata',
         items: [
           { to: '/products', label: t('products'), keywords: 'product stock item variant wire coil goj low stock', icon: Package, roles: ['admin', 'sales', 'accounts'] },
-          { to: '/customers', label: t('customers'), keywords: 'customer supplier khata due payment collect', icon: Users, roles: ['admin', 'sales', 'accounts'] },
+          { to: '/customers', label: t('customers'), keywords: 'customer supplier khata due payment collect electrician technician mistri referrer motorcycle', icon: Users, roles: ['admin', 'sales', 'accounts'] },
         ],
       },
       {

@@ -5,6 +5,7 @@ import { api } from '../api';
 import { useAuth } from '../AuthContext';
 import ProductSearchSelect from '../components/ProductSearchSelect';
 import PartySearchSelect from '../components/PartySearchSelect';
+import ReferrerSearchSelect, { type SearchableReferrer } from '../components/ReferrerSearchSelect';
 import { formatCoilStock, isCoilUnit } from '../lib/units';
 import NumInput from '../components/NumInput';
 
@@ -70,6 +71,7 @@ interface SaleDraftRow {
   customer_phone: string;
   customer_address: string;
   reference: string;
+  referrer_id?: number | null;
   less_commission: number;
   delivery_cost: number;
   paid_amount: number;
@@ -127,6 +129,7 @@ export default function SalesPage() {
 
   const [variants, setVariants] = useState<VariantOption[]>([]);
   const [customers, setCustomers] = useState<Customer[]>([]);
+  const [referrers, setReferrers] = useState<SearchableReferrer[]>([]);
   const [accounts, setAccounts] = useState<Account[]>([]);
   const [history, setHistory] = useState<SaleRow[]>([]);
 
@@ -137,6 +140,9 @@ export default function SalesPage() {
   const [phone, setPhone] = useState('');
   const [address, setAddress] = useState('');
   const [reference, setReference] = useState('');
+  const [referrerId, setReferrerId] = useState('');
+  const [showNewRef, setShowNewRef] = useState(false);
+  const [newRef, setNewRef] = useState({ name: '', type: 'Electrician', phone: '', address: '', id_number: '' });
   const [previousDue, setPreviousDue] = useState(0);
 
   const [lines, setLines] = useState<Line[]>(Array.from({ length: 5 }, emptyLine));
@@ -233,6 +239,7 @@ export default function SalesPage() {
     api<{ memo_no: string }>('/api/sales/next-memo-no').then((r) => setMemoNo(r.memo_no));
     api<{ items: VariantOption[] }>('/api/catalog/variants').then((r) => setVariants(r.items));
     api<{ items: Customer[] }>('/api/parties/customers').then((r) => setCustomers(r.items));
+    api<{ items: SearchableReferrer[] }>('/api/referrers').then((r) => setReferrers(r.items || [])).catch(() => {});
     api<{ accounts: Account[] }>('/api/settings/accounts').then((r) => setAccounts(r.accounts));
     api<{ items: SaleRow[] }>('/api/sales').then((r) => setHistory(r.items));
     api<{ settings: Record<string, string> }>('/api/settings').then((r) => {
@@ -394,6 +401,7 @@ export default function SalesPage() {
     setPhone('');
     setAddress('');
     setReference('');
+    setReferrerId('');
     setPreviousDue(0);
     setLines(Array.from({ length: 5 }, emptyLine));
     setDeliveryCost('0');
@@ -412,6 +420,7 @@ export default function SalesPage() {
         customer_phone: string;
         customer_address: string;
         reference: string;
+        referrer_id?: number | null;
         date: string;
         less_commission: number;
         delivery_cost: number;
@@ -451,6 +460,7 @@ export default function SalesPage() {
     setPhone(s.customer_phone || '');
     setAddress(s.customer_address || '');
     setReference(s.reference || '');
+    setReferrerId(s.referrer_id ? String(s.referrer_id) : '');
     setPreviousDue(s.previous_balance || 0);
     setDeliveryCost(String(s.delivery_cost || 0));
     setLessCommission(String(s.less_commission || 0));
@@ -493,6 +503,7 @@ export default function SalesPage() {
     setPhone(d.customer_phone || '');
     setAddress(d.customer_address || '');
     setReference(d.reference || '');
+    setReferrerId(d.referrer_id ? String(d.referrer_id) : '');
     setDeliveryCost(String(d.delivery_cost || 0));
     setLessCommission(String(d.less_commission || 0));
     setPaidAmount(String(d.paid_amount || 0));
@@ -535,6 +546,7 @@ export default function SalesPage() {
           customer_phone: phone,
           customer_address: address,
           reference,
+          referrer_id: referrerId ? Number(referrerId) : null,
           less_commission: less,
           delivery_cost: delCost,
           paid_amount: paid,
@@ -653,6 +665,7 @@ export default function SalesPage() {
           customer_phone: phone,
           customer_address: address,
           reference,
+          referrer_id: referrerId ? Number(referrerId) : null,
           date,
           less_commission: less,
           delivery_cost: delCost,
@@ -1185,14 +1198,120 @@ export default function SalesPage() {
               className="w-full px-3 py-2 rounded-xl bg-[#f8f9fc] border border-[#eceef5] text-sm text-slate-800 focus:bg-white focus:border-indigo-400 focus:outline-none"
             />    </div>
           <div>
-            <label className="block text-[11px] font-semibold text-slate-500 mb-1">Reference / Electric Worker</label>
-            <input
-              type="text"
-              placeholder="Electric worker name / Order ref..."
-              value={reference}
-              onChange={(e) => setReference(e.target.value)}
-              className="w-full px-3 py-2 rounded-xl bg-[#f8f9fc] border border-[#eceef5] text-sm text-slate-800 focus:bg-white focus:border-indigo-400 focus:outline-none"
-            />    </div>    </div>
+            <label className="block text-[11px] font-semibold text-slate-500 mb-1">Reference / Electrician / Technician</label>
+            <div className="flex gap-1.5">
+              <ReferrerSearchSelect
+                referrers={referrers}
+                referrerId={referrerId}
+                referenceText={reference}
+                onSelect={(rid, rText) => {
+                  setReferrerId(rid);
+                  setReference(rText);
+                }}
+              />
+              <button
+                type="button"
+                onClick={() => setShowNewRef(true)}
+                title="Quick Add Electrician / Technician"
+                className="px-2.5 py-2 rounded-xl border border-[#eceef5] bg-[#f8f9fc] text-indigo-600 hover:bg-indigo-50 hover:border-indigo-200 print:hidden shrink-0"
+              >
+                <Plus className="w-4 h-4" />
+              </button>
+            </div>    </div>    </div>
+
+        {showNewRef && (
+          <div className="fixed inset-0 bg-slate-900/35 backdrop-blur-[2px] z-50 flex items-center justify-center p-4 print:hidden">
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                if (!newRef.name.trim()) return;
+                const res = await api<{ id: number }>('/api/referrers', {
+                  method: 'POST',
+                  body: JSON.stringify(newRef),
+                });
+                const list = await api<{ items: SearchableReferrer[] }>('/api/referrers');
+                setReferrers(list.items || []);
+                setReferrerId(String(res.id));
+                setReference(newRef.name.trim());
+                setNewRef({ name: '', type: 'Electrician', phone: '', address: '', id_number: '' });
+                setShowNewRef(false);
+              }}
+              className="w-full max-w-md bg-white rounded-2xl shadow-2xl border border-[#eef0f6] p-6 space-y-3.5"
+            >
+              <div className="flex items-center justify-between border-b border-[#f1f3f9] pb-2.5">
+                <div>
+                  <h3 className="text-base font-bold text-slate-900">Quick Add Technician / Referrer</h3>
+                  <p className="text-xs text-slate-400">You can add photos &amp; ID card later in Customers → Technicians</p>
+                </div>
+                <button type="button" onClick={() => setShowNewRef(false)} className="text-slate-400 hover:text-slate-700 font-bold">✕</button>
+              </div>
+              <div>
+                <label className="block text-[11px] font-semibold text-slate-500 mb-1">Full Name *</label>
+                <input
+                  type="text"
+                  required
+                  placeholder="e.g. আশরাফুল ইসলাম"
+                  value={newRef.name}
+                  onChange={(e) => setNewRef({ ...newRef, name: e.target.value })}
+                  className="w-full px-3 py-2 rounded-xl bg-[#f8f9fc] border border-[#eceef5] text-sm"
+                />
+              </div>
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-[11px] font-semibold text-slate-500 mb-1">Type *</label>
+                  <select
+                    value={newRef.type}
+                    onChange={(e) => setNewRef({ ...newRef, type: e.target.value })}
+                    className="w-full px-3 py-2 rounded-xl bg-[#f8f9fc] border border-[#eceef5] text-sm"
+                  >
+                    <option value="Electrician">Electrician</option>
+                    <option value="Motorcycle Technician">Motorcycle Technician</option>
+                    <option value="Plumber">Plumber</option>
+                    <option value="Contractor">Contractor</option>
+                    <option value="Mason / Mistri">Mason / Mistri</option>
+                    <option value="Other">Other</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-[11px] font-semibold text-slate-500 mb-1">Phone</label>
+                  <input
+                    type="text"
+                    placeholder="01XXXXXXXXX"
+                    value={newRef.phone}
+                    onChange={(e) => setNewRef({ ...newRef, phone: e.target.value })}
+                    className="w-full px-3 py-2 rounded-xl bg-[#f8f9fc] border border-[#eceef5] text-sm"
+                  />
+                </div>
+              </div>
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-[11px] font-semibold text-slate-500 mb-1">Address</label>
+                  <input
+                    type="text"
+                    placeholder="Village / Bazar"
+                    value={newRef.address}
+                    onChange={(e) => setNewRef({ ...newRef, address: e.target.value })}
+                    className="w-full px-3 py-2 rounded-xl bg-[#f8f9fc] border border-[#eceef5] text-sm"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-semibold text-slate-500 mb-1">NID / ID Number</label>
+                  <input
+                    type="text"
+                    placeholder="Optional"
+                    value={newRef.id_number}
+                    onChange={(e) => setNewRef({ ...newRef, id_number: e.target.value })}
+                    className="w-full px-3 py-2 rounded-xl bg-[#f8f9fc] border border-[#eceef5] text-sm"
+                  />
+                </div>
+              </div>
+              <div className="flex justify-end gap-2 pt-2">
+                <button type="button" onClick={() => setShowNewRef(false)} className="px-4 py-2 rounded-xl text-xs font-semibold text-slate-500 hover:bg-slate-100">Cancel</button>
+                <button type="submit" className="px-4 py-2 rounded-xl bg-indigo-500 hover:bg-indigo-600 text-white text-xs font-semibold shadow-sm shadow-indigo-500/20">Save &amp; Select</button>
+              </div>
+            </form>
+          </div>
+        )}
 
         {showNewCust && (
           <div className="fixed inset-0 bg-black/40 z-50 flex items-center justify-center p-4 print:hidden">

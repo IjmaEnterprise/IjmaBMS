@@ -19,6 +19,7 @@ import {
   type CashCounterItemRow,
   type DraftLineItem,
 } from '../lib/salesDrafts';
+import { ensureReferrerTables } from '../lib/referrers';
 import type { AppVariables, Env } from '../types';
 
 const sales = new Hono<{ Bindings: Env; Variables: AppVariables }>();
@@ -99,6 +100,7 @@ sales.get('/', async (c) => {
 });
 
 sales.post('/', requireRole('admin', 'sales', 'accounts'), async (c) => {
+  await ensureReferrerTables(c.env.DB);
   const user = c.get('user');
   const body = await c.req.json<{
     memo_no?: string;
@@ -107,6 +109,7 @@ sales.post('/', requireRole('admin', 'sales', 'accounts'), async (c) => {
     customer_phone?: string;
     customer_address?: string;
     reference?: string;
+    referrer_id?: number | null;
     date?: string;
     less_commission?: number;
     delivery_cost?: number;
@@ -203,10 +206,10 @@ sales.post('/', requireRole('admin', 'sales', 'accounts'), async (c) => {
   const saleRes = await c.env.DB.prepare(
     `INSERT INTO sales (
        memo_no, customer_id, customer_name, customer_phone, customer_address,
-       reference, date, subtotal, item_discount, less_commission, delivery_cost,
+       reference, referrer_id, date, subtotal, item_discount, less_commission, delivery_cost,
        net_total, previous_balance, total_receivable, paid_amount, closing_balance,
        total_profit, account_id, notes, user_id
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   )
     .bind(
       memoNo,
@@ -215,6 +218,7 @@ sales.post('/', requireRole('admin', 'sales', 'accounts'), async (c) => {
       (body.customer_phone ?? '').trim(),
       (body.customer_address ?? '').trim(),
       (body.reference ?? '').trim(),
+      body.referrer_id ? Number(body.referrer_id) : null,
       date,
       subtotal,
       itemDiscount,
@@ -377,6 +381,7 @@ sales.get('/drafts', async (c) => {
 
 sales.post('/drafts', requireRole('admin', 'sales', 'accounts'), async (c) => {
   await ensureDraftAndCounterTables(c.env.DB);
+  await ensureReferrerTables(c.env.DB);
   const user = c.get('user');
   const body = await c.req.json<{
     title?: string;
@@ -386,6 +391,7 @@ sales.post('/drafts', requireRole('admin', 'sales', 'accounts'), async (c) => {
     customer_phone?: string;
     customer_address?: string;
     reference?: string;
+    referrer_id?: number | null;
     less_commission?: number;
     delivery_cost?: number;
     paid_amount?: number;
@@ -409,9 +415,9 @@ sales.post('/drafts', requireRole('admin', 'sales', 'accounts'), async (c) => {
   const res = await c.env.DB.prepare(
     `INSERT INTO sale_drafts (
        draft_no, title, date, customer_id, customer_name, customer_phone,
-       customer_address, reference, less_commission, delivery_cost, paid_amount,
+       customer_address, reference, referrer_id, less_commission, delivery_cost, paid_amount,
        account_id, notes, items_json, subtotal, net_total, status, created_by
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'draft', ?)`
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'draft', ?)`
   )
     .bind(
       draftNo,
@@ -422,6 +428,7 @@ sales.post('/drafts', requireRole('admin', 'sales', 'accounts'), async (c) => {
       (body.customer_phone ?? '').trim(),
       (body.customer_address ?? '').trim(),
       (body.reference ?? '').trim(),
+      body.referrer_id ? Number(body.referrer_id) : null,
       lessCommission,
       deliveryCost,
       Number(body.paid_amount || 0),
@@ -439,6 +446,7 @@ sales.post('/drafts', requireRole('admin', 'sales', 'accounts'), async (c) => {
 
 sales.put('/drafts/:id', requireRole('admin', 'sales', 'accounts'), async (c) => {
   await ensureDraftAndCounterTables(c.env.DB);
+  await ensureReferrerTables(c.env.DB);
   const id = Number(c.req.param('id'));
   const existing = await c.env.DB.prepare('SELECT id, draft_no FROM sale_drafts WHERE id = ?').bind(id).first<{ id: number; draft_no: string }>();
   if (!existing) return c.json({ error: 'Draft not found' }, 404);
@@ -451,6 +459,7 @@ sales.put('/drafts/:id', requireRole('admin', 'sales', 'accounts'), async (c) =>
     customer_phone?: string;
     customer_address?: string;
     reference?: string;
+    referrer_id?: number | null;
     less_commission?: number;
     delivery_cost?: number;
     paid_amount?: number;
@@ -471,7 +480,7 @@ sales.put('/drafts/:id', requireRole('admin', 'sales', 'accounts'), async (c) =>
   await c.env.DB.prepare(
     `UPDATE sale_drafts
      SET title = ?, date = ?, customer_id = ?, customer_name = ?, customer_phone = ?,
-         customer_address = ?, reference = ?, less_commission = ?, delivery_cost = ?,
+         customer_address = ?, reference = ?, referrer_id = ?, less_commission = ?, delivery_cost = ?,
          paid_amount = ?, account_id = ?, notes = ?, items_json = ?,
          subtotal = ?, net_total = ?, updated_at = datetime('now')
      WHERE id = ?`
@@ -484,6 +493,7 @@ sales.put('/drafts/:id', requireRole('admin', 'sales', 'accounts'), async (c) =>
       (body.customer_phone ?? '').trim(),
       (body.customer_address ?? '').trim(),
       (body.reference ?? '').trim(),
+      body.referrer_id ? Number(body.referrer_id) : null,
       lessCommission,
       deliveryCost,
       Number(body.paid_amount || 0),
@@ -881,6 +891,7 @@ sales.get('/:id', async (c) => {
 });
 
 sales.put('/:id', requireRole('admin', 'sales', 'accounts'), async (c) => {
+  await ensureReferrerTables(c.env.DB);
   const id = Number(c.req.param('id'));
   const user = c.get('user');
   const old = await c.env.DB.prepare('SELECT * FROM sales WHERE id = ?').bind(id).first<{
@@ -901,6 +912,7 @@ sales.put('/:id', requireRole('admin', 'sales', 'accounts'), async (c) => {
     customer_phone?: string;
     customer_address?: string;
     reference?: string;
+    referrer_id?: number | null;
     date?: string;
     less_commission?: number;
     delivery_cost?: number;
@@ -1014,7 +1026,7 @@ sales.put('/:id', requireRole('admin', 'sales', 'accounts'), async (c) => {
   await c.env.DB.prepare(
     `UPDATE sales SET
        memo_no = ?, customer_id = ?, customer_name = ?, customer_phone = ?,
-       customer_address = ?, reference = ?, date = ?, subtotal = ?, item_discount = ?,
+       customer_address = ?, reference = ?, referrer_id = ?, date = ?, subtotal = ?, item_discount = ?,
        less_commission = ?, delivery_cost = ?, net_total = ?, previous_balance = ?,
        total_receivable = ?, paid_amount = ?, closing_balance = ?, total_profit = ?,
        account_id = ?, notes = ?
@@ -1023,7 +1035,8 @@ sales.put('/:id', requireRole('admin', 'sales', 'accounts'), async (c) => {
     .bind(
       memoNo, body.customer_id || null, (body.customer_name ?? '').trim(),
       (body.customer_phone ?? '').trim(), (body.customer_address ?? '').trim(),
-      (body.reference ?? '').trim(), date, subtotal, itemDiscount, lessCommission,
+      (body.reference ?? '').trim(), body.referrer_id ? Number(body.referrer_id) : null,
+      date, subtotal, itemDiscount, lessCommission,
       deliveryCost, netTotal, previousBalance, totalReceivable, paidAmount,
       closingBalance, 0, body.account_id || null, (body.notes ?? '').trim(), id
     )

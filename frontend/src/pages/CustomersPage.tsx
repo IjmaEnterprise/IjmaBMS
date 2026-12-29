@@ -1,7 +1,9 @@
 import { useEffect, useMemo, useState } from 'react';
+import { useOutletContext, useSearchParams } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
-import { Plus, History, Edit2, Link2, Zap, CheckCircle2, Search, Users, Wallet, AlertCircle, X } from 'lucide-react';
+import { Plus, History, Edit2, Link2, Zap, CheckCircle2, Search, Users, Wallet, AlertCircle, X, Wrench } from 'lucide-react';
 import { api } from '../api';
+import TechniciansPanel from '../components/TechniciansPanel';
 
 interface Party {
   id: number;
@@ -61,7 +63,19 @@ const inputCls =
 
 export default function CustomersPage() {
   const { t } = useTranslation();
-  const [tab, setTab] = useState<'customers' | 'suppliers'>('customers');
+  const outletCtx = useOutletContext<{ privacyMode?: boolean } | null>();
+  const privacyMode = Boolean(outletCtx?.privacyMode);
+  const [searchParams, setSearchParams] = useSearchParams();
+  const initialTab = searchParams.get('tab');
+  const [tab, setTab] = useState<'customers' | 'suppliers' | 'referrers'>(
+    initialTab === 'suppliers' || initialTab === 'referrers' ? initialTab : 'customers'
+  );
+  useEffect(() => {
+    const qTab = searchParams.get('tab');
+    if (qTab === 'customers' || qTab === 'suppliers' || qTab === 'referrers') {
+      setTab(qTab);
+    }
+  }, [searchParams]);
   const [items, setItems] = useState<Party[]>([]);
   const [search, setSearch] = useState('');
   const [dueOnly, setDueOnly] = useState(false);
@@ -95,6 +109,7 @@ export default function CustomersPage() {
   });
 
   const load = () => {
+    if (tab === 'referrers') return;
     api<{ items: Party[] }>(`/api/parties/${tab}`).then((r) => setItems(r.items));
   };
 
@@ -134,7 +149,7 @@ export default function CustomersPage() {
   };
 
   useEffect(() => {
-    load();
+    if (tab !== 'referrers') load();
   }, [tab]);
 
   const handleCreate = async (e: React.FormEvent) => {
@@ -178,41 +193,57 @@ export default function CustomersPage() {
         <div>
           <h1 className="text-lg font-extrabold tracking-tight text-slate-900">{t('customers')} &amp; Khata</h1>
           <p className="text-xs text-slate-400 mt-0.5">
-            Track customer receivables, supplier payables, due collections &amp; memo allocations
+            Track customer receivables, supplier payables &amp; electrician/technician referral performance
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <div className="inline-flex rounded-xl bg-white border border-[#eceef5] p-1">
+          <div className="inline-flex flex-wrap rounded-xl bg-white border border-[#eceef5] p-1">
             <button
               type="button"
-              onClick={() => setTab('customers')}
+              onClick={() => { setTab('customers'); setSearchParams({}); }}
               className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
                 tab === 'customers' ? 'bg-indigo-500 text-white shadow-xs' : 'text-slate-500 hover:text-slate-900'
               }`}
             >
-              Customers (Retailers)
+              Customers
             </button>
             <button
               type="button"
-              onClick={() => setTab('suppliers')}
+              onClick={() => { setTab('suppliers'); setSearchParams({ tab: 'suppliers' }); }}
               className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
                 tab === 'suppliers' ? 'bg-indigo-500 text-white shadow-xs' : 'text-slate-500 hover:text-slate-900'
               }`}
             >
               Suppliers
             </button>
+            <button
+              type="button"
+              onClick={() => { setTab('referrers'); setSearchParams({ tab: 'referrers' }); }}
+              className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
+                tab === 'referrers' ? 'bg-indigo-500 text-white shadow-xs' : 'text-slate-500 hover:text-slate-900'
+              }`}
+            >
+              <Wrench className="w-3.5 h-3.5" />
+              <span>Technicians / Referrers</span>
+            </button>
           </div>
-          <button
-            type="button"
-            onClick={() => setShowAdd(!showAdd)}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-indigo-500 hover:bg-indigo-600 text-white font-semibold text-xs shadow-sm shadow-indigo-500/20 transition"
-          >
-            <Plus className="w-3.5 h-3.5" /> Add {tab === 'customers' ? 'Customer' : 'Supplier'}
-          </button>
+          {tab !== 'referrers' && (
+            <button
+              type="button"
+              onClick={() => setShowAdd(!showAdd)}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-indigo-500 hover:bg-indigo-600 text-white font-semibold text-xs shadow-sm shadow-indigo-500/20 transition"
+            >
+              <Plus className="w-3.5 h-3.5" /> Add {tab === 'customers' ? 'Customer' : 'Supplier'}
+            </button>
+          )}
         </div>
       </div>
 
+      {tab === 'referrers' ? (
+        <TechniciansPanel privacyMode={privacyMode} />
+      ) : (
+      <>
       {/* 3 Summary KPI Cards */}
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
         <div className="bg-white rounded-2xl border border-[#eef0f6] shadow-[0_2px_10px_rgba(15,23,42,0.025)] p-5 flex items-center gap-3.5">
@@ -968,6 +999,8 @@ export default function CustomersPage() {
           </div>
         );
       })()}
+      </>
+      )}
     </div>
   );
 }

@@ -5,6 +5,7 @@ import { syncAccountBalances } from '../lib/cashflow';
 import { logAudit } from '../lib/audit';
 import { ensureLiabilityFundTables } from '../lib/liabilityFunds';
 import { ensureDraftAndCounterTables } from '../lib/salesDrafts';
+import { ensureReferrerTables } from '../lib/referrers';
 import { buildRawSqlDump, computeBackupDigest, type SqlDumpTable } from '../lib/backupSql';
 import type { AppVariables, Env } from '../types';
 
@@ -103,6 +104,7 @@ const BACKUP_TABLES_INSERT_ORDER = [
   'accounts',
   'suppliers',
   'customers',
+  'referrers',
   'main_categories',
   'sub_categories',
   'brands',
@@ -142,6 +144,7 @@ const BACKUP_TABLES_INSERT_ORDER = [
 async function ensureAllExtensionTables(db: D1Database): Promise<void> {
   await ensureLiabilityFundTables(db);
   await ensureDraftAndCounterTables(db);
+  await ensureReferrerTables(db, true);
   await db
     .prepare(
       `CREATE TABLE IF NOT EXISTS payment_allocations (
