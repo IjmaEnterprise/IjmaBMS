@@ -158,6 +158,14 @@ function formatTypeLabel(sub: string, txType: string): { label: string; cls: str
   return { label: k || 'TX', cls: 'bg-slate-100 text-slate-600' };
 }
 
+const REVERSE_REASONS = [
+  'Wrong entry',
+  'Duplicate entry',
+  'Customer cancelled',
+  'Wrong wallet or amount',
+  'Other',
+];
+
 function shiftDate(daysAgo: number): string {
   const d = new Date();
   d.setDate(d.getDate() - daysAgo);
@@ -179,6 +187,18 @@ export default function MobileServicesPage() {
   const [err, setErr] = useState('');
   const [viewTx, setViewTx] = useState<MobileTx | null>(null);
   const [editTx, setEditTx] = useState<MobileTx | null>(null);
+
+  // Safe Reverse & Restore state (reason + CONFIRM guard for past-date records)
+  const [showReversePanel, setShowReversePanel] = useState(false);
+  const [reverseReason, setReverseReason] = useState(REVERSE_REASONS[0]);
+  const [reverseNote, setReverseNote] = useState('');
+  const [reverseConfirmText, setReverseConfirmText] = useState('');
+  const [reverseBusy, setReverseBusy] = useState(false);
+  const [lastReversedTx, setLastReversedTx] = useState<MobileTx | null>(null);
+  const [restoreTarget, setRestoreTarget] = useState<MobileTx | null>(null);
+  const [restoreConfirmText, setRestoreConfirmText] = useState('');
+  const [restoreBusy, setRestoreBusy] = useState(false);
+  const [showReversedRows, setShowReversedRows] = useState(false);
 
   // Manage Wallets Modal (Add / Edit / Logo / Hide)
   const [showManageWallets, setShowManageWallets] = useState(false);
@@ -305,7 +325,7 @@ export default function MobileServicesPage() {
 
   useEffect(() => {
     setTxPage(1);
-  }, [fSearch, fDueOnly]);
+  }, [fSearch, fDueOnly, showReversedRows]);
 
   const flash = (m: string, isErr = false) => {
     if (isErr) setErr(m);
@@ -447,15 +467,79 @@ export default function MobileServicesPage() {
     }
   };
 
+  const reversedCount = useMemo(
+    () => txs.filter((t) => t.status === 'reversed').length,
+    [txs]
+  );
+
   const filteredTxs = useMemo(() => {
     const q = fSearch.trim().toLowerCase();
     return txs.filter((t) => {
+      // Keep daily history spotless: hide reversed & reversal audit rows unless "Show Reversed" is toggled on
+      if (t.sub_type === 'reversal') return false;
+      if (!showReversedRows && t.status === 'reversed') return false;
       if (fDueOnly && !(Number(t.due_amount || 0) > 0 && t.status === 'completed')) return false;
       if (!q) return true;
       const hay = `${t.account_name} ${t.customer_name || ''} ${t.customer_phone || ''} ${t.note || ''} ${t.sub_type || t.tx_type}`.toLowerCase();
       return hay.includes(q);
     });
-  }, [txs, fSearch, fDueOnly]);
+  }, [txs, fSearch, fDueOnly, showReversedRows]);
+
+  const openViewTx = (t: MobileTx) => {
+    setViewTx(t);
+    setShowReversePanel(false);
+    setReverseReason(REVERSE_REASONS[0]);
+    setReverseNote('');
+    setReverseConfirmText('');
+  };
+
+  const openRestoreModal = (t: MobileTx) => {
+    setRestoreTarget(t);
+    setRestoreConfirmText('');
+  };
+
+  const handleConfirmReverse = async () => {
+    if (!viewTx || reverseBusy) return;
+    const isOld = viewTx.date < today;
+    if (isOld && reverseConfirmText.trim().toUpperCase() !== 'CONFIRM') return;
+    const fullReason = reverseNote.trim() ? `${reverseReason} — ${reverseNote.trim()}` : reverseReason;
+    setReverseBusy(true);
+    try {
+      await api(`/api/mobile/tx/${viewTx.id}/reverse`, {
+        method: 'POST',
+        body: JSON.stringify({ reason: fullReason }),
+      });
+      setLastReversedTx({ ...viewTx, status: 'reversed' });
+      setViewTx(null);
+      setShowReversePanel(false);
+      flash(`Reversed #${viewTx.id} (৳${Number(viewTx.amount).toFixed(2)} on ${viewTx.account_name}).`);
+      await loadData();
+    } catch (ex: unknown) {
+      flash(ex instanceof Error ? ex.message : 'Reverse failed', true);
+    } finally {
+      setReverseBusy(false);
+    }
+  };
+
+  const handleConfirmRestore = async () => {
+    if (!restoreTarget || restoreBusy) return;
+    const isOld = restoreTarget.date < today;
+    if (isOld && restoreConfirmText.trim().toUpperCase() !== 'CONFIRM') return;
+    setRestoreBusy(true);
+    try {
+      await api(`/api/mobile/tx/${restoreTarget.id}/restore`, { method: 'POST' });
+      if (lastReversedTx?.id === restoreTarget.id) setLastReversedTx(null);
+      const restoredId = restoreTarget.id;
+      setRestoreTarget(null);
+      setRestoreConfirmText('');
+      flash(`Restored Transaction #${restoredId} and synced balances!`);
+      await loadData();
+    } catch (ex: unknown) {
+      flash(ex instanceof Error ? ex.message : 'Restore failed', true);
+    } finally {
+      setRestoreBusy(false);
+    }
+  };
 
   const historyTotals = useMemo(() => {
     return filteredTxs.reduce(
@@ -640,6 +724,25 @@ export default function MobileServicesPage() {
         <div className="px-4 py-2.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 text-xs font-semibold flex items-center justify-between">
           <span>{err}</span>
           <button type="button" onClick={() => setErr('')}>✕</button>
+        </div>
+      )}
+      {lastReversedTx && isAdmin && (
+        <div className="px-4 py-2.5 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 text-xs font-medium flex flex-wrap items-center justify-between gap-2">
+          <span>
+            Reversed <b>TX #{lastReversedTx.id}</b> (৳{Number(lastReversedTx.amount).toFixed(2)} · {lastReversedTx.account_name}). Made a mistake?
+          </span>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => openRestoreModal(lastReversedTx)}
+              className="px-3 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-xs font-semibold transition"
+            >
+              Undo Reverse...
+            </button>
+            <button type="button" onClick={() => setLastReversedTx(null)} className="text-amber-700 hover:text-amber-950 font-bold">
+              ✕
+            </button>
+          </div>
         </div>
       )}
 
@@ -1713,7 +1816,18 @@ export default function MobileServicesPage() {
             >
               Due Only
             </button>
-            {hasHistoryFilters && (
+            {reversedCount > 0 && (
+              <button
+                type="button"
+                onClick={() => setShowReversedRows((v) => !v)}
+                className={`px-3 py-1.5 rounded-xl text-xs font-semibold border transition ${
+                  showReversedRows ? 'bg-rose-50 border-rose-200 text-rose-700' : 'bg-[#f8f9fc] border-[#eceef5] text-slate-500 hover:bg-white'
+                }`}
+              >
+                {showReversedRows ? `Showing Reversed (${reversedCount})` : `Show Reversed (${reversedCount})`}
+              </button>
+            )}
+            {(hasHistoryFilters || showReversedRows) && (
               <button
                 type="button"
                 onClick={() => {
@@ -1724,6 +1838,7 @@ export default function MobileServicesPage() {
                   setFType('');
                   setFSearch('');
                   setFDueOnly(false);
+                  setShowReversedRows(false);
                 }}
                 className="px-2.5 py-1.5 rounded-xl bg-[#f4f5fb] hover:bg-indigo-50 text-xs font-semibold text-indigo-600"
               >
@@ -1774,8 +1889,8 @@ export default function MobileServicesPage() {
                     <td className="px-4 py-2.5 text-right space-x-1 whitespace-nowrap">
                       <button
                         type="button"
-                        onClick={() => setViewTx(t)}
-                        title="View Details"
+                        onClick={() => openViewTx(t)}
+                        title="View Details / Reverse"
                         className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100"
                       >
                         <Eye className="w-3.5 h-3.5" />
@@ -1814,19 +1929,14 @@ export default function MobileServicesPage() {
                           <Edit2 className="w-3.5 h-3.5" />
                         </button>
                       )}
-                      {t.status === 'completed' && t.sub_type !== 'reversal' && (
+                      {t.status === 'reversed' && isAdmin && (
                         <button
                           type="button"
-                          onClick={async () => {
-                            if (!confirm(`Reverse ${badge.label} #${t.id} (৳${Number(t.amount).toFixed(2)} on ${t.account_name})?`)) return;
-                            await api(`/api/mobile/tx/${t.id}/reverse`, { method: 'POST' });
-                            flash('Transaction reversed!');
-                            loadData();
-                          }}
-                          title="Reverse Transaction"
-                          className="p-1.5 rounded-lg text-rose-500 hover:bg-rose-50"
+                          onClick={() => openRestoreModal(t)}
+                          title="Restore this reversed transaction"
+                          className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-emerald-50 hover:bg-emerald-100 text-emerald-700 text-[11px] font-semibold transition"
                         >
-                          <RotateCcw className="w-3.5 h-3.5" />
+                          <RotateCcw className="w-3 h-3" /> Restore
                         </button>
                       )}
                     </td>
@@ -2204,33 +2314,213 @@ export default function MobileServicesPage() {
         </div>
       )}
 
-      {/* View Transaction Modal */}
-      {viewTx && (
-        <div className="fixed inset-0 bg-slate-900/35 backdrop-blur-[2px] z-50 flex items-center justify-center p-4" onClick={() => setViewTx(null)}>
-          <div className="bg-white rounded-2xl border border-[#eef0f6] max-w-md w-full p-6 space-y-4 shadow-2xl" onClick={(e) => e.stopPropagation()}>
-            <div className="flex items-center justify-between border-b border-[#f1f3f9] pb-3">
-              <div className="font-bold text-slate-900">Transaction #{viewTx.id}</div>
-              <button type="button" onClick={() => setViewTx(null)} className="p-1 rounded-lg text-slate-400 hover:bg-slate-100">
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-            <div className="grid grid-cols-2 gap-y-2 text-xs tabular-nums">
-              <div className="text-slate-400">Date</div><div className="font-semibold text-slate-800">{viewTx.date}</div>
-              <div className="text-slate-400">Type</div><div className="font-semibold text-slate-800 uppercase">{viewTx.sub_type || viewTx.tx_type}</div>
-              <div className="text-slate-400">Wallet</div><div className="font-semibold text-slate-800">{viewTx.account_name}</div>
-              <div className="text-slate-400">Status</div><div className="font-semibold text-slate-800 uppercase">{viewTx.status}</div>
-              <div className="text-slate-400">Amount</div><div className="font-bold text-slate-900">৳ {Number(viewTx.amount || 0).toFixed(2)}</div>
-              <div className="text-slate-400">Cash Paid / Recv</div><div className="font-semibold text-slate-800">৳ {Number(viewTx.cash_amount || 0).toFixed(2)}</div>
-              <div className="text-slate-400">Fee / Comm</div><div className="font-semibold text-slate-800">৳ {Number(viewTx.fee_amount || 0).toFixed(2)}</div>
-              <div className="text-slate-400">Profit</div><div className="font-bold text-emerald-600">{privacyMode ? '••••' : `৳ ${Number(viewTx.profit_amount || 0).toFixed(2)}`}</div>
-              <div className="text-slate-400">Due</div><div className="font-bold text-rose-600">৳ {Number(viewTx.due_amount || 0).toFixed(2)}</div>
-              {viewTx.customer_name && <><div className="text-slate-400">Customer</div><div className="font-semibold text-slate-800">{viewTx.customer_name}</div></>}
-              {viewTx.customer_phone && <><div className="text-slate-400">Phone</div><div className="font-semibold text-slate-800">{viewTx.customer_phone}</div></>}
-              {viewTx.note && <><div className="text-slate-400">Note</div><div className="font-semibold text-slate-800">{viewTx.note}</div></>}
+      {/* View Transaction Modal (with Protected Reverse Inside) */}
+      {viewTx && (() => {
+        const isOldRecord = viewTx.date < today;
+        const canReverseHere = (isAdmin || user?.role === 'accounts') && viewTx.status === 'completed' && viewTx.sub_type !== 'reversal';
+        const reverseUnlocked = !isOldRecord || reverseConfirmText.trim().toUpperCase() === 'CONFIRM';
+        return (
+          <div className="fixed inset-0 bg-slate-900/35 backdrop-blur-[2px] z-50 flex items-center justify-center p-4" onClick={() => setViewTx(null)}>
+            <div className="bg-white rounded-2xl border border-[#eef0f6] max-w-md w-full p-6 space-y-4 shadow-2xl max-h-[90vh] overflow-y-auto" onClick={(e) => e.stopPropagation()}>
+              <div className="flex items-center justify-between border-b border-[#f1f3f9] pb-3">
+                <div className="font-bold text-slate-900">Transaction #{viewTx.id}</div>
+                <button type="button" onClick={() => setViewTx(null)} className="p-1 rounded-lg text-slate-400 hover:bg-slate-100">
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+              <div className="grid grid-cols-2 gap-y-2 text-xs tabular-nums">
+                <div className="text-slate-400">Date</div><div className="font-semibold text-slate-800">{viewTx.date}</div>
+                <div className="text-slate-400">Type</div><div className="font-semibold text-slate-800 uppercase">{viewTx.sub_type || viewTx.tx_type}</div>
+                <div className="text-slate-400">Wallet</div><div className="font-semibold text-slate-800">{viewTx.account_name}</div>
+                <div className="text-slate-400">Status</div>
+                <div>
+                  <span className={`px-2 py-0.5 rounded-md text-[10px] font-bold uppercase ${viewTx.status === 'reversed' ? 'bg-rose-50 text-rose-600' : 'bg-emerald-50 text-emerald-700'}`}>
+                    {viewTx.status}
+                  </span>
+                </div>
+                <div className="text-slate-400">Amount</div><div className="font-bold text-slate-900">৳ {Number(viewTx.amount || 0).toFixed(2)}</div>
+                <div className="text-slate-400">Cash Paid / Recv</div><div className="font-semibold text-slate-800">৳ {Number(viewTx.cash_amount || 0).toFixed(2)}</div>
+                <div className="text-slate-400">Fee / Comm</div><div className="font-semibold text-slate-800">৳ {Number(viewTx.fee_amount || 0).toFixed(2)}</div>
+                <div className="text-slate-400">Profit</div><div className="font-bold text-emerald-600">{privacyMode ? '••••' : `৳ ${Number(viewTx.profit_amount || 0).toFixed(2)}`}</div>
+                <div className="text-slate-400">Due</div><div className="font-bold text-rose-600">৳ {Number(viewTx.due_amount || 0).toFixed(2)}</div>
+                {viewTx.customer_name && <><div className="text-slate-400">Customer</div><div className="font-semibold text-slate-800">{viewTx.customer_name}</div></>}
+                {viewTx.customer_phone && <><div className="text-slate-400">Phone</div><div className="font-semibold text-slate-800">{viewTx.customer_phone}</div></>}
+                {viewTx.note && <><div className="text-slate-400">Note</div><div className="font-semibold text-slate-800">{viewTx.note}</div></>}
+              </div>
+
+              {viewTx.status === 'reversed' && isAdmin && (
+                <div className="pt-3 border-t border-[#f1f3f9] flex justify-end">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const target = viewTx;
+                      setViewTx(null);
+                      openRestoreModal(target);
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" /> Restore Transaction...
+                  </button>
+                </div>
+              )}
+
+              {canReverseHere && (
+                <div className="pt-3 border-t border-[#f1f3f9] space-y-3">
+                  {!showReversePanel ? (
+                    <div className="flex items-center justify-between">
+                      <span className="text-[11px] text-slate-400">Wrong entry? Prefer Edit, or reverse safely.</span>
+                      <button
+                        type="button"
+                        onClick={() => setShowReversePanel(true)}
+                        className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-600 text-xs font-semibold transition"
+                      >
+                        <RotateCcw className="w-3.5 h-3.5" /> Reverse Transaction
+                      </button>
+                    </div>
+                  ) : (
+                    <div className="p-3.5 rounded-xl bg-rose-50/70 border border-rose-200 space-y-3">
+                      <div className="flex items-center justify-between">
+                        <span className="text-xs font-bold text-rose-800">Reverse Transaction #{viewTx.id}</span>
+                        <button type="button" onClick={() => setShowReversePanel(false)} className="text-xs text-rose-600 hover:underline">Cancel</button>
+                      </div>
+
+                      {isOldRecord && (
+                        <div className="p-2.5 rounded-lg bg-amber-50 border border-amber-200 text-[11px] text-amber-900 flex items-start gap-2">
+                          <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                          <span>
+                            <b>Past-date record ({viewTx.date}):</b> Reversing this will recalculate Cash Book balances from {viewTx.date} onward.
+                          </span>
+                        </div>
+                      )}
+
+                      <div>
+                        <label className="block text-[11px] font-semibold text-rose-900 mb-1">Reason *</label>
+                        <select
+                          value={reverseReason}
+                          onChange={(e) => setReverseReason(e.target.value)}
+                          className="w-full px-2.5 py-1.5 rounded-lg bg-white border border-rose-200 text-xs font-medium text-slate-800"
+                        >
+                          {REVERSE_REASONS.map((r) => <option key={r} value={r}>{r}</option>)}
+                        </select>
+                      </div>
+
+                      <div>
+                        <label className="block text-[11px] font-semibold text-rose-900 mb-1">Note (Optional)</label>
+                        <input
+                          type="text"
+                          placeholder="Short explanation..."
+                          value={reverseNote}
+                          onChange={(e) => setReverseNote(e.target.value)}
+                          className="w-full px-2.5 py-1.5 rounded-lg bg-white border border-rose-200 text-xs text-slate-800"
+                        />
+                      </div>
+
+                      {isOldRecord && (
+                        <div>
+                          <label className="block text-[11px] font-semibold text-rose-900 mb-1">
+                            Type <span className="font-mono bg-white px-1.5 py-0.5 rounded border border-rose-200">CONFIRM</span> to unlock *
+                          </label>
+                          <input
+                            type="text"
+                            placeholder="Type CONFIRM"
+                            value={reverseConfirmText}
+                            onChange={(e) => setReverseConfirmText(e.target.value)}
+                            className="w-full px-2.5 py-1.5 rounded-lg bg-white border border-rose-300 text-xs font-mono font-bold text-rose-700"
+                          />
+                        </div>
+                      )}
+
+                      <button
+                        type="button"
+                        disabled={!reverseUnlocked || reverseBusy}
+                        onClick={handleConfirmReverse}
+                        className="w-full py-2 rounded-xl bg-rose-600 hover:bg-rose-700 disabled:bg-slate-300 disabled:cursor-not-allowed text-white text-xs font-bold transition"
+                      >
+                        {reverseBusy ? 'Reversing...' : 'Confirm Reverse'}
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
+
+      {/* Safe Restore Confirmation Modal (Used by BOTH Undo Banner & Show Reversed Restore) */}
+      {restoreTarget && (() => {
+        const isOldRecord = restoreTarget.date < today;
+        const restoreUnlocked = !isOldRecord || restoreConfirmText.trim().toUpperCase() === 'CONFIRM';
+        const badge = formatTypeLabel(restoreTarget.sub_type, restoreTarget.tx_type);
+        return (
+          <div className="fixed inset-0 bg-slate-900/40 backdrop-blur-[2px] z-50 flex items-center justify-center p-4" onClick={() => setRestoreTarget(null)}>
+            <div className="bg-white rounded-2xl border border-[#eef0f6] max-w-md w-full p-6 space-y-4 shadow-2xl" onClick={(e) => e.stopPropagation()}>
+              <div className="flex items-start justify-between border-b border-[#f1f3f9] pb-3">
+                <div>
+                  <h3 className="text-base font-bold text-slate-900">Confirm Restore Transaction</h3>
+                  <p className="text-xs text-slate-400 mt-0.5">Double-check details before bringing this entry back</p>
+                </div>
+                <button type="button" onClick={() => setRestoreTarget(null)} className="p-1 rounded-lg text-slate-400 hover:bg-slate-100">
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="rounded-xl bg-[#f8f9fc] border border-[#eceef5] p-3.5 grid grid-cols-2 gap-y-1.5 text-xs tabular-nums">
+                <div className="text-slate-400">Transaction</div><div className="font-bold text-slate-800">#{restoreTarget.id} · {badge.label}</div>
+                <div className="text-slate-400">Date</div><div className="font-semibold text-slate-800">{restoreTarget.date}</div>
+                <div className="text-slate-400">Wallet</div><div className="font-semibold text-slate-800">{restoreTarget.account_name}</div>
+                <div className="text-slate-400">Amount</div><div className="font-bold text-slate-900">৳ {Number(restoreTarget.amount || 0).toFixed(2)}</div>
+                {restoreTarget.customer_name && <><div className="text-slate-400">Customer</div><div className="font-semibold text-slate-800">{restoreTarget.customer_name}</div></>}
+              </div>
+
+              <p className="text-xs text-slate-600">
+                Restoring marks this transaction <b>completed</b> again, removes its reversal audit entry, and re-syncs your Wallet &amp; Cash balances.
+              </p>
+
+              {isOldRecord && (
+                <div className="space-y-2.5 p-3 rounded-xl bg-amber-50 border border-amber-200">
+                  <div className="text-[11px] text-amber-900 flex items-start gap-2">
+                    <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                    <span>
+                      <b>Old Record ({restoreTarget.date}):</b> Restoring a past-date transaction will change Cash Book balances from {restoreTarget.date} onward.
+                    </span>
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-semibold text-amber-950 mb-1">
+                      Type <span className="font-mono bg-white px-1.5 py-0.5 rounded border border-amber-300">CONFIRM</span> to proceed *
+                    </label>
+                    <input
+                      type="text"
+                      placeholder="Type CONFIRM"
+                      value={restoreConfirmText}
+                      onChange={(e) => setRestoreConfirmText(e.target.value)}
+                      className="w-full px-3 py-1.5 rounded-lg bg-white border border-amber-300 text-xs font-mono font-bold text-amber-950"
+                    />
+                  </div>
+                </div>
+              )}
+
+              <div className="flex justify-end gap-2 pt-2 border-t border-[#f1f3f9]">
+                <button
+                  type="button"
+                  onClick={() => setRestoreTarget(null)}
+                  className="px-4 py-2 rounded-xl text-xs font-semibold text-slate-500 hover:bg-slate-100"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  disabled={!restoreUnlocked || restoreBusy}
+                  onClick={handleConfirmRestore}
+                  className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:bg-slate-300 disabled:cursor-not-allowed text-white text-xs font-bold transition"
+                >
+                  {restoreBusy ? 'Restoring...' : 'Confirm Restore'}
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
     </div>
   );
 }

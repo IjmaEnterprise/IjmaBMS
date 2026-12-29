@@ -396,10 +396,18 @@ mobile.put('/tx/:id', async (c) => {
   return c.json({ ok: true });
 });
 
-// Reverse a completed transaction (audit-safe, never deletes)
+// Reverse a completed transaction (audit-safe, requires reason, never hard-deletes)
 mobile.post('/tx/:id/reverse', requireRole('admin', 'accounts'), async (c) => {
   const user = c.get('user');
   const id = Number(c.req.param('id'));
+  let reason = '';
+  try {
+    const body = await c.req.json<{ reason?: string }>();
+    reason = (body?.reason || '').trim();
+  } catch {
+    // allow empty body for backward compatibility
+  }
+
   const tx = await c.env.DB.prepare('SELECT * FROM mobile_transactions WHERE id = ?')
     .bind(id)
     .first<Record<string, unknown>>();
@@ -413,25 +421,10 @@ mobile.post('/tx/:id/reverse', requireRole('admin', 'accounts'), async (c) => {
   const cashAmount = Number(tx.cash_amount || 0);
   const profitAmount = Number(tx.profit_amount || 0);
 
-  if (subType === 'sim_load' || subType === 'mfs_load') {
-    await c.env.DB.prepare('UPDATE accounts SET opening_balance = ROUND(opening_balance + ?, 2) WHERE id = ?').bind(cashAmount, sourceId).run();
-    await c.env.DB.prepare('UPDATE accounts SET opening_balance = ROUND(opening_balance - ?, 2) WHERE id = ?').bind(amount, accountId).run();
-  } else if (subType === 'cash_out') {
-    await c.env.DB.prepare('UPDATE accounts SET opening_balance = ROUND(opening_balance - ?, 2) WHERE id = ?').bind(amount, accountId).run();
-    await c.env.DB.prepare('UPDATE accounts SET opening_balance = ROUND(opening_balance + ?, 2) WHERE id = ?').bind(cashAmount, sourceId).run();
-  } else if (subType === 'transfer') {
-    await c.env.DB.prepare('UPDATE accounts SET opening_balance = ROUND(opening_balance + ?, 2) WHERE id = ?').bind(amount + Number(tx.fee_amount || 0), sourceId).run();
-    await c.env.DB.prepare('UPDATE accounts SET opening_balance = ROUND(opening_balance - ?, 2) WHERE id = ?').bind(amount, accountId).run();
-  } else {
-    await c.env.DB.prepare('UPDATE accounts SET opening_balance = ROUND(opening_balance + ?, 2) WHERE id = ?').bind(amount, accountId).run();
-    if (cashAmount > 0) {
-      await c.env.DB.prepare('UPDATE accounts SET opening_balance = ROUND(opening_balance - ?, 2) WHERE id = ?').bind(cashAmount, sourceId).run();
-    }
-  }
-
   await c.env.DB.prepare("UPDATE mobile_transactions SET status = 'reversed', due_amount = 0 WHERE id = ?").bind(id).run();
 
   const today = new Date().toISOString().slice(0, 10);
+  const revNote = reason ? `Reversal of TX #${id} — ${reason}` : `Reversal of TX #${id}`;
   await c.env.DB.prepare(
     `INSERT INTO mobile_transactions
      (date, tx_type, sub_type, account_id, account_name, source_account_id, amount, commission, fee_amount, cash_amount, cost_ratio_snapshot, profit_amount, paid_amount, due_amount, status, parent_tx_id, note, user_id)
@@ -448,8 +441,58 @@ mobile.post('/tx/:id/reverse', requireRole('admin', 'accounts'), async (c) => {
       Number(tx.cost_ratio_snapshot || 1),
       -profitAmount,
       id,
-      `Reversal of TX #${id}`,
+      revNote,
       user.id
+    )
+    .run();
+
+  await c.env.DB.prepare(
+    'INSERT INTO audit_log (user_id, action, table_name, row_id, details) VALUES (?, ?, ?, ?, ?)'
+  )
+    .bind(user.id, 'reverse_tx', 'mobile_transactions', id, JSON.stringify({ sub_type: subType, amount, reason }))
+    .run();
+
+  await syncAccountBalances(c.env.DB);
+  return c.json({ ok: true });
+});
+
+// Admin-only Restore (Undo Reversal) — restores original transaction, cleans up reversal audit row & re-syncs balances
+mobile.post('/tx/:id/restore', requireRole('admin'), async (c) => {
+  const user = c.get('user');
+  const id = Number(c.req.param('id'));
+  const tx = await c.env.DB.prepare('SELECT * FROM mobile_transactions WHERE id = ?')
+    .bind(id)
+    .first<Record<string, unknown>>();
+  if (!tx) return c.json({ error: 'Transaction not found' }, 404);
+  if (tx.status !== 'reversed') return c.json({ error: 'Only reversed transactions can be restored' }, 400);
+
+  const subType = String(tx.sub_type || 'recharge');
+  const amount = Number(tx.amount || 0);
+  const feeAmount = Number(tx.fee_amount || 0);
+  const paidAmount = Number(tx.paid_amount ?? tx.cash_amount ?? 0);
+
+  const restoredDue =
+    subType === 'sim_load' || subType === 'mfs_load' || subType === 'cash_out' || subType === 'transfer'
+      ? 0
+      : round2(Math.max(0, amount + feeAmount - paidAmount));
+
+  await c.env.DB.prepare("UPDATE mobile_transactions SET status = 'completed', due_amount = ? WHERE id = ?")
+    .bind(restoredDue, id)
+    .run();
+
+  await c.env.DB.prepare("DELETE FROM mobile_transactions WHERE parent_tx_id = ? AND sub_type = 'reversal'")
+    .bind(id)
+    .run();
+
+  await c.env.DB.prepare(
+    'INSERT INTO audit_log (user_id, action, table_name, row_id, details) VALUES (?, ?, ?, ?, ?)'
+  )
+    .bind(
+      user.id,
+      'restore_tx',
+      'mobile_transactions',
+      id,
+      JSON.stringify({ date: tx.date, sub_type: subType, amount, account_name: tx.account_name })
     )
     .run();
 

@@ -242,10 +242,9 @@ export function calculateForwardLedger(events: LedgerEvents): ForwardLedgerResul
     const bal = round2(balMap.get(a.id) ?? 0);
     balances[a.id] = bal;
     accountsOut.push({ ...a, balance: bal });
-    if (a.is_active) {
-      if (isCashOrBank(a.type)) cashBankTotal += bal;
-      else mfsTotal += bal;
-    }
+    // Always include real balances in liquid totals even if a wallet is hidden in MFS UI (is_active = 0)
+    if (isCashOrBank(a.type)) cashBankTotal += bal;
+    else mfsTotal += bal;
   }
 
   b.capital_in = round2(b.capital_in);
