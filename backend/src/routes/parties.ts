@@ -2,6 +2,8 @@ import { Hono } from 'hono';
 import { authMiddleware, requireRole } from '../middleware/auth';
 import { assertPeriodOpen } from '../lib/journal';
 import { getPreviousDueForMemo, recalculatePartyLedger } from '../lib/partyLedger';
+import { syncAccountBalances } from '../lib/cashflow';
+import { logAudit } from '../lib/audit';
 import {
   autoAllocateFifo,
   computeMemoAllocationSummary,
@@ -17,6 +19,26 @@ import type { AppVariables, Env } from '../types';
 
 const parties = new Hono<{ Bindings: Env; Variables: AppVariables }>();
 parties.use('*', authMiddleware);
+
+let payIdemColEnsured = false;
+async function ensurePartyPaymentIdemCol(db: D1Database) {
+  if (payIdemColEnsured) return;
+  try {
+    const info = await db.prepare('PRAGMA table_info(party_payments)').all<{ name: string }>();
+    const cols = new Set(info.results.map((r) => r.name));
+    if (!cols.has('client_request_id')) {
+      await db.prepare('ALTER TABLE party_payments ADD COLUMN client_request_id TEXT').run();
+    }
+    await db
+      .prepare(
+        'CREATE UNIQUE INDEX IF NOT EXISTS idx_party_payments_client_req ON party_payments(client_request_id) WHERE client_request_id IS NOT NULL'
+      )
+      .run();
+    payIdemColEnsured = true;
+  } catch {
+    payIdemColEnsured = true;
+  }
+}
 
 // Dynamic chronological Previous Due lookup for Sales & Purchase forms (New & Edit)
 parties.get('/previous-due', async (c) => {
@@ -51,7 +73,14 @@ parties.get('/customers', async (c) => {
          + COALESCE((SELECT SUM(net_total - paid_amount) FROM sales WHERE customer_id = c.id), 0)
          - COALESCE((SELECT SUM(amount) FROM party_payments WHERE party_type = 'customer' AND party_id = c.id AND payment_type != 'cash_paid'), 0),
          2
-       ) as current_due
+       ) as current_due,
+       COALESCE((SELECT COUNT(*) FROM sales WHERE customer_id = c.id), 0) as memos_count,
+       ROUND(COALESCE((SELECT SUM(net_total) FROM sales WHERE customer_id = c.id), 0), 2) as total_billed,
+       COALESCE((SELECT COUNT(*) FROM party_payments WHERE party_type = 'customer' AND party_id = c.id), 0) as payments_count,
+       MAX(
+         COALESCE((SELECT MAX(date) FROM sales WHERE customer_id = c.id), ''),
+         COALESCE((SELECT MAX(substr(paid_at, 1, 10)) FROM party_payments WHERE party_type = 'customer' AND party_id = c.id), '')
+       ) as last_tx_date
      FROM customers c
      ORDER BY c.id DESC`
   ).all();
@@ -59,6 +88,7 @@ parties.get('/customers', async (c) => {
 });
 
 parties.post('/customers', requireRole('admin', 'sales', 'accounts'), async (c) => {
+  const user = c.get('user');
   const body = await c.req.json<{
     name: string;
     shop?: string;
@@ -68,15 +98,18 @@ parties.post('/customers', requireRole('admin', 'sales', 'accounts'), async (c) 
     point?: string;
     opening_due?: number;
   }>();
-  if (!body.name) return c.json({ error: 'name is required' }, 400);
+  const cleanName = (body.name || '').trim();
+  if (!cleanName) return c.json({ error: 'name is required' }, 400);
 
   const due = Number(body.opening_due ?? 0);
+  if (!Number.isFinite(due)) return c.json({ error: 'Invalid opening_due amount' }, 400);
+
   const res = await c.env.DB.prepare(
     `INSERT INTO customers (name, shop, phone, address, route, point, opening_due, current_due)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
   )
     .bind(
-      body.name.trim(),
+      cleanName,
       (body.shop ?? '').trim(),
       (body.phone ?? '').trim(),
       (body.address ?? '').trim(),
@@ -87,11 +120,19 @@ parties.post('/customers', requireRole('admin', 'sales', 'accounts'), async (c) 
     )
     .run();
 
-  return c.json({ id: res.meta.last_row_id }, 201);
+  const newId = Number(res.meta.last_row_id);
+  await logAudit(c.env.DB, user.id, 'create', 'customers', newId, JSON.stringify({ name: cleanName, opening_due: due }));
+  return c.json({ id: newId }, 201);
 });
 
 parties.patch('/customers/:id', requireRole('admin', 'accounts'), async (c) => {
+  const user = c.get('user');
   const id = Number(c.req.param('id'));
+  const existing = await c.env.DB.prepare('SELECT id, name, opening_due FROM customers WHERE id = ?')
+    .bind(id)
+    .first<{ id: number; name: string; opening_due: number }>();
+  if (!existing) return c.json({ error: 'Customer not found' }, 404);
+
   const body = await c.req.json<{
     name?: string;
     shop?: string;
@@ -99,7 +140,16 @@ parties.patch('/customers/:id', requireRole('admin', 'accounts'), async (c) => {
     address?: string;
     route?: string;
     point?: string;
+    opening_due?: number;
   }>();
+
+  if (body.name !== undefined && !body.name.trim()) {
+    return c.json({ error: 'Customer name cannot be empty' }, 400);
+  }
+  const nextOpening = body.opening_due !== undefined ? Number(body.opening_due) : null;
+  if (nextOpening !== null && !Number.isFinite(nextOpening)) {
+    return c.json({ error: 'Invalid opening_due amount' }, 400);
+  }
 
   await c.env.DB.prepare(
     `UPDATE customers
@@ -108,16 +158,18 @@ parties.patch('/customers/:id', requireRole('admin', 'accounts'), async (c) => {
          phone = COALESCE(?, phone),
          address = COALESCE(?, address),
          route = COALESCE(?, route),
-         point = COALESCE(?, point)
+         point = COALESCE(?, point),
+         opening_due = COALESCE(?, opening_due)
      WHERE id = ?`
   )
     .bind(
-      body.name ?? null,
-      body.shop ?? null,
-      body.phone ?? null,
-      body.address ?? null,
-      body.route ?? null,
-      body.point ?? null,
+      body.name !== undefined ? body.name.trim() : null,
+      body.shop !== undefined ? body.shop.trim() : null,
+      body.phone !== undefined ? body.phone.trim() : null,
+      body.address !== undefined ? body.address.trim() : null,
+      body.route !== undefined ? body.route.trim() : null,
+      body.point !== undefined ? body.point.trim() : null,
+      nextOpening,
       id
     )
     .run();
@@ -127,12 +179,16 @@ parties.patch('/customers/:id', requireRole('admin', 'accounts'), async (c) => {
       .bind(body.name.trim(), id)
       .run();
   }
+  if (nextOpening !== null && Math.abs(nextOpening - Number(existing.opening_due || 0)) >= 0.005) {
+    await recalculatePartyLedger(c.env.DB, 'customer', [id]);
+  }
+  await logAudit(c.env.DB, user.id, 'edit', 'customers', id, JSON.stringify(body));
 
   return c.json({ ok: true });
 });
 
 // --- Suppliers ---
-parties.get('/suppliers', async (c) => {
+parties.get('/suppliers', requireRole('admin', 'accounts'), async (c) => {
   const { results } = await c.env.DB.prepare(
     `SELECT s.*,
        ROUND(
@@ -140,7 +196,14 @@ parties.get('/suppliers', async (c) => {
          + COALESCE((SELECT SUM(final_payable - paid_amount) FROM purchases WHERE supplier_id = s.id), 0)
          - COALESCE((SELECT SUM(amount) FROM party_payments WHERE party_type = 'supplier' AND party_id = s.id AND payment_type != 'cash_paid'), 0),
          2
-       ) as current_due
+       ) as current_due,
+       COALESCE((SELECT COUNT(*) FROM purchases WHERE supplier_id = s.id), 0) as memos_count,
+       ROUND(COALESCE((SELECT SUM(final_payable) FROM purchases WHERE supplier_id = s.id), 0), 2) as total_billed,
+       COALESCE((SELECT COUNT(*) FROM party_payments WHERE party_type = 'supplier' AND party_id = s.id), 0) as payments_count,
+       MAX(
+         COALESCE((SELECT MAX(date) FROM purchases WHERE supplier_id = s.id), ''),
+         COALESCE((SELECT MAX(substr(paid_at, 1, 10)) FROM party_payments WHERE party_type = 'supplier' AND party_id = s.id), '')
+       ) as last_tx_date
      FROM suppliers s
      ORDER BY s.id DESC`
   ).all();
@@ -148,6 +211,7 @@ parties.get('/suppliers', async (c) => {
 });
 
 parties.post('/suppliers', requireRole('admin', 'accounts'), async (c) => {
+  const user = c.get('user');
   const body = await c.req.json<{
     name: string;
     shop?: string;
@@ -155,15 +219,18 @@ parties.post('/suppliers', requireRole('admin', 'accounts'), async (c) => {
     address?: string;
     opening_due?: number;
   }>();
-  if (!body.name) return c.json({ error: 'name is required' }, 400);
+  const cleanName = (body.name || '').trim();
+  if (!cleanName) return c.json({ error: 'name is required' }, 400);
 
   const due = Number(body.opening_due ?? 0);
+  if (!Number.isFinite(due)) return c.json({ error: 'Invalid opening_due amount' }, 400);
+
   const res = await c.env.DB.prepare(
     `INSERT INTO suppliers (name, shop, phone, address, opening_due, current_due)
      VALUES (?, ?, ?, ?, ?, ?)`
   )
     .bind(
-      body.name.trim(),
+      cleanName,
       (body.shop ?? '').trim(),
       (body.phone ?? '').trim(),
       (body.address ?? '').trim(),
@@ -172,11 +239,19 @@ parties.post('/suppliers', requireRole('admin', 'accounts'), async (c) => {
     )
     .run();
 
-  return c.json({ id: res.meta.last_row_id }, 201);
+  const newId = Number(res.meta.last_row_id);
+  await logAudit(c.env.DB, user.id, 'create', 'suppliers', newId, JSON.stringify({ name: cleanName, opening_due: due }));
+  return c.json({ id: newId }, 201);
 });
 
 parties.patch('/suppliers/:id', requireRole('admin', 'accounts'), async (c) => {
+  const user = c.get('user');
   const id = Number(c.req.param('id'));
+  const existing = await c.env.DB.prepare('SELECT id, name, opening_due FROM suppliers WHERE id = ?')
+    .bind(id)
+    .first<{ id: number; name: string; opening_due: number }>();
+  if (!existing) return c.json({ error: 'Supplier not found' }, 404);
+
   const body = await c.req.json<{
     name?: string;
     shop?: string;
@@ -184,6 +259,14 @@ parties.patch('/suppliers/:id', requireRole('admin', 'accounts'), async (c) => {
     address?: string;
     opening_due?: number;
   }>();
+
+  if (body.name !== undefined && !body.name.trim()) {
+    return c.json({ error: 'Supplier name cannot be empty' }, 400);
+  }
+  const nextOpening = body.opening_due !== undefined ? Number(body.opening_due) : null;
+  if (nextOpening !== null && !Number.isFinite(nextOpening)) {
+    return c.json({ error: 'Invalid opening_due amount' }, 400);
+  }
 
   await c.env.DB.prepare(
     `UPDATE suppliers
@@ -195,11 +278,11 @@ parties.patch('/suppliers/:id', requireRole('admin', 'accounts'), async (c) => {
      WHERE id = ?`
   )
     .bind(
-      body.name?.trim() ?? null,
-      body.shop?.trim() ?? null,
-      body.phone?.trim() ?? null,
-      body.address?.trim() ?? null,
-      body.opening_due !== undefined ? Number(body.opening_due) : null,
+      body.name !== undefined ? body.name.trim() : null,
+      body.shop !== undefined ? body.shop.trim() : null,
+      body.phone !== undefined ? body.phone.trim() : null,
+      body.address !== undefined ? body.address.trim() : null,
+      nextOpening,
       id
     )
     .run();
@@ -209,16 +292,71 @@ parties.patch('/suppliers/:id', requireRole('admin', 'accounts'), async (c) => {
       .bind(body.name.trim(), id)
       .run();
   }
+  if (nextOpening !== null && Math.abs(nextOpening - Number(existing.opening_due || 0)) >= 0.005) {
+    await recalculatePartyLedger(c.env.DB, 'supplier', [id]);
+  }
+  await logAudit(c.env.DB, user.id, 'edit', 'suppliers', id, JSON.stringify(body));
 
   return c.json({ ok: true });
 });
 
+// Admin-only Safe Delete for Customers / Suppliers (ONLY allowed when 0 memos, 0 payments, 0 returns & ৳0 opening due)
+parties.delete('/:type/:id', requireRole('admin'), async (c) => {
+  const user = c.get('user');
+  const rawType = c.req.param('type');
+  const type = rawType === 'suppliers' || rawType === 'supplier' ? 'supplier' : rawType === 'customers' || rawType === 'customer' ? 'customer' : null;
+  const id = Number(c.req.param('id'));
+  if (!type || !id) return c.json({ error: 'Invalid party type or id' }, 400);
+
+  const table = type === 'supplier' ? 'suppliers' : 'customers';
+  const existing = await c.env.DB.prepare(`SELECT id, name, opening_due FROM ${table} WHERE id = ?`)
+    .bind(id)
+    .first<{ id: number; name: string; opening_due: number }>();
+  if (!existing) return c.json({ error: 'Party not found' }, 404);
+
+  const [memoC, payC, retC] = await Promise.all([
+    type === 'supplier'
+      ? c.env.DB.prepare('SELECT COUNT(*) as c FROM purchases WHERE supplier_id = ?').bind(id).first<{ c: number }>()
+      : c.env.DB.prepare('SELECT COUNT(*) as c FROM sales WHERE customer_id = ?').bind(id).first<{ c: number }>(),
+    c.env.DB.prepare('SELECT COUNT(*) as c FROM party_payments WHERE party_type = ? AND party_id = ?')
+      .bind(type, id)
+      .first<{ c: number }>(),
+    c.env.DB.prepare('SELECT COUNT(*) as c FROM returns WHERE return_type = ? AND party_id = ?')
+      .bind(type === 'supplier' ? 'purchase_return' : 'sale_return', id)
+      .first<{ c: number }>()
+      .catch(() => ({ c: 0 })),
+  ]);
+
+  const memosCnt = Number(memoC?.c || 0);
+  const paysCnt = Number(payC?.c || 0);
+  const retsCnt = Number(retC?.c || 0);
+  if (memosCnt > 0 || paysCnt > 0 || retsCnt > 0 || Math.abs(Number(existing.opening_due || 0)) > 0.005) {
+    const parts: string[] = [];
+    if (memosCnt > 0) parts.push(`${memosCnt} memo${memosCnt > 1 ? 's' : ''}`);
+    if (paysCnt > 0) parts.push(`${paysCnt} payment${paysCnt > 1 ? 's' : ''}`);
+    if (retsCnt > 0) parts.push(`${retsCnt} return${retsCnt > 1 ? 's' : ''}`);
+    if (Math.abs(Number(existing.opening_due || 0)) > 0.005) parts.push(`non-zero opening balance`);
+    return c.json(
+      { error: `Cannot delete "${existing.name}" because they have transaction history (${parts.join(', ')}).` },
+      400
+    );
+  }
+
+  await c.env.DB.prepare(`DELETE FROM ${table} WHERE id = ?`).bind(id).run();
+  await logAudit(c.env.DB, user.id, 'delete', table, id, JSON.stringify(existing));
+  return c.json({ ok: true, deleted: true });
+});
+
 // --- Party Payments & Advance History (with Bill-by-Bill Payment Allocations) ---
 parties.get('/:type/:id/payments', async (c) => {
+  const user = c.get('user');
   const type = c.req.param('type');
   const id = Number(c.req.param('id'));
   if (type !== 'supplier' && type !== 'customer') {
     return c.json({ error: 'Invalid party type' }, 400);
+  }
+  if (type === 'supplier' && user.role === 'sales') {
+    return c.json({ error: 'Forbidden' }, 403);
   }
   const memoType = type === 'supplier' ? 'purchase' : 'sale';
 
@@ -289,6 +427,7 @@ parties.get('/:type/:id/payments', async (c) => {
 });
 
 parties.post('/:type/:id/payments', requireRole('admin', 'accounts', 'sales'), async (c) => {
+  await ensurePartyPaymentIdemCol(c.env.DB);
   const user = c.get('user');
   const type = c.req.param('type');
   const id = Number(c.req.param('id'));
@@ -298,7 +437,9 @@ parties.post('/:type/:id/payments', requireRole('admin', 'accounts', 'sales'), a
   if (type === 'supplier' && user.role === 'sales') {
     return c.json({ error: 'Forbidden' }, 403);
   }
+
   const body = await c.req.json<{
+    client_request_id?: string;
     amount: number;
     account_id?: number;
     paid_at?: string;
@@ -310,11 +451,34 @@ parties.post('/:type/:id/payments', requireRole('admin', 'accounts', 'sales'), a
     auto_fifo?: boolean;
     note?: string;
   }>();
-  const amount = Number(body.amount || 0);
+
+  // Idempotency guard: prevent duplicate payments on double-click or network retry
+  const clientReqId = (body.client_request_id || '').trim() || null;
+  if (clientReqId) {
+    const dup = await c.env.DB.prepare('SELECT id, amount FROM party_payments WHERE client_request_id = ?')
+      .bind(clientReqId)
+      .first<{ id: number; amount: number }>();
+    if (dup) {
+      return c.json({ id: dup.id, amount: dup.amount, deduplicated: true, allocations: [] }, 200);
+    }
+  }
+
+  const amount = Math.round(Number(body.amount || 0) * 100) / 100;
   if (!Number.isFinite(amount) || amount <= 0) return c.json({ error: 'Amount must be > 0' }, 400);
 
+  // Verify party & account actually exist
+  const partyRow = await c.env.DB.prepare(
+    `SELECT id, name FROM ${type === 'supplier' ? 'suppliers' : 'customers'} WHERE id = ?`
+  )
+    .bind(id)
+    .first<{ id: number; name: string }>();
+  if (!partyRow) return c.json({ error: `${type === 'supplier' ? 'Supplier' : 'Customer'} not found` }, 404);
+
   const accountId = Number(body.account_id || 1);
-  const paidAt = body.paid_at || new Date().toISOString().slice(0, 16).replace('T', ' ');
+  const accRow = await c.env.DB.prepare('SELECT id FROM accounts WHERE id = ?').bind(accountId).first<{ id: number }>();
+  if (!accRow) return c.json({ error: 'Selected account not found' }, 400);
+
+  const paidAt = (body.paid_at || new Date().toISOString().slice(0, 16)).replace('T', ' ');
   const paymentType = body.payment_type || 'due_payment';
 
   try {
@@ -360,8 +524,9 @@ parties.post('/:type/:id/payments', requireRole('admin', 'accounts', 'sales'), a
       : (body.memo_no ?? null);
 
   const res = await c.env.DB.prepare(
-    `INSERT INTO party_payments (party_type, party_id, memo_type, memo_id, memo_no, payment_type, amount, account_id, paid_at, note)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    `INSERT INTO party_payments
+       (party_type, party_id, memo_type, memo_id, memo_no, payment_type, amount, account_id, paid_at, note, client_request_id)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   )
     .bind(
       type,
@@ -373,7 +538,8 @@ parties.post('/:type/:id/payments', requireRole('admin', 'accounts', 'sales'), a
       amount,
       accountId,
       paidAt,
-      (body.note ?? '').trim()
+      (body.note ?? '').trim(),
+      clientReqId
     )
     .run();
 
@@ -386,14 +552,17 @@ parties.post('/:type/:id/payments', requireRole('admin', 'accounts', 'sales'), a
     });
   }
 
-  if (type === 'supplier') {
-    await c.env.DB.prepare('UPDATE accounts SET opening_balance = ROUND(opening_balance - ?, 2) WHERE id = ?').bind(amount, accountId).run();
-  } else {
-    await c.env.DB.prepare('UPDATE accounts SET opening_balance = ROUND(opening_balance + ?, 2) WHERE id = ?').bind(amount, accountId).run();
-  }
-
-  // Chronologically replay this party's ledger so all subsequent memos and current_due stay 100% synced
+  // Chronologically replay party ledger AND sync live account balances from cashflow (single source of truth!)
   await recalculatePartyLedger(c.env.DB, type, [id]);
+  await syncAccountBalances(c.env.DB);
+  await logAudit(
+    c.env.DB,
+    user.id,
+    'create',
+    'party_payments',
+    paymentId,
+    JSON.stringify({ party_type: type, party_id: id, party_name: partyRow.name, amount, account_id: accountId, paid_at: paidAt, allocations: resolvedAllocs })
+  );
 
   return c.json(
     {
@@ -406,8 +575,75 @@ parties.post('/:type/:id/payments', requireRole('admin', 'accounts', 'sales'), a
   );
 });
 
+// Admin-only Safe Reverse / Delete a Standalone Khata Payment (replays Party Ledger + Cash Book cleanly!)
+parties.delete('/:type/:id/payments/:payId', requireRole('admin'), async (c) => {
+  const user = c.get('user');
+  const type = c.req.param('type');
+  const id = Number(c.req.param('id'));
+  const payId = Number(c.req.param('payId'));
+  if (type !== 'supplier' && type !== 'customer') {
+    return c.json({ error: 'Invalid party type' }, 400);
+  }
+  let reason = '';
+  try {
+    const b = await c.req.json<{ reason?: string }>();
+    reason = (b?.reason || '').trim();
+  } catch {
+    // optional body
+  }
+
+  const pay = await c.env.DB.prepare(
+    'SELECT * FROM party_payments WHERE id = ? AND party_type = ? AND party_id = ?'
+  )
+    .bind(payId, type, id)
+    .first<{
+      id: number;
+      amount: number;
+      payment_type: string;
+      memo_type: string | null;
+      account_id: number;
+      paid_at: string;
+      note: string;
+    }>();
+  if (!pay) return c.json({ error: 'Payment not found' }, 404);
+  if (pay.payment_type === 'cash_paid' || pay.memo_type === 'return') {
+    return c.json(
+      { error: 'Day-1 memo cash and return adjustments cannot be deleted here. Edit or cancel the original Sale, Purchase, or Return instead.' },
+      400
+    );
+  }
+
+  const payDate = String(pay.paid_at || '').slice(0, 10);
+  if (/^\d{4}-\d{2}-\d{2}$/.test(payDate)) {
+    try {
+      await assertPeriodOpen(c.env.DB, payDate);
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : 'Accounting period is locked' }, 400);
+    }
+  }
+
+  await c.env.DB.batch([
+    c.env.DB.prepare('DELETE FROM payment_allocations WHERE payment_id = ?').bind(payId),
+    c.env.DB.prepare('DELETE FROM party_payments WHERE id = ?').bind(payId),
+  ]);
+
+  await recalculatePartyLedger(c.env.DB, type, [id]);
+  await syncAccountBalances(c.env.DB);
+  await logAudit(
+    c.env.DB,
+    user.id,
+    'delete',
+    'party_payments',
+    payId,
+    JSON.stringify({ party_type: type, party_id: id, amount: pay.amount, paid_at: pay.paid_at, note: pay.note, reason })
+  );
+
+  return c.json({ ok: true, deleted_payment_id: payId });
+});
+
 // Retroactively assign or update memo allocations on an existing standalone payment (ZERO impact on Cash Book or total due!)
 parties.post('/:type/:id/payments/:payId/allocate', requireRole('admin', 'accounts'), async (c) => {
+  const user = c.get('user');
   const type = c.req.param('type');
   const id = Number(c.req.param('id'));
   const payId = Number(c.req.param('payId'));
@@ -442,6 +678,14 @@ parties.post('/:type/:id/payments/:payId/allocate', requireRole('admin', 'accoun
       partyType: type,
       allocations: resolved.allocations,
     });
+    await logAudit(
+      c.env.DB,
+      user.id,
+      'allocate',
+      'party_payments',
+      payId,
+      JSON.stringify({ party_type: type, party_id: id, allocations: resolved.allocations })
+    );
 
     return c.json({
       ok: true,

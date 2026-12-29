@@ -1,8 +1,30 @@
 import { useEffect, useMemo, useState } from 'react';
 import { useOutletContext, useSearchParams } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
-import { Plus, History, Edit2, Link2, Zap, CheckCircle2, Search, Users, Wallet, AlertCircle, X, Wrench } from 'lucide-react';
-import { api } from '../api';
+import {
+  Plus,
+  History,
+  Edit2,
+  Link2,
+  Zap,
+  CheckCircle2,
+  Search,
+  Users,
+  Wallet,
+  AlertCircle,
+  X,
+  Wrench,
+  Download,
+  Trash2,
+  XCircle,
+  ArrowDownLeft,
+  Printer,
+  WifiOff,
+  Phone,
+  MapPin,
+} from 'lucide-react';
+import { api, isNetworkError } from '../api';
+import { useAuth } from '../AuthContext';
 import TechniciansPanel from '../components/TechniciansPanel';
 
 interface Party {
@@ -13,7 +35,12 @@ interface Party {
   address: string;
   route?: string;
   point?: string;
+  opening_due?: number;
   current_due: number;
+  memos_count?: number;
+  payments_count?: number;
+  total_billed?: number;
+  last_tx_date?: string;
 }
 
 interface PaymentAllocTag {
@@ -61,36 +88,75 @@ const statusBadgeCls = (status?: string) =>
 const inputCls =
   'w-full px-3 py-2 rounded-xl bg-[#f8f9fc] border border-[#eceef5] text-sm text-slate-800 placeholder:text-slate-400 focus:outline-none focus:bg-white focus:border-indigo-400 focus:ring-2 focus:ring-indigo-500/15 transition';
 
+const CANCEL_PAY_REASONS = ['Wrong amount entered', 'Wrong customer/supplier', 'Duplicate payment', 'Payment bounced / cancelled', 'Other'];
+const makePayReqId = () => `pay-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
+
 export default function CustomersPage() {
   const { t } = useTranslation();
+  const { user } = useAuth();
   const outletCtx = useOutletContext<{ privacyMode?: boolean } | null>();
   const privacyMode = Boolean(outletCtx?.privacyMode);
+  const isAdmin = user?.role === 'admin';
+  const canEditParty = user?.role === 'admin' || user?.role === 'accounts';
+  const canSeeSuppliers = user?.role !== 'sales';
+
   const [searchParams, setSearchParams] = useSearchParams();
   const initialTab = searchParams.get('tab');
   const [tab, setTab] = useState<'customers' | 'suppliers' | 'referrers'>(
-    initialTab === 'suppliers' || initialTab === 'referrers' ? initialTab : 'customers'
+    initialTab === 'suppliers' && canSeeSuppliers
+      ? 'suppliers'
+      : initialTab === 'referrers'
+      ? 'referrers'
+      : 'customers'
   );
   useEffect(() => {
     const qTab = searchParams.get('tab');
-    if (qTab === 'customers' || qTab === 'suppliers' || qTab === 'referrers') {
-      setTab(qTab);
-    }
-  }, [searchParams]);
+    if (qTab === 'customers' || qTab === 'referrers') setTab(qTab);
+    else if (qTab === 'suppliers' && canSeeSuppliers) setTab('suppliers');
+  }, [searchParams, canSeeSuppliers]);
+
   const [items, setItems] = useState<Party[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [creating, setCreating] = useState(false);
+  const [editSaving, setEditSaving] = useState(false);
+  const [pageMsg, setPageMsg] = useState('');
+
+  // Rich Search, Filter, Sort & Pagination
   const [search, setSearch] = useState('');
-  const [dueOnly, setDueOnly] = useState(false);
+  const [statusFilter, setStatusFilter] = useState<'all' | 'due' | 'advance' | 'settled'>('all');
+  const [routeFilter, setRouteFilter] = useState('');
+  const [sortBy, setSortBy] = useState<'due_desc' | 'name' | 'recent' | 'billed_desc' | 'advance_desc'>('due_desc');
+  const [page, setPage] = useState(1);
+  const [perPage, setPerPage] = useState(10);
+
   const [showAdd, setShowAdd] = useState(false);
   const [editingParty, setEditingParty] = useState<Party | null>(null);
   const [accounts, setAccounts] = useState<{ id: number; name: string }[]>([]);
+
+  // Khata & Payment Allocation Modal state
   const [ledgerParty, setLedgerParty] = useState<Party | null>(null);
+  const [ledgerLoading, setLedgerLoading] = useState(false);
   const [ledgerTab, setLedgerTab] = useState<'memos' | 'history'>('memos');
+  const [memoStatusFilter, setMemoStatusFilter] = useState<'all' | 'open' | 'paid'>('all');
   const [payments, setPayments] = useState<PartyPaymentRow[]>([]);
   const [memos, setMemos] = useState<PartyMemoRow[]>([]);
   const [allocMode, setAllocMode] = useState<'fifo' | 'against' | 'onacct'>('fifo');
   const [draftAllocs, setDraftAllocs] = useState<Record<number, string>>({});
   const [payNotice, setPayNotice] = useState('');
+  const [paySaving, setPaySaving] = useState(false);
+  const [payNetErr, setPayNetErr] = useState('');
+  const [payReqId, setPayReqId] = useState(makePayReqId);
+  const [isOnline, setIsOnline] = useState(() => (typeof navigator === 'undefined' ? true : navigator.onLine));
   const [assigningPay, setAssigningPay] = useState<PartyPaymentRow | null>(null);
   const [assignDraft, setAssignDraft] = useState<Record<number, string>>({});
+  const [assignSaving, setAssignSaving] = useState(false);
+
+  // Safe Payment Reversal Modal (Admin)
+  const [reversePay, setReversePay] = useState<PartyPaymentRow | null>(null);
+  const [reverseReason, setReverseReason] = useState(CANCEL_PAY_REASONS[0]);
+  const [reverseConfirm, setReverseConfirm] = useState('');
+  const [reverseBusy, setReverseBusy] = useState(false);
+
   const [payForm, setPayForm] = useState({
     payment_type: 'due_payment',
     amount: '',
@@ -108,10 +174,36 @@ export default function CustomersPage() {
     opening_due: '0',
   });
 
+  useEffect(() => {
+    const onOnline = () => setIsOnline(true);
+    const onOffline = () => setIsOnline(false);
+    window.addEventListener('online', onOnline);
+    window.addEventListener('offline', onOffline);
+    return () => {
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('offline', onOffline);
+    };
+  }, []);
+
   const load = () => {
     if (tab === 'referrers') return;
-    api<{ items: Party[] }>(`/api/parties/${tab}`).then((r) => setItems(r.items));
+    setLoading(true);
+    api<{ items: Party[] }>(`/api/parties/${tab}`)
+      .then((r) => setItems(r.items || []))
+      .catch(() => setItems([]))
+      .finally(() => setLoading(false));
   };
+
+  useEffect(() => {
+    if (tab !== 'referrers') {
+      setSearch('');
+      setStatusFilter('all');
+      setRouteFilter('');
+      setPage(1);
+      setShowAdd(false);
+      load();
+    }
+  }, [tab]);
 
   const refreshLedger = async (partyId: number) => {
     const pType = tab === 'suppliers' ? 'supplier' : 'customer';
@@ -148,57 +240,252 @@ export default function CustomersPage() {
     return next;
   };
 
-  useEffect(() => {
-    if (tab !== 'referrers') load();
-  }, [tab]);
-
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
-    await api(`/api/parties/${tab}`, {
-      method: 'POST',
-      body: JSON.stringify({ ...form, opening_due: Number(form.opening_due) }),
-    });
-    setForm({ name: '', shop: '', phone: '', address: '', route: '', point: '', opening_due: '0' });
-    setShowAdd(false);
-    load();
+    if (creating || !form.name.trim()) return;
+    setCreating(true);
+    try {
+      await api(`/api/parties/${tab}`, {
+        method: 'POST',
+        body: JSON.stringify({ ...form, opening_due: Number(form.opening_due || 0) }),
+      });
+      setForm({ name: '', shop: '', phone: '', address: '', route: '', point: '', opening_due: '0' });
+      setShowAdd(false);
+      setPageMsg(`${tab === 'customers' ? 'Customer' : 'Supplier'} added cleanly.`);
+      setTimeout(() => setPageMsg(''), 3500);
+      load();
+    } catch (err) {
+      alert(err instanceof Error ? err.message : 'Failed to create contact');
+    } finally {
+      setCreating(false);
+    }
   };
 
-  const totalDue = useMemo(
-    () => items.reduce((s, p) => s + Number(p.current_due || 0), 0),
-    [items]
-  );
-  const dueCount = useMemo(
-    () => items.filter((p) => Number(p.current_due || 0) > 0.01).length,
-    [items]
-  );
+  const handleDeleteParty = async (p: Party) => {
+    if (!confirm(`Permanently delete "${p.name}"?\n\nThis contact has 0 memos, 0 payments, and ৳0 balance, so deleting is completely safe.`)) {
+      return;
+    }
+    try {
+      await api(`/api/parties/${tab}/${p.id}`, { method: 'DELETE' });
+      setPageMsg(`Deleted "${p.name}".`);
+      setTimeout(() => setPageMsg(''), 3500);
+      load();
+    } catch (err) {
+      alert(err instanceof Error ? err.message : 'Failed to delete');
+    }
+  };
+
+  // KPI Metrics
+  const kpis = useMemo(() => {
+    let netDue = 0;
+    let totalDueOnly = 0;
+    let totalAdvance = 0;
+    let dueCount = 0;
+    let advCount = 0;
+    let settledCount = 0;
+    for (const p of items) {
+      const d = Number(p.current_due || 0);
+      netDue += d;
+      if (d > 0.01) {
+        dueCount++;
+        totalDueOnly += d;
+      } else if (d < -0.01) {
+        advCount++;
+        totalAdvance += Math.abs(d);
+      } else {
+        settledCount++;
+      }
+    }
+    return { netDue, totalDueOnly, totalAdvance, dueCount, advCount, settledCount };
+  }, [items]);
+
+  const availableRoutes = useMemo(() => {
+    if (tab !== 'customers') return [] as string[];
+    return Array.from(new Set(items.map((p) => (p.route || '').trim()).filter(Boolean))).sort((a, b) =>
+      a.localeCompare(b)
+    );
+  }, [items, tab]);
+
+  const hasActiveFilter = Boolean(search.trim() || statusFilter !== 'all' || routeFilter);
 
   const filtered = useMemo(() => {
-    const q = search.trim().toLowerCase();
-    return items.filter((p) => {
-      if (dueOnly && Number(p.current_due || 0) <= 0.01) return false;
-      if (!q) return true;
-      return (
-        p.name.toLowerCase().includes(q) ||
-        (p.shop || '').toLowerCase().includes(q) ||
-        (p.phone || '').toLowerCase().includes(q) ||
-        (p.address || '').toLowerCase().includes(q)
-      );
-    });
-  }, [items, search, dueOnly]);
+    const tokens = search.trim().toLowerCase().split(/\s+/).filter(Boolean);
+    return items
+      .filter((p) => {
+        const d = Number(p.current_due || 0);
+        if (statusFilter === 'due' && d <= 0.01) return false;
+        if (statusFilter === 'advance' && d >= -0.01) return false;
+        if (statusFilter === 'settled' && Math.abs(d) > 0.01) return false;
+
+        if (tab === 'customers' && routeFilter) {
+          if (routeFilter === '__none__' ? Boolean((p.route || '').trim()) : (p.route || '').trim() !== routeFilter) {
+            return false;
+          }
+        }
+
+        if (tokens.length > 0) {
+          const hay = `${p.name} ${p.shop || ''} ${p.phone || ''} ${p.address || ''} ${p.route || ''} ${p.point || ''}`.toLowerCase();
+          if (!tokens.every((tk) => hay.includes(tk))) return false;
+        }
+        return true;
+      })
+      .sort((a, b) => {
+        if (sortBy === 'due_desc') return Number(b.current_due || 0) - Number(a.current_due || 0);
+        if (sortBy === 'advance_desc') return Number(a.current_due || 0) - Number(b.current_due || 0);
+        if (sortBy === 'billed_desc') return Number(b.total_billed || 0) - Number(a.total_billed || 0);
+        if (sortBy === 'recent') return String(b.last_tx_date || '').localeCompare(String(a.last_tx_date || ''));
+        return a.name.localeCompare(b.name);
+      });
+  }, [items, search, statusFilter, routeFilter, sortBy, tab]);
+
+  const filteredNetDue = useMemo(
+    () => filtered.reduce((s, p) => s + Number(p.current_due || 0), 0),
+    [filtered]
+  );
+
+  const totalPages = Math.max(1, Math.ceil(filtered.length / perPage));
+  const safePage = Math.min(page, totalPages);
+  const pagedItems = useMemo(
+    () => filtered.slice((safePage - 1) * perPage, safePage * perPage),
+    [filtered, safePage, perPage]
+  );
+
+  const money = (v: number) =>
+    privacyMode
+      ? '৳ •••'
+      : `৳ ${v.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+
+  const exportDueListCsv = () => {
+    if (filtered.length === 0) return;
+    const esc = (val: unknown) => `"${String(val ?? '').replace(/"/g, '""')}"`;
+    const header =
+      tab === 'customers'
+        ? 'name,shop,phone,address,route,point,memos,total_billed,current_due,last_activity\n'
+        : 'name,shop,phone,address,memos,total_billed,current_due,last_activity\n';
+    const body = filtered
+      .map((p) =>
+        (tab === 'customers'
+          ? [
+              esc(p.name),
+              esc(p.shop || ''),
+              esc(p.phone || ''),
+              esc(p.address || ''),
+              esc(p.route || ''),
+              esc(p.point || ''),
+              p.memos_count ?? 0,
+              Number(p.total_billed || 0).toFixed(2),
+              Number(p.current_due || 0).toFixed(2),
+              esc(p.last_tx_date || ''),
+            ]
+          : [
+              esc(p.name),
+              esc(p.shop || ''),
+              esc(p.phone || ''),
+              esc(p.address || ''),
+              p.memos_count ?? 0,
+              Number(p.total_billed || 0).toFixed(2),
+              Number(p.current_due || 0).toFixed(2),
+              esc(p.last_tx_date || ''),
+            ]
+        ).join(',')
+      )
+      .join('\n');
+    const blob = new Blob(['\uFEFF' + header + body], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${tab}_khata_${routeFilter || statusFilter}_${new Date().toISOString().slice(0, 10)}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const printPartyStatement = () => {
+    if (!ledgerParty) return;
+    const w = window.open('', '_blank', 'width=820,height=700');
+    if (!w) return;
+    const dueLabel =
+      ledgerParty.current_due < -0.01
+        ? `Advance ৳ ${Math.abs(ledgerParty.current_due).toFixed(2)}`
+        : `Total Due ৳ ${Number(ledgerParty.current_due).toFixed(2)}`;
+    const memoRowsHtml = memos
+      .map(
+        (m) => `<tr>
+          <td>${m.date}</td>
+          <td><b>${m.memo_no}</b></td>
+          <td style="text-align:right">৳ ${Number(m.total_amount).toFixed(2)}</td>
+          <td style="text-align:right">৳ ${Number(m.total_paid ?? m.paid_amount).toFixed(2)}</td>
+          <td style="text-align:right"><b>৳ ${Number(m.bill_due ?? m.due_amount).toFixed(2)}</b></td>
+          <td style="text-align:right;text-transform:capitalize">${m.payment_status || ''}</td>
+        </tr>`
+      )
+      .join('');
+    const payRowsHtml = payments
+      .map(
+        (p) => `<tr>
+          <td>${p.paid_at}</td>
+          <td>${p.account_name || 'Cash'}</td>
+          <td>${p.note || p.memo_no || '—'}</td>
+          <td style="text-align:right"><b>৳ ${Number(p.amount).toFixed(2)}</b></td>
+        </tr>`
+      )
+      .join('');
+    w.document.write(`<!doctype html><html><head><title>Khata Statement — ${ledgerParty.name}</title>
+      <style>
+        body{font-family:system-ui,-apple-system,sans-serif;padding:24px;color:#0f172a;font-size:12px}
+        h2{margin:0 0 4px} .meta{color:#475569;margin-bottom:16px}
+        table{width:100%;border-collapse:collapse;margin:10px 0 20px}
+        th,td{border-bottom:1px solid #e2e8f0;padding:7px 8px;text-align:left}
+        th{background:#f8fafc;font-size:11px;text-transform:uppercase;color:#64748b}
+        .badge{display:inline-block;padding:4px 10px;border-radius:6px;background:#eef2ff;color:#4338ca;font-weight:700}
+      </style></head><body>
+      <h2>${ledgerParty.name} — ${tab === 'suppliers' ? 'Supplier' : 'Customer'} Khata Statement</h2>
+      <div class="meta">${[ledgerParty.shop, ledgerParty.phone, ledgerParty.address, ledgerParty.route].filter(Boolean).join(' · ') || '—'} · Printed ${new Date().toISOString().slice(0, 10)}</div>
+      <div style="margin-bottom:16px"><span class="badge">${dueLabel}</span></div>
+      <h3>Memos (${memos.length})</h3>
+      <table><thead><tr><th>Date</th><th>Memo</th><th style="text-align:right">Bill</th><th style="text-align:right">Paid</th><th style="text-align:right">Due</th><th style="text-align:right">Status</th></tr></thead><tbody>${memoRowsHtml || '<tr><td colspan="6">No memos</td></tr>'}</tbody></table>
+      <h3>Payments (${payments.length})</h3>
+      <table><thead><tr><th>Date</th><th>Account</th><th>Note / Link</th><th style="text-align:right">Amount</th></tr></thead><tbody>${payRowsHtml || '<tr><td colspan="4">No payments</td></tr>'}</tbody></table>
+      <script>window.print();</script></body></html>`);
+    w.document.close();
+  };
+
+  const handleConfirmReversePayment = async () => {
+    if (!reversePay || !ledgerParty || reverseBusy) return;
+    const payDate = String(reversePay.paid_at || '').slice(0, 10);
+    const isPastDate = payDate < new Date().toISOString().slice(0, 10);
+    if (isPastDate && reverseConfirm.trim().toUpperCase() !== 'CONFIRM') return;
+
+    setReverseBusy(true);
+    try {
+      const pType = tab === 'suppliers' ? 'supplier' : 'customer';
+      await api(`/api/parties/${pType}/${ledgerParty.id}/payments/${reversePay.id}`, {
+        method: 'DELETE',
+        body: JSON.stringify({ reason: reverseReason }),
+      });
+      await refreshLedger(ledgerParty.id);
+      setPayNotice(`Reversed payment ৳${Number(reversePay.amount).toFixed(2)} — Khata Due & Cash Book restored.`);
+      setReversePay(null);
+      setReverseConfirm('');
+    } catch (err) {
+      alert(err instanceof Error ? err.message : 'Failed to reverse payment');
+    } finally {
+      setReverseBusy(false);
+    }
+  };
 
   return (
     <div className="space-y-5">
       {/* Header */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h1 className="text-lg font-extrabold tracking-tight text-slate-900">{t('customers')} &amp; Khata</h1>
+          <h1 className="text-lg font-extrabold tracking-tight text-slate-900">{t('customers')}</h1>
           <p className="text-xs text-slate-400 mt-0.5">
-            Track customer receivables, supplier payables &amp; electrician/technician referral performance
+            Track customer receivables, supplier payables, bill-by-bill allocations &amp; route dues
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <div className="inline-flex flex-wrap rounded-xl bg-white border border-[#eceef5] p-1">
+          <div className="inline-flex flex-wrap rounded-xl bg-white border border-[#eceef5] p-1 gap-0.5">
             <button
               type="button"
               onClick={() => { setTab('customers'); setSearchParams({}); }}
@@ -208,15 +495,17 @@ export default function CustomersPage() {
             >
               Customers
             </button>
-            <button
-              type="button"
-              onClick={() => { setTab('suppliers'); setSearchParams({ tab: 'suppliers' }); }}
-              className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
-                tab === 'suppliers' ? 'bg-indigo-500 text-white shadow-xs' : 'text-slate-500 hover:text-slate-900'
-              }`}
-            >
-              Suppliers
-            </button>
+            {canSeeSuppliers && (
+              <button
+                type="button"
+                onClick={() => { setTab('suppliers'); setSearchParams({ tab: 'suppliers' }); }}
+                className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
+                  tab === 'suppliers' ? 'bg-indigo-500 text-white shadow-xs' : 'text-slate-500 hover:text-slate-900'
+                }`}
+              >
+                Suppliers
+              </button>
+            )}
             <button
               type="button"
               onClick={() => { setTab('referrers'); setSearchParams({ tab: 'referrers' }); }}
@@ -240,13 +529,35 @@ export default function CustomersPage() {
         </div>
       </div>
 
+      {!isOnline && (
+        <div className="px-4 py-2.5 rounded-xl bg-amber-50 border border-amber-300 text-amber-900 text-xs font-semibold flex items-center gap-2">
+          <WifiOff className="w-4 h-4 text-amber-600 shrink-0" />
+          <span>You are offline. Reconnect before recording Khata payments.</span>
+        </div>
+      )}
+
+      {pageMsg && (
+        <div className="px-4 py-2.5 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-semibold flex items-center justify-between gap-2">
+          <span className="flex items-center gap-2">
+            <CheckCircle2 className="w-4 h-4 shrink-0" /> {pageMsg}
+          </span>
+          <button type="button" onClick={() => setPageMsg('')} className="text-emerald-600 hover:text-emerald-900">✕</button>
+        </div>
+      )}
+
       {tab === 'referrers' ? (
         <TechniciansPanel privacyMode={privacyMode} />
       ) : (
       <>
-      {/* 3 Summary KPI Cards */}
-      <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-        <div className="bg-white rounded-2xl border border-[#eef0f6] shadow-[0_2px_10px_rgba(15,23,42,0.025)] p-5 flex items-center gap-3.5">
+      {/* 4 Clickable Summary KPI Cards */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+        <button
+          type="button"
+          onClick={() => { setStatusFilter('all'); setPage(1); }}
+          className={`text-left bg-white rounded-2xl border p-5 flex items-center gap-3.5 transition-all shadow-[0_2px_10px_rgba(15,23,42,0.025)] ${
+            statusFilter === 'all' ? 'border-indigo-300 ring-2 ring-indigo-500/10' : 'border-[#eef0f6] hover:border-indigo-200'
+          }`}
+        >
           <div className="w-10 h-10 rounded-full bg-indigo-50 text-indigo-600 flex items-center justify-center shrink-0">
             <Users className="w-4 h-4" />
           </div>
@@ -256,37 +567,57 @@ export default function CustomersPage() {
             </div>
             <div className="text-2xl font-extrabold text-slate-900 tabular-nums mt-0.5">{items.length}</div>
           </div>
-        </div>
+        </button>
 
         <div className="bg-white rounded-2xl border border-[#eef0f6] shadow-[0_2px_10px_rgba(15,23,42,0.025)] p-5 flex items-center gap-3.5">
           <div className={`w-10 h-10 rounded-full flex items-center justify-center shrink-0 ${tab === 'customers' ? 'bg-amber-50 text-amber-600' : 'bg-rose-50 text-rose-600'}`}>
             <Wallet className="w-4 h-4" />
           </div>
-          <div>
+          <div className="min-w-0">
             <div className="text-xs font-medium text-slate-400">
               Net {tab === 'customers' ? 'Receivable Due' : 'Payable Due'}
             </div>
-            <div className={`text-2xl font-extrabold tabular-nums mt-0.5 ${tab === 'customers' ? 'text-slate-900' : 'text-rose-600'}`}>
-              ৳ {totalDue.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+            <div className={`text-xl font-extrabold tabular-nums mt-0.5 truncate ${kpis.netDue < -0.01 ? 'text-emerald-600' : tab === 'customers' ? 'text-slate-900' : 'text-rose-600'}`}>
+              {kpis.netDue < -0.01 ? `Adv ${money(Math.abs(kpis.netDue))}` : money(kpis.netDue)}
             </div>
           </div>
         </div>
 
         <button
           type="button"
-          onClick={() => setDueOnly((v) => !v)}
+          onClick={() => { setStatusFilter(statusFilter === 'due' ? 'all' : 'due'); setPage(1); }}
           className={`text-left bg-white rounded-2xl border p-5 flex items-center gap-3.5 transition-all shadow-[0_2px_10px_rgba(15,23,42,0.025)] ${
-            dueOnly ? 'border-indigo-300 ring-2 ring-indigo-500/10' : 'border-[#eef0f6] hover:border-indigo-200'
+            statusFilter === 'due' ? 'border-rose-300 ring-2 ring-rose-500/10' : 'border-[#eef0f6] hover:border-rose-200'
           }`}
         >
           <div className="w-10 h-10 rounded-full bg-rose-50 text-rose-600 flex items-center justify-center shrink-0">
             <AlertCircle className="w-4 h-4" />
           </div>
-          <div>
+          <div className="min-w-0">
             <div className="text-xs font-medium text-slate-400">Accounts With Due</div>
-            <div className="text-2xl font-extrabold text-slate-900 tabular-nums mt-0.5">
-              {dueCount} <span className="text-xs font-semibold text-indigo-600">{dueOnly ? '(Filtered)' : ''}</span>
+            <div className="text-2xl font-extrabold text-rose-600 tabular-nums mt-0.5">
+              {kpis.dueCount}
             </div>
+            <div className="text-[10.5px] text-slate-400 tabular-nums truncate">{money(kpis.totalDueOnly)}</div>
+          </div>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => { setStatusFilter(statusFilter === 'advance' ? 'all' : 'advance'); setPage(1); }}
+          className={`text-left bg-white rounded-2xl border p-5 flex items-center gap-3.5 transition-all shadow-[0_2px_10px_rgba(15,23,42,0.025)] ${
+            statusFilter === 'advance' ? 'border-emerald-300 ring-2 ring-emerald-500/10' : 'border-[#eef0f6] hover:border-emerald-200'
+          }`}
+        >
+          <div className="w-10 h-10 rounded-full bg-emerald-50 text-emerald-600 flex items-center justify-center shrink-0">
+            <ArrowDownLeft className="w-4 h-4" />
+          </div>
+          <div className="min-w-0">
+            <div className="text-xs font-medium text-slate-400">Advance Balances</div>
+            <div className="text-2xl font-extrabold text-emerald-600 tabular-nums mt-0.5">
+              {kpis.advCount}
+            </div>
+            <div className="text-[10.5px] text-slate-400 tabular-nums truncate">{money(kpis.totalAdvance)}</div>
           </div>
         </button>
       </div>
@@ -298,161 +629,388 @@ export default function CustomersPage() {
           className="bg-white rounded-2xl border border-indigo-200 shadow-[0_4px_20px_rgba(99,102,241,0.06)] p-5 grid grid-cols-1 sm:grid-cols-3 gap-3.5"
         >
           <div className="sm:col-span-3 flex items-center justify-between border-b border-[#f1f3f9] pb-2.5">
-            <h3 className="text-sm font-bold text-slate-900">Add {tab === 'customers' ? 'Customer' : 'Supplier'}</h3>
+            <h3 className="text-sm font-bold text-slate-900">New {tab === 'customers' ? 'Customer' : 'Supplier'}</h3>
             <button type="button" onClick={() => setShowAdd(false)} className="p-1 rounded-lg text-slate-400 hover:bg-slate-100">
               <X className="w-4 h-4" />
             </button>
           </div>
-          <input type="text" required placeholder="Name *" value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} className={inputCls} />
-          <input type="text" placeholder="Shop / Company" value={form.shop} onChange={(e) => setForm({ ...form, shop: e.target.value })} className={inputCls} />
-          <input type="text" placeholder="Phone" value={form.phone} onChange={(e) => setForm({ ...form, phone: e.target.value })} className={inputCls} />
-          <input type="text" placeholder="Address" value={form.address} onChange={(e) => setForm({ ...form, address: e.target.value })} className={inputCls} />
+          <div>
+            <label className="block text-[11px] font-semibold text-slate-500 mb-1">Name *</label>
+            <input type="text" required placeholder="Full name" value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} className={inputCls} />
+          </div>
+          <div>
+            <label className="block text-[11px] font-semibold text-slate-500 mb-1">Shop / Company</label>
+            <input type="text" placeholder="Optional shop name" value={form.shop} onChange={(e) => setForm({ ...form, shop: e.target.value })} className={inputCls} />
+          </div>
+          <div>
+            <label className="block text-[11px] font-semibold text-slate-500 mb-1">Phone</label>
+            <input type="text" placeholder="01XXXXXXXXX" value={form.phone} onChange={(e) => setForm({ ...form, phone: e.target.value })} className={inputCls} />
+          </div>
+          <div>
+            <label className="block text-[11px] font-semibold text-slate-500 mb-1">Address</label>
+            <input type="text" placeholder="Market / Area" value={form.address} onChange={(e) => setForm({ ...form, address: e.target.value })} className={inputCls} />
+          </div>
           {tab === 'customers' && (
             <>
-              <input type="text" placeholder="Route (e.g. Nalitabari)" value={form.route} onChange={(e) => setForm({ ...form, route: e.target.value })} className={inputCls} />
-              <input type="text" placeholder="Point (e.g. Sherpur-L)" value={form.point} onChange={(e) => setForm({ ...form, point: e.target.value })} className={inputCls} />
+              <div>
+                <label className="block text-[11px] font-semibold text-slate-500 mb-1">Route</label>
+                <input type="text" placeholder="e.g. Nalitabari" value={form.route} onChange={(e) => setForm({ ...form, route: e.target.value })} className={inputCls} />
+              </div>
+              <div>
+                <label className="block text-[11px] font-semibold text-slate-500 mb-1">Point</label>
+                <input type="text" placeholder="e.g. Sherpur-L" value={form.point} onChange={(e) => setForm({ ...form, point: e.target.value })} className={inputCls} />
+              </div>
             </>
           )}
-          <input type="number" step="0.01" placeholder="Opening Due (৳)" value={form.opening_due} onChange={(e) => setForm({ ...form, opening_due: e.target.value })} className={inputCls} />
+          <div>
+            <label className="block text-[11px] font-semibold text-slate-500 mb-1">Opening Balance (৳)</label>
+            <input type="number" step="0.01" placeholder="0 (+ due, - advance)" value={form.opening_due} onChange={(e) => setForm({ ...form, opening_due: e.target.value })} className={inputCls} />
+          </div>
           <div className="sm:col-span-3 flex justify-end gap-2 pt-2 border-t border-[#f1f3f9]">
             <button type="button" onClick={() => setShowAdd(false)} className="px-4 py-2 rounded-xl text-xs font-semibold text-slate-500 hover:bg-slate-100">
               Cancel
             </button>
-            <button type="submit" className="px-5 py-2 rounded-xl bg-indigo-500 hover:bg-indigo-600 text-white text-xs font-semibold shadow-sm shadow-indigo-500/20">
-              Save
+            <button type="submit" disabled={creating} className="px-5 py-2 rounded-xl bg-indigo-500 hover:bg-indigo-600 disabled:opacity-50 text-white text-xs font-semibold shadow-sm shadow-indigo-500/20">
+              {creating ? 'Saving...' : 'Save Contact'}
             </button>
           </div>
         </form>
       )}
 
-      {/* Table Card */}
-      <div className="bg-white rounded-2xl border border-[#eef0f6] shadow-[0_2px_10px_rgba(15,23,42,0.025)] overflow-hidden">
-        <div className="px-5 py-4 border-b border-[#f1f3f9] flex flex-wrap items-center justify-between gap-3">
-          <div className="relative flex-1 max-w-xs">
-            <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+      {/* Modern 1-Row Search, Filter & Sort Card */}
+      <div className="bg-white rounded-2xl border border-[#eef0f6] shadow-[0_2px_10px_rgba(15,23,42,0.025)] p-3.5 space-y-2.5">
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="relative flex-1 min-w-[200px]">
+            <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
             <input
               type="text"
               value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              placeholder={`Search ${tab}...`}
-              className="w-full pl-8 pr-3 py-1.5 rounded-xl bg-[#f8f9fc] border border-[#eceef5] text-xs font-medium text-slate-700 focus:outline-none focus:bg-white focus:border-indigo-400"
+              onChange={(e) => { setSearch(e.target.value); setPage(1); }}
+              placeholder={`Search name, shop, phone, address${tab === 'customers' ? ', route' : ''}...`}
+              className="w-full pl-9 pr-3 py-2 rounded-xl bg-[#f8f9fc] border border-[#eceef5] text-xs font-medium text-slate-700 placeholder:text-slate-400 focus:outline-none focus:bg-white focus:border-indigo-400"
             />
           </div>
-          <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-600 cursor-pointer">
-            <input
-              type="checkbox"
-              checked={dueOnly}
-              onChange={(e) => setDueOnly(e.target.checked)}
-              className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
-            />
-            Show due only ({dueCount})
-          </label>
+
+          <select
+            value={statusFilter}
+            onChange={(e) => { setStatusFilter(e.target.value as 'all' | 'due' | 'advance' | 'settled'); setPage(1); }}
+            className="px-3 py-2 rounded-xl bg-[#f8f9fc] border border-[#eceef5] text-xs font-medium text-slate-700"
+          >
+            <option value="all">All Status ({items.length})</option>
+            <option value="due">Has Due ({kpis.dueCount})</option>
+            <option value="advance">Advance ({kpis.advCount})</option>
+            <option value="settled">Settled ৳0 ({kpis.settledCount})</option>
+          </select>
+
+          {tab === 'customers' && availableRoutes.length > 0 && (
+            <select
+              value={routeFilter}
+              onChange={(e) => { setRouteFilter(e.target.value); setPage(1); }}
+              className="px-3 py-2 rounded-xl bg-[#f8f9fc] border border-[#eceef5] text-xs font-medium text-slate-700 max-w-[180px]"
+            >
+              <option value="">All Routes ({availableRoutes.length})</option>
+              {availableRoutes.map((rt) => (
+                <option key={rt} value={rt}>{rt}</option>
+              ))}
+              <option value="__none__">No Route</option>
+            </select>
+          )}
+
+          <select
+            value={sortBy}
+            onChange={(e) => setSortBy(e.target.value as 'due_desc' | 'name' | 'recent' | 'billed_desc' | 'advance_desc')}
+            className="px-3 py-2 rounded-xl bg-[#f8f9fc] border border-[#eceef5] text-xs font-medium text-slate-700"
+          >
+            <option value="due_desc">Highest Due First</option>
+            <option value="name">Name (A – Z)</option>
+            <option value="recent">Most Recent Activity</option>
+            <option value="billed_desc">Highest Total Business</option>
+            <option value="advance_desc">Highest Advance First</option>
+          </select>
+
+          {hasActiveFilter && (
+            <button
+              type="button"
+              onClick={() => {
+                setSearch('');
+                setStatusFilter('all');
+                setRouteFilter('');
+                setPage(1);
+              }}
+              className="px-3 py-2 rounded-xl bg-[#f4f5fb] hover:bg-indigo-50 text-xs font-semibold text-indigo-600 transition"
+            >
+              Reset
+            </button>
+          )}
+
+          {filtered.length > 0 && (
+            <button
+              type="button"
+              onClick={exportDueListCsv}
+              title="Export current filtered Khata list to CSV"
+              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-white hover:bg-slate-50 border border-[#eceef5] text-xs font-semibold text-slate-600 transition"
+            >
+              <Download className="w-3.5 h-3.5 text-indigo-500" /> Export CSV
+            </button>
+          )}
         </div>
 
+        {hasActiveFilter && (
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[#f1f3f9] text-xs text-slate-600 tabular-nums">
+            <span>
+              Showing <b className="text-slate-900">{filtered.length}</b> matching {tab === 'customers' ? 'customer' : 'supplier'}{filtered.length === 1 ? '' : 's'}
+              {routeFilter && routeFilter !== '__none__' ? ` in route "${routeFilter}"` : ''}
+            </span>
+            <span>
+              Filtered Net Balance:{' '}
+              <b className={filteredNetDue > 0.01 ? 'text-rose-600' : filteredNetDue < -0.01 ? 'text-emerald-600' : 'text-slate-700'}>
+                {filteredNetDue < -0.01 ? `Adv ${money(Math.abs(filteredNetDue))}` : money(filteredNetDue)}
+              </b>
+            </span>
+          </div>
+        )}
+      </div>
+
+      {/* Main Khata Table Card */}
+      <div className="bg-white rounded-2xl border border-[#eef0f6] shadow-[0_2px_10px_rgba(15,23,42,0.025)] overflow-hidden">
         <div className="overflow-x-auto">
           <table className="w-full text-[13px] text-left">
             <thead className="bg-white border-b border-[#f1f3f9] text-[11px] font-semibold text-slate-400 uppercase tracking-wide">
               <tr>
-                <th className="px-5 py-3">Name / Shop</th>
-                <th className="px-3 py-3">Phone</th>
+                <th className="px-5 py-3">#</th>
+                <th className="px-3 py-3">Name / Shop</th>
+                <th className="px-3 py-3">Contact</th>
                 {tab === 'customers' && <th className="px-3 py-3">Route / Point</th>}
+                <th className="px-3 py-3">Activity</th>
+                <th className="px-3 py-3 text-right">Total Business</th>
                 <th className="px-3 py-3 text-right">Due / Advance</th>
                 <th className="px-5 py-3 text-right">Actions</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-[#f5f6fa] tabular-nums">
-              {filtered.map((p) => (
-                <tr key={p.id} className="hover:bg-[#f8f9fc] transition-colors">
-                  <td className="px-5 py-3">
-                    <div className="font-semibold text-slate-800">{p.name}</div>
-                    {p.shop && <div className="text-[11px] text-slate-400">{p.shop}</div>}
-                  </td>
-                  <td className="px-3 py-3 text-slate-500 text-xs">{p.phone || '—'}</td>
-                  {tab === 'customers' && (
-                    <td className="px-3 py-3 text-slate-500 text-xs">
-                      {[p.route, p.point].filter(Boolean).join(' · ') || '—'}
+              {pagedItems.map((p, idx) => {
+                const canHardDelete =
+                  isAdmin &&
+                  Number(p.memos_count || 0) === 0 &&
+                  Number(p.payments_count || 0) === 0 &&
+                  Math.abs(Number(p.opening_due || 0)) < 0.005 &&
+                  Math.abs(Number(p.current_due || 0)) < 0.005;
+                return (
+                  <tr key={p.id} className="hover:bg-[#f8f9fc] transition-colors">
+                    <td className="px-5 py-3 text-slate-400 text-xs">{(safePage - 1) * perPage + idx + 1}</td>
+                    <td className="px-3 py-3">
+                      <div className="font-semibold text-slate-800">{p.name}</div>
+                      {p.shop && <div className="text-[11px] text-slate-400">{p.shop}</div>}
                     </td>
-                  )}
-                  <td className="px-3 py-3 text-right font-bold">
-                    {p.current_due < -0.01 ? (
-                      <span className="text-emerald-600">Advance ৳ {Math.abs(p.current_due).toFixed(2)}</span>
-                    ) : p.current_due > 0.01 ? (
-                      <span className="text-rose-600">৳ {Number(p.current_due).toFixed(2)}</span>
-                    ) : (
-                      <span className="text-slate-400">৳ 0.00</span>
+                    <td className="px-3 py-3 text-xs">
+                      <div className="text-slate-600 flex items-center gap-1">
+                        {p.phone ? (
+                          <>
+                            <Phone className="w-3 h-3 text-slate-400 shrink-0" />
+                            <span>{p.phone}</span>
+                          </>
+                        ) : (
+                          <span className="text-slate-400">—</span>
+                        )}
+                      </div>
+                      {p.address && (
+                        <div className="text-[11px] text-slate-400 truncate max-w-[160px]" title={p.address}>
+                          {p.address}
+                        </div>
+                      )}
+                    </td>
+                    {tab === 'customers' && (
+                      <td className="px-3 py-3 text-xs">
+                        {p.route || p.point ? (
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-[#f4f5fb] text-slate-600 text-[11px] font-medium">
+                            <MapPin className="w-3 h-3 text-indigo-400" />
+                            {[p.route, p.point].filter(Boolean).join(' · ')}
+                          </span>
+                        ) : (
+                          <span className="text-slate-400">—</span>
+                        )}
+                      </td>
                     )}
-                  </td>
-                  <td className="px-5 py-3 text-right space-x-1.5 whitespace-nowrap">
-                    <button
-                      type="button"
-                      onClick={() => setEditingParty({ ...p })}
-                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl border border-[#eceef5] text-xs font-semibold text-indigo-600 hover:bg-indigo-50 transition"
-                    >
-                      <Edit2 className="w-3 h-3" /> Edit
-                    </button>
-                    <button
-                      type="button"
-                      onClick={async () => {
-                        setLedgerParty(p);
-                        setLedgerTab('memos');
-                        setDraftAllocs({});
-                        setAllocMode('fifo');
-                        setPayNotice('');
-                        setAssigningPay(null);
-                        const pType = tab === 'suppliers' ? 'supplier' : 'customer';
-                        const [payRes, accRes] = await Promise.all([
-                          api<{ items: PartyPaymentRow[]; memos: PartyMemoRow[] }>(`/api/parties/${pType}/${p.id}/payments`),
-                          api<{ accounts: { id: number; name: string }[] }>('/api/settings/accounts'),
-                        ]);
-                        setPayments(payRes.items || []);
-                        setMemos(payRes.memos || []);
-                        setAccounts(accRes.accounts || []);
-                      }}
-                      className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-[#f4f5fb] hover:bg-indigo-500 hover:text-white text-xs font-semibold text-slate-700 transition"
-                    >
-                      <History className="w-3 h-3" /> Khata / Pay
-                    </button>
-                  </td>
-                </tr>
-              ))}
-              {filtered.length === 0 && (
+                    <td className="px-3 py-3 text-xs whitespace-nowrap">
+                      <div className="font-semibold text-slate-700">
+                        {p.memos_count ?? 0} memo{(p.memos_count ?? 0) === 1 ? '' : 's'}
+                      </div>
+                      <div className="text-[10.5px] text-slate-400">
+                        {p.last_tx_date ? `Last: ${p.last_tx_date}` : 'No activity'}
+                      </div>
+                    </td>
+                    <td className="px-3 py-3 text-right text-slate-600 font-medium whitespace-nowrap">
+                      {money(Number(p.total_billed || 0))}
+                    </td>
+                    <td className="px-3 py-3 text-right font-bold whitespace-nowrap">
+                      {p.current_due < -0.01 ? (
+                        <span className="px-2 py-0.5 rounded-lg bg-emerald-50 text-emerald-600 text-xs font-bold">
+                          Adv {money(Math.abs(p.current_due))}
+                        </span>
+                      ) : p.current_due > 0.01 ? (
+                        <span className="px-2 py-0.5 rounded-lg bg-rose-50 text-rose-600 text-xs font-bold">
+                          {money(Number(p.current_due))}
+                        </span>
+                      ) : (
+                        <span className="text-slate-400 text-xs">Settled</span>
+                      )}
+                    </td>
+                    <td className="px-5 py-3 text-right space-x-1 whitespace-nowrap">
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          setLedgerParty(p);
+                          setLedgerLoading(true);
+                          setLedgerTab('memos');
+                          setMemoStatusFilter('all');
+                          setDraftAllocs({});
+                          setAllocMode('fifo');
+                          setPayNotice('');
+                          setPayNetErr('');
+                          setPayReqId(makePayReqId());
+                          setAssigningPay(null);
+                          setPayForm({
+                            payment_type: 'due_payment',
+                            amount: '',
+                            account_id: '1',
+                            paid_at: new Date().toISOString().slice(0, 16),
+                            note: '',
+                          });
+                          try {
+                            const pType = tab === 'suppliers' ? 'supplier' : 'customer';
+                            const [payRes, accRes] = await Promise.all([
+                              api<{ items: PartyPaymentRow[]; memos: PartyMemoRow[] }>(`/api/parties/${pType}/${p.id}/payments`),
+                              api<{ accounts: { id: number; name: string }[] }>('/api/settings/accounts'),
+                            ]);
+                            setPayments(payRes.items || []);
+                            setMemos(payRes.memos || []);
+                            setAccounts(accRes.accounts || []);
+                          } finally {
+                            setLedgerLoading(false);
+                          }
+                        }}
+                        className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-indigo-50 hover:bg-indigo-500 text-indigo-600 hover:text-white text-xs font-semibold transition"
+                      >
+                        <History className="w-3 h-3" /> Khata / Pay
+                      </button>
+                      {canEditParty && (
+                        <button
+                          type="button"
+                          onClick={() => setEditingParty({ ...p })}
+                          title="Edit Details"
+                          className="p-1.5 rounded-lg text-slate-500 hover:bg-slate-100 transition"
+                        >
+                          <Edit2 className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                      {canHardDelete && (
+                        <button
+                          type="button"
+                          onClick={() => handleDeleteParty(p)}
+                          title="Delete (0 history)"
+                          className="p-1.5 rounded-lg text-rose-500 hover:bg-rose-50 transition"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                    </td>
+                  </tr>
+                );
+              })}
+              {pagedItems.length === 0 && (
                 <tr>
-                  <td colSpan={tab === 'customers' ? 5 : 4} className="px-5 py-10 text-center text-xs text-slate-400">
-                    No records match your search.
+                  <td colSpan={tab === 'customers' ? 8 : 7} className="px-5 py-10 text-center text-xs text-slate-400">
+                    {loading ? `Loading ${tab}...` : 'No contacts match your filter.'}
                   </td>
                 </tr>
               )}
             </tbody>
           </table>
         </div>
+
+        {/* Clean Pagination Footer (Default 10) */}
+        <div className="px-5 py-3.5 border-t border-[#f1f3f9] flex flex-wrap items-center justify-between gap-3 text-xs text-slate-500">
+          <div className="flex items-center gap-2.5">
+            <span>Rows</span>
+            <select
+              value={perPage}
+              onChange={(e) => {
+                setPerPage(Number(e.target.value));
+                setPage(1);
+              }}
+              className="px-2 py-1 rounded-lg bg-[#f8f9fc] border border-[#eceef5] text-xs font-medium text-slate-700"
+            >
+              <option value={10}>10</option>
+              <option value={25}>25</option>
+              <option value={50}>50</option>
+            </select>
+            <span>
+              Showing {filtered.length === 0 ? 0 : (safePage - 1) * perPage + 1}–{Math.min(safePage * perPage, filtered.length)} of {filtered.length}
+            </span>
+          </div>
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              disabled={safePage <= 1}
+              onClick={() => setPage(Math.max(1, safePage - 1))}
+              className="px-2.5 py-1 rounded-lg border border-[#eceef5] bg-white disabled:opacity-40 hover:bg-[#f8f9fc] font-semibold"
+            >
+              Prev
+            </button>
+            <span className="px-2 font-semibold text-slate-700 tabular-nums">
+              {safePage} / {totalPages}
+            </span>
+            <button
+              type="button"
+              disabled={safePage >= totalPages}
+              onClick={() => setPage(Math.min(totalPages, safePage + 1))}
+              className="px-2.5 py-1 rounded-lg border border-[#eceef5] bg-white disabled:opacity-40 hover:bg-[#f8f9fc] font-semibold"
+            >
+              Next
+            </button>
+          </div>
+        </div>
       </div>
 
-      {/* Edit Party Modal */}
+      {/* Edit Party Modal (with Route/Point for Customers + Opening Due replay!) */}
       {editingParty && (
-        <div className="fixed inset-0 bg-slate-900/35 backdrop-blur-[2px] z-50 flex items-center justify-center p-4">
+        <div className="fixed inset-0 bg-slate-900/35 backdrop-blur-[2px] z-50 flex items-center justify-center p-4" onClick={() => !editSaving && setEditingParty(null)}>
           <form
+            onClick={(e) => e.stopPropagation()}
             onSubmit={async (e) => {
               e.preventDefault();
-              if (!editingParty.name.trim()) return;
-              await api(`/api/parties/${tab}/${editingParty.id}`, {
-                method: 'PATCH',
-                body: JSON.stringify({
-                  name: editingParty.name.trim(),
-                  shop: editingParty.shop || '',
-                  phone: editingParty.phone || '',
-                  address: editingParty.address || '',
-                  route: editingParty.route || '',
-                  point: editingParty.point || '',
-                }),
-              });
-              setEditingParty(null);
-              load();
+              if (!editingParty.name.trim() || editSaving) return;
+              setEditSaving(true);
+              try {
+                await api(`/api/parties/${tab}/${editingParty.id}`, {
+                  method: 'PATCH',
+                  body: JSON.stringify({
+                    name: editingParty.name.trim(),
+                    shop: editingParty.shop || '',
+                    phone: editingParty.phone || '',
+                    address: editingParty.address || '',
+                    route: editingParty.route || '',
+                    point: editingParty.point || '',
+                    ...(isAdmin && editingParty.opening_due !== undefined
+                      ? { opening_due: Number(editingParty.opening_due || 0) }
+                      : {}),
+                  }),
+                });
+                setEditingParty(null);
+                setPageMsg('Contact details updated.');
+                setTimeout(() => setPageMsg(''), 3000);
+                load();
+              } catch (err) {
+                alert(err instanceof Error ? err.message : 'Failed to update contact');
+              } finally {
+                setEditSaving(false);
+              }
             }}
             className="bg-white rounded-2xl border border-[#eef0f6] shadow-2xl w-full max-w-md p-6 space-y-3.5"
           >
             <div className="flex items-center justify-between border-b border-[#f1f3f9] pb-3">
               <h3 className="font-bold text-slate-900">Edit {tab === 'suppliers' ? 'Supplier / SR' : 'Customer'}</h3>
-              <button type="button" onClick={() => setEditingParty(null)} className="p-1 rounded-lg text-slate-400 hover:bg-slate-100">
+              <button type="button" disabled={editSaving} onClick={() => setEditingParty(null)} className="p-1 rounded-lg text-slate-400 hover:bg-slate-100">
                 <X className="w-4 h-4" />
               </button>
             </div>
@@ -460,21 +1018,51 @@ export default function CustomersPage() {
               <label className="block text-[11px] font-semibold text-slate-500 mb-1">Name *</label>
               <input type="text" required value={editingParty.name} onChange={(e) => setEditingParty({ ...editingParty, name: e.target.value })} className={inputCls} />
             </div>
-            <div>
-              <label className="block text-[11px] font-semibold text-slate-500 mb-1">Shop / Company</label>
-              <input type="text" value={editingParty.shop || ''} onChange={(e) => setEditingParty({ ...editingParty, shop: e.target.value })} className={inputCls} />
-            </div>
-            <div>
-              <label className="block text-[11px] font-semibold text-slate-500 mb-1">Phone</label>
-              <input type="text" value={editingParty.phone || ''} onChange={(e) => setEditingParty({ ...editingParty, phone: e.target.value })} className={inputCls} />
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className="block text-[11px] font-semibold text-slate-500 mb-1">Shop / Company</label>
+                <input type="text" value={editingParty.shop || ''} onChange={(e) => setEditingParty({ ...editingParty, shop: e.target.value })} className={inputCls} />
+              </div>
+              <div>
+                <label className="block text-[11px] font-semibold text-slate-500 mb-1">Phone</label>
+                <input type="text" value={editingParty.phone || ''} onChange={(e) => setEditingParty({ ...editingParty, phone: e.target.value })} className={inputCls} />
+              </div>
             </div>
             <div>
               <label className="block text-[11px] font-semibold text-slate-500 mb-1">Address</label>
               <input type="text" value={editingParty.address || ''} onChange={(e) => setEditingParty({ ...editingParty, address: e.target.value })} className={inputCls} />
             </div>
-            <div className="flex justify-end gap-2 pt-2">
-              <button type="button" onClick={() => setEditingParty(null)} className="px-4 py-2 rounded-xl text-sm font-medium text-slate-500 hover:bg-slate-100">Cancel</button>
-              <button type="submit" className="px-4 py-2 rounded-xl bg-indigo-500 hover:bg-indigo-600 text-white text-sm font-semibold shadow-sm shadow-indigo-500/20">Save Changes</button>
+            {tab === 'customers' && (
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-[11px] font-semibold text-slate-500 mb-1">Route</label>
+                  <input type="text" value={editingParty.route || ''} onChange={(e) => setEditingParty({ ...editingParty, route: e.target.value })} className={inputCls} />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-semibold text-slate-500 mb-1">Point</label>
+                  <input type="text" value={editingParty.point || ''} onChange={(e) => setEditingParty({ ...editingParty, point: e.target.value })} className={inputCls} />
+                </div>
+              </div>
+            )}
+            {isAdmin && (
+              <div>
+                <label className="block text-[11px] font-semibold text-slate-500 mb-1">
+                  Opening Balance (৳) <span className="text-slate-400 font-normal">(auto-recalculates Khata)</span>
+                </label>
+                <input
+                  type="number"
+                  step="0.01"
+                  value={editingParty.opening_due ?? 0}
+                  onChange={(e) => setEditingParty({ ...editingParty, opening_due: Number(e.target.value) })}
+                  className={inputCls}
+                />
+              </div>
+            )}
+            <div className="flex justify-end gap-2 pt-2 border-t border-[#f1f3f9]">
+              <button type="button" disabled={editSaving} onClick={() => setEditingParty(null)} className="px-4 py-2 rounded-xl text-xs font-semibold text-slate-500 hover:bg-slate-100">Cancel</button>
+              <button type="submit" disabled={editSaving} className="px-5 py-2 rounded-xl bg-indigo-500 hover:bg-indigo-600 disabled:opacity-50 text-white text-xs font-bold shadow-sm shadow-indigo-500/20">
+                {editSaving ? 'Saving...' : 'Save Changes'}
+              </button>
             </div>
           </form>
         </div>
@@ -488,6 +1076,12 @@ export default function CustomersPage() {
             const dc = String(a.date || '').localeCompare(String(b.date || ''));
             return dc !== 0 ? dc : a.id - b.id;
           });
+        const visibleMemos = memos.filter((m) => {
+          const billDue = Number(m.bill_due ?? m.due_amount ?? 0);
+          if (memoStatusFilter === 'open') return billDue > 0.005;
+          if (memoStatusFilter === 'paid') return billDue <= 0.005;
+          return true;
+        });
         const payAmtNum = Math.max(0, Number(payForm.amount || 0));
         const fifoPreview = allocMode === 'fifo' && payAmtNum > 0 ? computeFifoDraft(payAmtNum, memos) : {};
         const activeDraft = allocMode === 'fifo' ? fifoPreview : allocMode === 'against' ? draftAllocs : {};
@@ -513,8 +1107,8 @@ export default function CustomersPage() {
               <div className="px-6 py-4 border-b border-[#f1f3f9] flex items-center justify-between gap-4">
                 <div>
                   <h3 className="font-bold text-slate-900 text-base">{ledgerParty.name}</h3>
-                  <div className="text-xs text-slate-500 mt-0.5 flex items-center gap-2 tabular-nums">
-                    {ledgerParty.current_due < 0 ? (
+                  <div className="text-xs text-slate-500 mt-0.5 flex flex-wrap items-center gap-2 tabular-nums">
+                    {ledgerParty.current_due < -0.01 ? (
                       <span className="text-emerald-600 font-bold">
                         Advance ৳ {Math.abs(ledgerParty.current_due).toFixed(2)}
                       </span>
@@ -525,15 +1119,30 @@ export default function CustomersPage() {
                     )}
                     <span className="text-slate-300">·</span>
                     <span>{openMemos.length} unpaid memo{openMemos.length !== 1 ? 's' : ''}</span>
+                    {ledgerParty.phone && (
+                      <>
+                        <span className="text-slate-300">·</span>
+                        <span>{ledgerParty.phone}</span>
+                      </>
+                    )}
                   </div>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => { setLedgerParty(null); setAssigningPay(null); }}
-                  className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100"
-                >
-                  <X className="w-4 h-4" />
-                </button>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={printPartyStatement}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#f4f5fb] hover:bg-indigo-50 text-slate-700 hover:text-indigo-600 text-xs font-semibold transition"
+                  >
+                    <Printer className="w-3.5 h-3.5" /> Statement
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => { setLedgerParty(null); setAssigningPay(null); }}
+                    className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
               </div>
 
               <div className="p-6 overflow-y-auto space-y-5">
@@ -547,17 +1156,28 @@ export default function CustomersPage() {
                   </div>
                 )}
 
+                {payNetErr && (
+                  <div className="bg-amber-50 border border-amber-300 text-amber-900 px-3.5 py-2.5 rounded-xl text-xs font-medium flex items-center gap-2">
+                    <WifiOff className="w-4 h-4 text-amber-600 shrink-0" />
+                    <span>{payNetErr}</span>
+                  </div>
+                )}
+
+                {/* Record Payment Form */}
                 <form
                   onSubmit={async (e) => {
                     e.preventDefault();
-                    if (!payForm.amount || Number(payForm.amount) <= 0) return;
+                    if (paySaving || !payForm.amount || Number(payForm.amount) <= 0) return;
                     if (allocMode === 'against' && draftAllocSum > payAmtNum + 0.01) {
                       alert(`Allocated total (৳${draftAllocSum.toFixed(2)}) exceeds payment amount (৳${payAmtNum.toFixed(2)}).`);
                       return;
                     }
+                    setPaySaving(true);
+                    setPayNetErr('');
                     const pType = tab === 'suppliers' ? 'supplier' : 'customer';
                     try {
                       const payload: Record<string, unknown> = {
+                        client_request_id: payReqId,
                         payment_type: allocMode === 'onacct' ? 'advance' : 'due_payment',
                         amount: Number(payForm.amount),
                         account_id: Number(payForm.account_id),
@@ -571,34 +1191,62 @@ export default function CustomersPage() {
                       }
                       const saved = await api<{
                         id: number;
+                        deduplicated?: boolean;
                         allocations?: { memo_no: string; amount: number }[];
                       }>(`/api/parties/${pType}/${ledgerParty.id}/payments`, {
                         method: 'POST',
                         body: JSON.stringify(payload),
                       });
                       await refreshLedger(ledgerParty.id);
-                      const linkedStr = saved.allocations?.length
+                      const linkedStr = saved.deduplicated
+                        ? 'Already recorded — duplicate prevented!'
+                        : saved.allocations?.length
                         ? `Linked to ${saved.allocations.map((a) => `${a.memo_no} (৳${a.amount.toFixed(0)})`).join(', ')}.`
                         : 'Saved as Advance / On Account.';
                       setPayNotice(`Payment ৳${Number(payForm.amount).toFixed(2)} saved. ${linkedStr}`);
-                      setPayForm({ ...payForm, amount: '', note: '' });
+                      setPayForm((pf) => ({ ...pf, amount: '', note: '' }));
                       setDraftAllocs({});
+                      setPayReqId(makePayReqId());
                     } catch (err) {
-                      alert(err instanceof Error ? err.message : 'Payment failed');
+                      if (isNetworkError(err)) {
+                        setPayNetErr(err instanceof Error ? err.message : 'Network issue — safe to Retry Save (duplicate prevented).');
+                      } else {
+                        alert(err instanceof Error ? err.message : 'Payment failed');
+                      }
+                    } finally {
+                      setPaySaving(false);
                     }
                   }}
                   className="rounded-2xl border border-[#eef0f6] bg-[#f8f9fc] p-4 space-y-3"
                 >
                   <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-end">
                     <div className="sm:col-span-3">
-                      <label className="block text-[11px] font-semibold text-slate-500 mb-1">Amount (৳) *</label>
+                      <div className="flex items-center justify-between mb-1">
+                        <label className="text-[11px] font-semibold text-slate-500">Amount (৳) *</label>
+                        {ledgerParty.current_due > 0.01 && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setPayForm((pf) => ({ ...pf, amount: Number(ledgerParty.current_due).toFixed(2) }));
+                              setPayReqId(makePayReqId());
+                            }}
+                            className="text-[10px] font-bold text-indigo-600 hover:underline"
+                          >
+                            Full Due
+                          </button>
+                        )}
+                      </div>
                       <input
                         type="number"
                         step="0.01"
+                        min="0.01"
                         required
                         placeholder="0.00"
                         value={payForm.amount}
-                        onChange={(e) => setPayForm({ ...payForm, amount: e.target.value })}
+                        onChange={(e) => {
+                          setPayForm({ ...payForm, amount: e.target.value });
+                          setPayReqId(makePayReqId());
+                        }}
                         className="w-full px-3 py-2 rounded-xl border border-[#eceef5] bg-white text-sm font-bold text-slate-900 focus:border-indigo-400 focus:outline-none"
                       />
                     </div>
@@ -626,9 +1274,10 @@ export default function CustomersPage() {
                     <div className="sm:col-span-2">
                       <button
                         type="submit"
-                        className="w-full px-3 py-2 rounded-xl bg-indigo-500 hover:bg-indigo-600 text-white text-sm font-semibold shadow-sm shadow-indigo-500/20"
+                        disabled={paySaving}
+                        className="w-full px-3 py-2 rounded-xl bg-indigo-500 hover:bg-indigo-600 disabled:opacity-50 text-white text-sm font-semibold shadow-sm shadow-indigo-500/20"
                       >
-                        Save
+                        {paySaving ? '...' : payNetErr ? 'Retry' : 'Save'}
                       </button>
                     </div>
                   </div>
@@ -757,6 +1406,7 @@ export default function CustomersPage() {
                   )}
                 </form>
 
+                {/* Retroactive Payment Linker */}
                 {assigningPay && (() => {
                   const ownByMemo = new Map<number, number>();
                   for (const a of assigningPay.allocations || []) ownByMemo.set(a.memo_id, Number(a.amount || 0));
@@ -821,8 +1471,10 @@ export default function CustomersPage() {
                         </span>
                         <button
                           type="button"
-                          disabled={assignSum > assignAmt + 0.01}
+                          disabled={assignSaving || assignSum > assignAmt + 0.01}
                           onClick={async () => {
+                            if (assignSaving) return;
+                            setAssignSaving(true);
                             const pType = tab === 'suppliers' ? 'supplier' : 'customer';
                             try {
                               await api(`/api/parties/${pType}/${ledgerParty.id}/payments/${assigningPay.id}/allocate`, {
@@ -834,58 +1486,84 @@ export default function CustomersPage() {
                               setAssigningPay(null);
                             } catch (err) {
                               alert(err instanceof Error ? err.message : 'Failed to link payment');
+                            } finally {
+                              setAssignSaving(false);
                             }
                           }}
                           className="px-3.5 py-1.5 rounded-xl bg-indigo-500 hover:bg-indigo-600 text-white font-semibold disabled:opacity-40"
                         >
-                          Save Link
+                          {assignSaving ? 'Saving...' : 'Save Link'}
                         </button>
                       </div>
                     </div>
                   );
                 })()}
 
+                {/* Memos & Payment History Tabs */}
                 <div>
-                  <div className="inline-flex rounded-xl bg-[#f4f5fb] p-1 mb-3">
-                    <button
-                      type="button"
-                      onClick={() => setLedgerTab('memos')}
-                      className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold transition ${
-                        ledgerTab === 'memos' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-500 hover:text-slate-800'
-                      }`}
-                    >
-                      Memos ({memos.length})
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setLedgerTab('history')}
-                      className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold transition flex items-center gap-1.5 ${
-                        ledgerTab === 'history' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-500 hover:text-slate-800'
-                      }`}
-                    >
-                      <span>Payment History ({payments.length})</span>
-                      {unlinkedCount > 0 && (
-                        <span className="px-1.5 py-0.2 rounded-full bg-amber-100 text-amber-800 text-[10px] font-bold">
-                          {unlinkedCount}
-                        </span>
-                      )}
-                    </button>
+                  <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+                    <div className="inline-flex rounded-xl bg-[#f4f5fb] p-1">
+                      <button
+                        type="button"
+                        onClick={() => setLedgerTab('memos')}
+                        className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold transition ${
+                          ledgerTab === 'memos' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-500 hover:text-slate-800'
+                        }`}
+                      >
+                        Memos ({memos.length})
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setLedgerTab('history')}
+                        className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold transition flex items-center gap-1.5 ${
+                          ledgerTab === 'history' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-500 hover:text-slate-800'
+                        }`}
+                      >
+                        <span>Payment History ({payments.length})</span>
+                        {unlinkedCount > 0 && (
+                          <span className="px-1.5 py-0.2 rounded-full bg-amber-100 text-amber-800 text-[10px] font-bold">
+                            {unlinkedCount}
+                          </span>
+                        )}
+                      </button>
+                    </div>
+
+                    {ledgerTab === 'memos' && memos.length > 0 && (
+                      <div className="inline-flex rounded-lg bg-[#f8f9fc] border border-[#eceef5] p-0.5 text-[11px]">
+                        {(['all', 'open', 'paid'] as const).map((st) => (
+                          <button
+                            key={st}
+                            type="button"
+                            onClick={() => setMemoStatusFilter(st)}
+                            className={`px-2.5 py-1 rounded-md font-semibold capitalize transition ${
+                              memoStatusFilter === st ? 'bg-white text-indigo-600 shadow-xs' : 'text-slate-500 hover:text-slate-800'
+                            }`}
+                          >
+                            {st === 'open' ? `Unpaid (${openMemos.length})` : st === 'paid' ? 'Paid' : 'All'}
+                          </button>
+                        ))}
+                      </div>
+                    )}
                   </div>
 
-                  {ledgerTab === 'memos' ? (
+                  {ledgerLoading ? (
+                    <div className="border border-[#eef0f6] rounded-2xl py-10 text-center text-xs text-slate-400">
+                      Loading Khata ledger...
+                    </div>
+                  ) : ledgerTab === 'memos' ? (
                     <div className="border border-[#eef0f6] rounded-2xl overflow-hidden">
                       <table className="w-full text-xs text-left">
                         <thead className="bg-[#f8f9fc] border-b border-[#f1f3f9] text-[11px] font-semibold text-slate-400 uppercase">
                           <tr>
                             <th className="px-3.5 py-2.5">Memo</th>
-                            <th className="px-3 py-2.5 text-right">Bill</th>
-                            <th className="px-3 py-2.5 text-right">Paid</th>
-                            <th className="px-3 py-2.5 text-right">Due</th>
+                            <th className="px-3.5 py-2.5 text-right">Bill</th>
+                            <th className="px-3.5 py-2.5 text-right">Paid</th>
+                            <th className="px-3.5 py-2.5 text-right">Due</th>
                             <th className="px-3.5 py-2.5 text-right">Status</th>
                           </tr>
                         </thead>
                         <tbody className="divide-y divide-[#f5f6fa] tabular-nums">
-                          {memos.map((m) => {
+                          {visibleMemos.map((m) => {
                             const later = Number(m.later_paid ?? 0);
                             const totPaid = Number(m.total_paid ?? m.paid_amount ?? 0);
                             const billDue = Number(m.bill_due ?? m.due_amount ?? 0);
@@ -896,12 +1574,12 @@ export default function CustomersPage() {
                                   <div className="font-bold text-indigo-600">{m.memo_no}</div>
                                   <div className="text-[11px] text-slate-400">{m.date}</div>
                                 </td>
-                                <td className="px-3 py-2.5 text-right text-slate-700 font-medium">৳ {Number(m.total_amount).toFixed(2)}</td>
-                                <td className="px-3 py-2.5 text-right text-emerald-600">
+                                <td className="px-3.5 py-2.5 text-right text-slate-700 font-medium">৳ {Number(m.total_amount).toFixed(2)}</td>
+                                <td className="px-3.5 py-2.5 text-right text-emerald-600">
                                   <div className="font-semibold">৳ {totPaid.toFixed(2)}</div>
                                   {later > 0 && <div className="text-[10px] text-slate-400">+৳{later.toFixed(0)} later</div>}
                                 </td>
-                                <td className={`px-3 py-2.5 text-right font-bold ${billDue > 0 ? 'text-rose-600' : 'text-slate-400'}`}>
+                                <td className={`px-3.5 py-2.5 text-right font-bold ${billDue > 0 ? 'text-rose-600' : 'text-slate-400'}`}>
                                   ৳ {billDue.toFixed(2)}
                                 </td>
                                 <td className="px-3.5 py-2.5 text-right">
@@ -912,9 +1590,9 @@ export default function CustomersPage() {
                               </tr>
                             );
                           })}
-                          {memos.length === 0 && (
+                          {visibleMemos.length === 0 && (
                             <tr>
-                              <td colSpan={5} className="px-3.5 py-8 text-center text-slate-400">No memos yet.</td>
+                              <td colSpan={5} className="px-3.5 py-8 text-center text-slate-400">No memos match this filter.</td>
                             </tr>
                           )}
                         </tbody>
@@ -926,10 +1604,10 @@ export default function CustomersPage() {
                         <thead className="bg-[#f8f9fc] border-b border-[#f1f3f9] text-[11px] font-semibold text-slate-400 uppercase">
                           <tr>
                             <th className="px-3.5 py-2.5">Date</th>
-                            <th className="px-3 py-2.5">Memo Link</th>
-                            <th className="px-3 py-2.5">Account</th>
-                            <th className="px-3 py-2.5 text-right">Amount</th>
-                            <th className="px-3.5 py-2.5 text-right"></th>
+                            <th className="px-3.5 py-2.5">Memo Link</th>
+                            <th className="px-3.5 py-2.5">Account</th>
+                            <th className="px-3.5 py-2.5 text-right">Amount</th>
+                            <th className="px-3.5 py-2.5 text-right">Actions</th>
                           </tr>
                         </thead>
                         <tbody className="divide-y divide-[#f5f6fa] tabular-nums">
@@ -939,10 +1617,10 @@ export default function CustomersPage() {
                             return (
                               <tr key={pay.id} className="hover:bg-[#f8f9fc]">
                                 <td className="px-3.5 py-2.5">
-                                  <div className="text-slate-700">{pay.paid_at}</div>
-                                  {pay.note && <div className="text-[11px] text-slate-400 truncate max-w-[180px]">{pay.note}</div>}
+                                  <div className="text-slate-700 font-medium">{pay.paid_at}</div>
+                                  {pay.note && <div className="text-[11px] text-slate-400 truncate max-w-[180px]" title={pay.note}>{pay.note}</div>}
                                 </td>
-                                <td className="px-3 py-2.5">
+                                <td className="px-3.5 py-2.5">
                                   {allocs.length > 0 ? (
                                     <div className="flex flex-wrap gap-1">
                                       {allocs.map((a) => (
@@ -952,17 +1630,19 @@ export default function CustomersPage() {
                                       ))}
                                     </div>
                                   ) : pay.memo_no ? (
-                                    <span className="text-slate-600">{pay.memo_no} <span className="text-slate-400">(At memo)</span></span>
+                                    <span className="text-slate-600">
+                                      {pay.memo_no} <span className="text-slate-400">({pay.memo_type === 'return' ? 'Return' : 'At memo'})</span>
+                                    </span>
                                   ) : (
                                     <span className="text-amber-600 font-medium">Unlinked</span>
                                   )}
                                 </td>
-                                <td className="px-3 py-2.5 text-slate-500">{pay.account_name || 'Cash'}</td>
-                                <td className="px-3 py-2.5 text-right font-bold text-slate-900">
+                                <td className="px-3.5 py-2.5 text-slate-500">{pay.account_name || 'Cash'}</td>
+                                <td className="px-3.5 py-2.5 text-right font-bold text-slate-900">
                                   ৳ {Number(pay.amount).toFixed(2)}
                                 </td>
-                                <td className="px-3.5 py-2.5 text-right whitespace-nowrap">
-                                  {isStandalone && (
+                                <td className="px-3.5 py-2.5 text-right whitespace-nowrap space-x-1">
+                                  {isStandalone && canEditParty && (
                                     <button
                                       type="button"
                                       onClick={() => {
@@ -971,13 +1651,27 @@ export default function CustomersPage() {
                                         for (const a of allocs) init[a.memo_id] = Number(a.amount).toFixed(2);
                                         setAssignDraft(init);
                                       }}
-                                      className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-semibold ${
+                                      className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-semibold ${
                                         allocs.length === 0
                                           ? 'bg-indigo-500 text-white hover:bg-indigo-600'
                                           : 'text-indigo-600 hover:bg-indigo-50'
                                       }`}
                                     >
                                       <Link2 className="w-3 h-3" /> {allocs.length === 0 ? 'Assign' : 'Edit'}
+                                    </button>
+                                  )}
+                                  {isStandalone && isAdmin && (
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setReversePay(pay);
+                                        setReverseReason(CANCEL_PAY_REASONS[0]);
+                                        setReverseConfirm('');
+                                      }}
+                                      title="Cancel & Reverse Payment"
+                                      className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-600 text-[11px] font-semibold transition"
+                                    >
+                                      <XCircle className="w-3 h-3" /> Cancel
                                     </button>
                                   )}
                                 </td>
@@ -994,6 +1688,76 @@ export default function CustomersPage() {
                     </div>
                   )}
                 </div>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* Admin-only Safe Reverse Khata Payment Modal */}
+      {reversePay && ledgerParty && (() => {
+        const payDate = String(reversePay.paid_at || '').slice(0, 10);
+        const isPastDate = payDate < new Date().toISOString().slice(0, 10);
+        const canConfirm = !isPastDate || reverseConfirm.trim().toUpperCase() === 'CONFIRM';
+        return (
+          <div className="fixed inset-0 bg-slate-900/45 z-[60] flex items-center justify-center p-4">
+            <div className="w-full max-w-md bg-white rounded-2xl border border-[#eef0f6] shadow-2xl p-5 space-y-4">
+              <div className="flex items-start justify-between border-b border-[#f1f3f9] pb-3">
+                <div>
+                  <h3 className="text-base font-extrabold text-slate-900">Cancel Khata Payment?</h3>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    {ledgerParty.name} · <b>৳{Number(reversePay.amount).toFixed(2)}</b> ({reversePay.paid_at})
+                  </p>
+                </div>
+                <button type="button" disabled={reverseBusy} onClick={() => setReversePay(null)} className="p-1 rounded-lg text-slate-400 hover:bg-slate-100 disabled:opacity-40">
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="rounded-xl bg-rose-50 border border-rose-200 p-3 text-xs text-rose-800 space-y-1">
+                <div className="font-bold">What will be reversed:</div>
+                <ul className="list-disc pl-4 space-y-0.5 text-[11px]">
+                  <li>Any memo allocations linked to this payment will be unlinked cleanly.</li>
+                  <li>{tab === 'suppliers' ? 'Supplier payable due' : 'Customer receivable due'} and Cash Book balance will be restored automatically.</li>
+                </ul>
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-semibold text-slate-500 mb-1">Reason *</label>
+                <select value={reverseReason} onChange={(e) => setReverseReason(e.target.value)} className={inputCls}>
+                  {CANCEL_PAY_REASONS.map((r) => (
+                    <option key={r} value={r}>{r}</option>
+                  ))}
+                </select>
+              </div>
+
+              {isPastDate && (
+                <div>
+                  <label className="block text-[11px] font-semibold text-rose-600 mb-1">
+                    Past-date payment — type <b>CONFIRM</b> to unlock
+                  </label>
+                  <input
+                    type="text"
+                    placeholder="Type CONFIRM"
+                    value={reverseConfirm}
+                    onChange={(e) => setReverseConfirm(e.target.value)}
+                    className={inputCls}
+                  />
+                </div>
+              )}
+
+              <div className="flex justify-end gap-2 pt-1">
+                <button type="button" disabled={reverseBusy} onClick={() => setReversePay(null)} className="px-4 py-2 rounded-xl border border-[#eceef5] text-xs font-semibold text-slate-600 hover:bg-slate-50 disabled:opacity-40">
+                  Keep Payment
+                </button>
+                <button
+                  type="button"
+                  disabled={!canConfirm || reverseBusy}
+                  onClick={handleConfirmReversePayment}
+                  className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 disabled:bg-slate-300 disabled:cursor-not-allowed text-white text-xs font-bold transition"
+                >
+                  {reverseBusy ? 'Reversing...' : 'Yes, Cancel Payment'}
+                </button>
               </div>
             </div>
           </div>
