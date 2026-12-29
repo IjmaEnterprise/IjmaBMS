@@ -1,9 +1,10 @@
 import { useEffect, useState } from 'react';
-import { useSearchParams } from 'react-router-dom';
-import { RefreshCw, Plus, Trash2, Printer, Save, XCircle, UserPlus, Edit2, Eye, ChevronDown, ChevronRight, FileText, Banknote, CheckCircle2 } from 'lucide-react';
+import { useOutletContext, useSearchParams } from 'react-router-dom';
+import { RefreshCw, Plus, Trash2, Printer, Save, XCircle, UserPlus, Edit2, Eye, EyeOff, ChevronDown, ChevronRight, FileText, Banknote, CheckCircle2, AlertTriangle, Wallet } from 'lucide-react';
 import { api } from '../api';
 import { useAuth } from '../AuthContext';
 import ProductSearchSelect from '../components/ProductSearchSelect';
+import PartySearchSelect from '../components/PartySearchSelect';
 import { formatCoilStock, isCoilUnit } from '../lib/units';
 import NumInput from '../components/NumInput';
 
@@ -117,8 +118,12 @@ const emptyLine = (): Line => ({ variant_id: '', qty: 0, unit_price: 0, discount
 
 export default function SalesPage() {
   const { user } = useAuth();
+  const outletCtx = useOutletContext<{ privacyMode?: boolean } | null>();
+  const privacyMode = Boolean(outletCtx?.privacyMode);
   const [searchParams] = useSearchParams();
-  const showProfit = user?.role !== 'sales';
+  const [hideProfitLocal, setHideProfitLocal] = useState(false);
+  const canSeeProfit = user?.role !== 'sales';
+  const showProfit = canSeeProfit && !hideProfitLocal && !privacyMode;
 
   const [variants, setVariants] = useState<VariantOption[]>([]);
   const [customers, setCustomers] = useState<Customer[]>([]);
@@ -284,8 +289,8 @@ export default function SalesPage() {
   };
 
   const updateLine = (idx: number, patch: Partial<Line>) => {
-    setLines((prev) =>
-      prev.map((l, i) => {
+    setLines((prev) => {
+      const updated = prev.map((l, i) => {
         if (i !== idx) return l;
         const next = { ...l, ...patch };
         if (patch.variant_id === '') {
@@ -313,8 +318,13 @@ export default function SalesPage() {
           }
         }
         return next;
-      })
-    );
+      });
+      // Auto-append a fresh blank row when a product is selected in the last row
+      if (patch.variant_id && idx === prev.length - 1) {
+        return [...updated, emptyLine()];
+      }
+      return updated;
+    });
   };
 
   const subtotal = lines.reduce((s, l) => (l.variant_id && l.qty > 0 ? s + l.qty * l.unit_price * (1 - l.discount_pct / 100) : s), 0);
@@ -1114,76 +1124,74 @@ export default function SalesPage() {
         <div className="text-sm font-bold text-slate-900">Sales Information</div>
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
           <div>
-            <label className="block text-xs font-medium text-slate-600 mb-1">Memo No *</label>
+            <label className="block text-[11px] font-semibold text-slate-500 mb-1">Memo No *</label>
             <div className="flex gap-1.5">
               <input
                 type="text"
                 value={memoNo}
                 onChange={(e) => setMemoNo(e.target.value)}
-                className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm font-semibold"
+                className="w-full px-3 py-2 rounded-xl bg-[#f8f9fc] border border-[#eceef5] text-sm font-bold text-slate-900 focus:bg-white focus:border-indigo-400 focus:outline-none"
               />
               <button
                 type="button"
                 onClick={() => api<{ memo_no: string }>('/api/sales/next-memo-no').then((r) => setMemoNo(r.memo_no))}
-                className="p-2 rounded-lg border border-slate-300 text-slate-600 hover:bg-slate-50 print:hidden"
+                className="p-2 rounded-xl border border-[#eceef5] bg-[#f8f9fc] text-slate-500 hover:bg-indigo-50 hover:text-indigo-600 print:hidden"
+                title="Refresh Memo No"
               >
                 <RefreshCw className="w-4 h-4" />
               </button>    </div>    </div>
           <div>
-            <label className="block text-xs font-medium text-slate-600 mb-1">Sale Date *</label>
+            <label className="block text-[11px] font-semibold text-slate-500 mb-1">Sale Date *</label>
             <input
               type="date"
               value={date}
               onChange={(e) => setDate(e.target.value)}
-              className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm"
+              className="w-full px-3 py-2 rounded-xl bg-[#f8f9fc] border border-[#eceef5] text-sm text-slate-800 focus:bg-white focus:border-indigo-400 focus:outline-none"
             />    </div>
           <div>
-            <label className="block text-xs font-medium text-slate-600 mb-1">Customer Name *</label>
+            <label className="block text-[11px] font-semibold text-slate-500 mb-1">Customer Name</label>
             <div className="flex gap-1.5">
-              <select
+              <PartySearchSelect
+                parties={customers}
                 value={customerId}
-                onChange={(e) => handleCustomerChange(e.target.value)}
-                className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm"
-              >
-                <option value="">Select customer...</option>
-                {customers.map((c) => (
-                  <option key={c.id} value={c.id}>{c.name} (Due: ৳{c.current_due})</option>
-                ))}
-              </select>
+                onChange={handleCustomerChange}
+                placeholder="Search customer or Walk-in..."
+                emptyLabel="Walk-in Customer (No Khata)"
+              />
               <button
                 type="button"
                 onClick={() => setShowNewCust(!showNewCust)}
                 title="Add New Customer"
-                className="p-2 rounded-lg border border-slate-300 text-slate-700 hover:bg-slate-50 print:hidden"
+                className="px-2.5 py-2 rounded-xl border border-[#eceef5] bg-[#f8f9fc] text-indigo-600 hover:bg-indigo-50 hover:border-indigo-200 print:hidden shrink-0"
               >
                 <UserPlus className="w-4 h-4" />
               </button>    </div>    </div>
           <div>
-            <label className="block text-xs font-medium text-slate-600 mb-1">Phone</label>
+            <label className="block text-[11px] font-semibold text-slate-500 mb-1">Phone</label>
             <input
               type="text"
               placeholder="Enter phone number"
               value={phone}
               onChange={(e) => setPhone(e.target.value)}
-              className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm"
+              className="w-full px-3 py-2 rounded-xl bg-[#f8f9fc] border border-[#eceef5] text-sm text-slate-800 focus:bg-white focus:border-indigo-400 focus:outline-none"
             />    </div>
           <div>
-            <label className="block text-xs font-medium text-slate-600 mb-1">Billing Address</label>
+            <label className="block text-[11px] font-semibold text-slate-500 mb-1">Billing Address</label>
             <input
               type="text"
               placeholder="Enter address (optional)"
               value={address}
               onChange={(e) => setAddress(e.target.value)}
-              className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm"
+              className="w-full px-3 py-2 rounded-xl bg-[#f8f9fc] border border-[#eceef5] text-sm text-slate-800 focus:bg-white focus:border-indigo-400 focus:outline-none"
             />    </div>
           <div>
-            <label className="block text-xs font-medium text-slate-600 mb-1">Reference / Electric Worker Name</label>
+            <label className="block text-[11px] font-semibold text-slate-500 mb-1">Reference / Electric Worker</label>
             <input
               type="text"
               placeholder="Electric worker name / Order ref..."
               value={reference}
               onChange={(e) => setReference(e.target.value)}
-              className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm"
+              className="w-full px-3 py-2 rounded-xl bg-[#f8f9fc] border border-[#eceef5] text-sm text-slate-800 focus:bg-white focus:border-indigo-400 focus:outline-none"
             />    </div>    </div>
 
         {showNewCust && (
@@ -1286,10 +1294,38 @@ export default function SalesPage() {
         )}    </div>
 
       {/* Main 2-column POS Grid */}
-      <form onSubmit={handleSave} className="grid grid-cols-1 lg:grid-cols-3 gap-5">
+      <form
+        onSubmit={handleSave}
+        onKeyDown={(e) => {
+          if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+            e.preventDefault();
+            handleSave(e as unknown as React.FormEvent);
+          }
+        }}
+        className="grid grid-cols-1 lg:grid-cols-3 gap-5 items-start"
+      >
         {/* Left 2/3: Products Table */}
         <div className="lg:col-span-2 bg-white rounded-2xl border border-[#eef0f6] shadow-[0_2px_10px_rgba(15,23,42,0.025)] p-5 space-y-4">
-          <div className="text-sm font-bold text-slate-900">Products</div>
+          <div className="flex items-center justify-between gap-2">
+            <div className="text-sm font-bold text-slate-900">
+              Products <span className="text-xs font-normal text-slate-400 ml-1">({lines.filter((l) => l.variant_id && l.qty > 0).length} items)</span>
+            </div>
+            {canSeeProfit && (
+              <button
+                type="button"
+                onClick={() => setHideProfitLocal((p) => !p)}
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl text-[11px] font-semibold border transition print:hidden ${
+                  !showProfit
+                    ? 'bg-indigo-50 border-indigo-200 text-indigo-600'
+                    : 'bg-[#f8f9fc] border-[#eceef5] text-slate-500 hover:text-slate-800'
+                }`}
+                title="Hide profit & margins when customer is nearby"
+              >
+                {showProfit ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                <span>{showProfit ? 'Hide Profit' : 'Show Profit'}</span>
+              </button>
+            )}
+          </div>
           <div className="overflow-x-auto">
             <table className="w-full min-w-[640px] text-sm">
               <thead>
@@ -1382,18 +1418,26 @@ export default function SalesPage() {
                         />
                       </td>
                       <td className="py-2 text-right font-semibold">{lineTotal.toFixed(2)}</td>
-                      <td className="py-2 text-center text-xs text-slate-500">
-                        {v ? (
-                          isCoilUnit(v.unit) ? (
-                            factor > 1 ? (
-                              `${+(v.stock_qty * factor).toFixed(1)} ${l.sell_unit === 'Meter' ? 'M' : 'G'}`
-                            ) : (
-                              formatCoilStock(v.stock_qty, gojPerCoil)
-                            )
-                          ) : (
-                            v.stock_qty
-                          )
-                        ) : '—'}
+                      <td className="py-2 text-center text-xs">
+                        {v ? (() => {
+                          const reqBase = factor > 0 ? l.qty / factor : l.qty;
+                          const overStock = l.qty > 0 && reqBase > v.stock_qty + 0.0001;
+                          const label = isCoilUnit(v.unit)
+                            ? factor > 1
+                              ? `${+(v.stock_qty * factor).toFixed(1)} ${l.sell_unit === 'Meter' ? 'M' : 'G'}`
+                              : formatCoilStock(v.stock_qty, gojPerCoil)
+                            : v.stock_qty;
+                          return (
+                            <div className="inline-flex flex-col items-center">
+                              <span className={overStock ? 'font-bold text-rose-600' : 'text-slate-500'}>{label}</span>
+                              {overStock && (
+                                <span className="text-[9.5px] font-bold px-1.5 py-0.2 rounded bg-rose-50 text-rose-600 whitespace-nowrap">
+                                  Low!
+                                </span>
+                              )}
+                            </div>
+                          );
+                        })() : '—'}
                       </td>
                       <td className="py-2 text-center print:hidden">
                         <div className="flex items-center justify-center gap-1.5">
@@ -1439,160 +1483,286 @@ export default function SalesPage() {
               <Trash2 className="w-3.5 h-3.5" /> Remove Selected
             </button>    </div>    </div>
 
-        {/* Right 1/3: Summary */}
-        <div className="bg-white rounded-2xl border border-[#eef0f6] shadow-[0_2px_10px_rgba(15,23,42,0.025)] p-5 space-y-3">
-          <div className="text-sm font-bold text-slate-900">Summary</div>
+        {/* Right 1/3: Sticky Mistake-Proof Summary (Bill -> Pay -> Balance) */}
+        {(() => {
+          const fullBillPay = Math.max(0, +(netBill - effectiveLaterPaid).toFixed(2));
+          const fullWithPrevPay = Math.max(0, +(totalAmount - effectiveLaterPaid).toFixed(2));
+          const maxExpectedPay = Math.max(netBill, totalAmount);
+          const overpaidAmt = paid > 0 && totalPaidThisBill > maxExpectedPay + 0.01
+            ? +(totalPaidThisBill - maxExpectedPay).toFixed(2)
+            : 0;
+          const deliveryHighWarn = delCost > 0 && subtotal > 0 && delCost > subtotal * 0.35;
+          const lessHighWarn = less > 0 && subtotal > 0 && less > subtotal * 0.35;
 
-          <div className="flex justify-between items-center p-2.5 rounded-lg bg-blue-50 text-blue-800 text-sm">
-            <span>Sub Total</span>
-            <span className="font-bold">৳ {subtotal.toFixed(2)}</span>    </div>
-
-          <div className={`flex justify-between items-center p-2.5 rounded-lg text-sm ${previousDue < 0 ? 'bg-emerald-50 text-emerald-800' : 'bg-amber-50 text-amber-800'}`}>
-            <span>{previousDue < 0 ? 'Previous Advance' : 'Previous Due'}</span>
-            <span className="font-bold">
-              {previousDue < 0 ? `−৳ ${Math.abs(previousDue).toFixed(2)}` : `৳ ${previousDue.toFixed(2)}`}
-            </span>    </div>
-
-          <div className="flex justify-between items-center p-2.5 rounded-lg bg-purple-50 text-purple-800 text-sm">
-            <span>Delivery / Load</span>
-            <NumInput
-              value={deliveryCost}
-              onChange={(val) => setDeliveryCost(String(val))}
-              className="w-24 px-2 py-1 rounded border border-purple-200 bg-white text-right font-semibold text-slate-900"
-            />    </div>
-
-          <div className="flex justify-between items-center p-2.5 rounded-lg bg-rose-50 text-rose-800 text-sm">
-            <span>Less / Commission</span>
-            <NumInput
-              value={lessCommission}
-              onChange={(val) => setLessCommission(String(val))}
-              className="w-24 px-2 py-1 rounded border border-rose-200 bg-white text-right font-semibold text-slate-900"
-            />    </div>
-
-          <div className="flex justify-between items-center p-2.5 rounded-lg bg-emerald-50 text-emerald-800 text-sm gap-2">
-            <div>
-              <div>{editingId ? 'Cash Paid (Day 1)' : 'Paid'}</div>
-              <select
-                value={accountId}
-                onChange={(e) => setAccountId(e.target.value)}
-                className="mt-1 text-xs px-1.5 py-0.5 rounded border border-emerald-200 bg-white text-slate-700"
-              >
-                {accounts.map((a) => (
-                  <option key={a.id} value={a.id}>{a.name}</option>
-                ))}
-              </select>    </div>
-            <NumInput
-              value={paidAmount}
-              onChange={(val) => setPaidAmount(String(val))}
-              className="w-24 px-2 py-1 rounded border border-emerald-200 bg-white text-right font-semibold text-slate-900"
-            />    </div>
-
-          {/* Dedicated Paid Later & Total Paid fields right after Cash Paid */}
-          <div className="flex justify-between items-center p-2.5 rounded-lg bg-teal-50 text-teal-900 text-sm">
-            <div>
-              <div className="font-medium">Paid Later (Khata)</div>
-              {editingId && editLinkedPayments.length > 0 && (
-                <button
-                  type="button"
-                  onClick={() => setShowPayHist((v) => !v)}
-                  className="text-[11px] text-teal-700 hover:underline print:hidden"
-                >
-                  {editLinkedPayments.length} receipt{editLinkedPayments.length > 1 ? 's' : ''} · {showPayHist ? 'Hide' : 'View'} below
-                </button>
-              )}
-            </div>
-            <span className="font-bold tabular-nums">৳ {effectiveLaterPaid.toFixed(2)}</span>
-          </div>
-
-          {editingId && excessLaterPaid > 0.005 && (
-            <div className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1.5">
-              Bill unpaid balance is ৳{maxLaterApplicable.toFixed(2)} — saving moves ৳{excessLaterPaid.toFixed(2)} excess back to On Account.
-            </div>
-          )}
-
-          <div className="flex justify-between items-center p-2.5 rounded-lg bg-emerald-100/70 text-emerald-950 text-sm">
-            <span className="font-semibold">Total Paid</span>
-            <span className="font-bold tabular-nums">৳ {totalPaidThisBill.toFixed(2)}</span>
-          </div>
-
-          <div className="flex justify-between items-center p-2.5 rounded-lg bg-slate-100 text-slate-900 text-sm">
-            <span className="font-semibold">Total Amount</span>
-            <span className="font-bold tabular-nums">৳ {totalAmount.toFixed(2)}</span>    </div>
-
-          <div className="flex justify-between items-center p-2.5 rounded-lg bg-blue-50 text-blue-900 text-sm">
-            <div>
-              <div className="font-semibold flex items-center gap-1.5">
-                {dueAmount < 0 ? 'Advance Balance' : 'Current Due'}
+          return (
+            <div className="bg-white rounded-2xl border border-[#eef0f6] shadow-[0_2px_10px_rgba(15,23,42,0.025)] p-5 space-y-3.5 lg:sticky lg:top-20">
+              <div className="flex items-center justify-between">
+                <div className="text-sm font-bold text-slate-900">Bill Summary</div>
                 {editingId && (
-                  <span className={`px-1.5 py-0.2 rounded-full text-[10px] font-medium capitalize ${
-                    billPayStatus === 'paid'
-                      ? 'bg-emerald-100 text-emerald-800'
-                      : billPayStatus === 'partial'
-                      ? 'bg-amber-100 text-amber-800'
-                      : 'bg-rose-100 text-rose-800'
-                  }`}>
-                    {billPayStatus}
+                  <span className="text-[10.5px] font-bold px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-600">
+                    Editing #{memoNo}
                   </span>
                 )}
               </div>
-              {editingId && previousDue !== 0 && (
-                <div className="text-[10.5px] text-slate-500 tabular-nums">
-                  This Bill Due: ৳ {billRemainingDue.toFixed(2)}
+
+              {/* 1. Clean Neutral Bill Calculation (No rainbow distractions!) */}
+              <div className="rounded-xl border border-[#eef0f6] bg-[#fafbfe] divide-y divide-[#f1f3f9] text-[13px] tabular-nums">
+                <div className="flex justify-between items-center px-3.5 py-2.5 text-slate-600">
+                  <span>Sub Total</span>
+                  <span className="font-bold text-slate-900">৳ {subtotal.toFixed(2)}</span>
+                </div>
+
+                <div className="px-3.5 py-2 space-y-1">
+                  <div className="flex justify-between items-center gap-2 text-slate-600">
+                    <span className="text-xs">+ Delivery / Load</span>
+                    <NumInput
+                      value={deliveryCost}
+                      onChange={(val) => setDeliveryCost(String(val))}
+                      className="w-24 px-2.5 py-1 rounded-lg border border-[#e6e9f2] bg-white text-right text-xs font-semibold text-slate-800 focus:border-indigo-400 focus:outline-none"
+                    />
+                  </div>
+                  {deliveryHighWarn && (
+                    <div className="text-[10.5px] text-amber-700 flex items-center gap-1 font-medium">
+                      <AlertTriangle className="w-3 h-3 shrink-0" /> High delivery cost — did you mean Cash Received?
+                    </div>
+                  )}
+                </div>
+
+                <div className="px-3.5 py-2 space-y-1">
+                  <div className="flex justify-between items-center gap-2 text-slate-600">
+                    <span className="text-xs">− Less / Commission</span>
+                    <NumInput
+                      value={lessCommission}
+                      onChange={(val) => setLessCommission(String(val))}
+                      className="w-24 px-2.5 py-1 rounded-lg border border-[#e6e9f2] bg-white text-right text-xs font-semibold text-rose-600 focus:border-indigo-400 focus:outline-none"
+                    />
+                  </div>
+                  {lessHighWarn && (
+                    <div className="text-[10.5px] text-amber-700 flex items-center gap-1 font-medium">
+                      <AlertTriangle className="w-3 h-3 shrink-0" /> High discount — did you mean Cash Received?
+                    </div>
+                  )}
+                </div>
+
+                <div className="flex justify-between items-center px-3.5 py-2.5 bg-white">
+                  <span className="font-semibold text-slate-700">This Bill Total</span>
+                  <span className="font-extrabold text-slate-900">৳ {netBill.toFixed(2)}</span>
+                </div>
+
+                {previousDue !== 0 && (
+                  <div className={`flex justify-between items-center px-3.5 py-2 text-xs ${previousDue < 0 ? 'bg-emerald-50/50 text-emerald-700' : 'bg-amber-50/60 text-amber-800'}`}>
+                    <span className="font-medium">{previousDue < 0 ? '− Previous Advance' : '+ Previous Due'}</span>
+                    <span className="font-bold">
+                      {previousDue < 0 ? `−৳ ${Math.abs(previousDue).toFixed(2)}` : `+৳ ${previousDue.toFixed(2)}`}
+                    </span>
+                  </div>
+                )}
+              </div>
+
+              {/* 2. Total Payable Bar (Clearly ABOVE Cash Received!) */}
+              <div className="flex justify-between items-center px-4 py-3 rounded-xl bg-indigo-50/90 border border-indigo-200/80 text-indigo-950 tabular-nums">
+                <div>
+                  <div className="text-[11px] font-bold uppercase tracking-wide text-indigo-600">
+                    {previousDue !== 0 ? 'Total Payable (with Prev)' : 'Total Payable'}
+                  </div>
+                </div>
+                <span className="text-lg font-extrabold text-indigo-700">৳ {totalAmount.toFixed(2)}</span>
+              </div>
+
+              {/* 3. HERO CASH RECEIVED SPOTLIGHT BOX (Mistake-proof, impossible to miss!) */}
+              <div className="rounded-2xl border-2 border-emerald-500 bg-emerald-50/75 p-3.5 space-y-2.5 shadow-[0_4px_16px_rgba(16,185,129,0.12)]">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 text-emerald-900">
+                    <Wallet className="w-4 h-4 text-emerald-600" />
+                    <span className="text-xs font-extrabold uppercase tracking-wide">
+                      {editingId ? 'Cash Paid (Day 1)' : 'Cash Received (নগদ জমা)'}
+                    </span>
+                  </div>
+                  <select
+                    value={accountId}
+                    onChange={(e) => setAccountId(e.target.value)}
+                    className="text-[11px] font-semibold px-2 py-1 rounded-lg border border-emerald-300 bg-white text-emerald-900 focus:outline-none"
+                  >
+                    {accounts.map((a) => (
+                      <option key={a.id} value={a.id}>{a.name}</option>
+                    ))}
+                  </select>
+                </div>
+
+                <div className="relative">
+                  <span className="absolute left-3.5 top-1/2 -translate-y-1/2 text-lg font-extrabold text-emerald-600 pointer-events-none">
+                    ৳
+                  </span>
+                  <NumInput
+                    value={paidAmount}
+                    onChange={(val) => setPaidAmount(String(val))}
+                    className="w-full pl-9 pr-3.5 py-2.5 rounded-xl border-2 border-emerald-300 bg-white text-right text-2xl font-extrabold text-emerald-950 tabular-nums focus:outline-none focus:border-emerald-600 focus:ring-4 focus:ring-emerald-500/15"
+                  />
+                </div>
+
+                {/* 1-Click Quick-Fill Pills */}
+                <div className="flex flex-wrap gap-1.5 print:hidden">
+                  <button
+                    type="button"
+                    onClick={() => setPaidAmount(String(fullBillPay))}
+                    className="flex-1 min-w-[90px] px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-bold transition tabular-nums"
+                  >
+                    Full Bill (৳{Math.round(fullBillPay)})
+                  </button>
+                  {previousDue > 0.01 && (
+                    <button
+                      type="button"
+                      onClick={() => setPaidAmount(String(fullWithPrevPay))}
+                      className="flex-1 min-w-[100px] px-2.5 py-1.5 rounded-lg bg-white hover:bg-emerald-100 border border-emerald-300 text-emerald-800 text-[11px] font-bold transition tabular-nums"
+                    >
+                      + Prev (৳{Math.round(fullWithPrevPay)})
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setPaidAmount('0')}
+                    className="px-2.5 py-1.5 rounded-lg bg-white hover:bg-rose-50 border border-emerald-200 hover:border-rose-200 text-slate-600 hover:text-rose-600 text-[11px] font-bold transition"
+                  >
+                    Due (৳0)
+                  </button>
+                </div>
+
+                {overpaidAmt > 0 && (
+                  <div className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-amber-100/90 border border-amber-300 text-amber-900 text-[11px] font-semibold tabular-nums">
+                    <AlertTriangle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                    <span>Overpaid by ৳ {overpaidAmt.toFixed(2)} — check amount or return change</span>
+                  </div>
+                )}
+              </div>
+
+              {/* 4. Paid Later & Total Paid (ONLY shown when editing existing memo!) */}
+              {editingId && (
+                <div className="rounded-xl border border-teal-200/80 bg-teal-50/60 px-3.5 py-2.5 space-y-1.5 text-xs tabular-nums">
+                  <div className="flex justify-between items-center text-teal-900">
+                    <div>
+                      <span className="font-semibold">Paid Later (Khata)</span>
+                      {editLinkedPayments.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setShowPayHist((v) => !v)}
+                          className="ml-2 text-[11px] text-teal-700 underline print:hidden"
+                        >
+                          {editLinkedPayments.length} receipt{editLinkedPayments.length > 1 ? 's' : ''} ({showPayHist ? 'Hide' : 'View'})
+                        </button>
+                      )}
+                    </div>
+                    <span className="font-bold">৳ {effectiveLaterPaid.toFixed(2)}</span>
+                  </div>
+                  <div className="flex justify-between items-center pt-1 border-t border-teal-200/70 text-emerald-900 font-bold">
+                    <span>Total Paid (Day 1 + Later)</span>
+                    <span>৳ {totalPaidThisBill.toFixed(2)}</span>
+                  </div>
+                  {excessLaterPaid > 0.005 && (
+                    <div className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-2 py-1">
+                      Bill unpaid balance is ৳{maxLaterApplicable.toFixed(2)} — saving moves ৳{excessLaterPaid.toFixed(2)} excess back to On Account.
+                    </div>
+                  )}
                 </div>
               )}
+
+              {/* 5. Clear Final Balance Result */}
+              <div
+                className={`flex justify-between items-center px-3.5 py-2.5 rounded-xl border text-sm tabular-nums ${
+                  dueAmount > 0.005
+                    ? 'bg-rose-50/70 border-rose-200/80 text-rose-900'
+                    : 'bg-emerald-50/70 border-emerald-200/80 text-emerald-900'
+                }`}
+              >
+                <div>
+                  <div className="font-bold flex items-center gap-1.5 text-xs">
+                    {dueAmount > 0.005
+                      ? 'Remaining Due'
+                      : dueAmount < -0.005
+                      ? 'Advance Balance'
+                      : 'Paid in Full ✓'}
+                    {editingId && (
+                      <span
+                        className={`px-1.5 py-0.2 rounded-full text-[10px] font-semibold capitalize ${
+                          billPayStatus === 'paid'
+                            ? 'bg-emerald-100 text-emerald-800'
+                            : billPayStatus === 'partial'
+                            ? 'bg-amber-100 text-amber-800'
+                            : 'bg-rose-100 text-rose-800'
+                        }`}
+                      >
+                        {billPayStatus}
+                      </span>
+                    )}
+                  </div>
+                  {editingId && previousDue !== 0 && (
+                    <div className="text-[10.5px] opacity-75">This Bill Due: ৳ {billRemainingDue.toFixed(2)}</div>
+                  )}
+                </div>
+                <span className={`font-extrabold text-base ${dueAmount > 0.005 ? 'text-rose-600' : 'text-emerald-600'}`}>
+                  {dueAmount < -0.005
+                    ? `Adv ৳ ${Math.abs(dueAmount).toFixed(2)}`
+                    : `৳ ${Math.max(0, dueAmount).toFixed(2)}`}
+                </span>
+              </div>
+
+              {showProfit && (
+                <div className="flex justify-between items-center px-3.5 py-2 rounded-xl bg-[#f4f5fb] text-xs tabular-nums print:hidden">
+                  <span className="font-semibold text-slate-500">Est. Memo Profit</span>
+                  <span className={`font-extrabold ${totalProfit >= 0 ? 'text-emerald-600' : 'text-rose-600'}`}>
+                    {totalProfit >= 0 ? '+' : '−'}৳ {Math.abs(totalProfit).toFixed(2)}
+                  </span>
+                </div>
+              )}
+
+              <div>
+                <label className="block text-[11px] font-semibold text-slate-500 mb-1">Notes (Optional)</label>
+                <textarea
+                  rows={2}
+                  value={notes}
+                  onChange={(e) => setNotes(e.target.value)}
+                  placeholder="Add any note here..."
+                  className="w-full px-3 py-2 rounded-xl bg-[#f8f9fc] border border-[#eceef5] text-xs focus:bg-white focus:border-indigo-400 focus:outline-none"
+                />
+              </div>
+
+              <div className="space-y-2 pt-1 print:hidden">
+                <button
+                  type="submit"
+                  className="w-full flex items-center justify-center gap-2 py-2.5 rounded-xl bg-indigo-500 hover:bg-indigo-600 text-white font-bold text-sm shadow-sm shadow-indigo-500/25 transition"
+                >
+                  <Save className="w-4 h-4" />
+                  <span>{editingId ? 'Update Memo' : editingDraftId ? 'Convert & Save Final Memo' : 'Save Memo'}</span>
+                  <span className="text-[10px] font-medium opacity-75 hidden sm:inline">(Ctrl+Enter)</span>
+                </button>
+                {!editingId && (
+                  <button
+                    type="button"
+                    onClick={handleSaveDraft}
+                    className="w-full flex items-center justify-center gap-2 py-2 rounded-xl bg-amber-50 hover:bg-amber-100 border border-amber-200 text-amber-800 font-semibold text-xs transition"
+                  >
+                    <FileText className="w-3.5 h-3.5" /> {editingDraftId ? `Update Draft (${editingDraftNo})` : 'Save as Draft (Quote)'}
+                  </button>
+                )}
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => window.print()}
+                    className="flex items-center justify-center gap-1.5 py-2 rounded-xl bg-[#f4f5fb] hover:bg-indigo-50 text-slate-700 hover:text-indigo-600 font-semibold text-xs transition"
+                  >
+                    <Printer className="w-3.5 h-3.5" /> {editingDraftId ? 'Print Quote' : 'Print Memo'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={clearAll}
+                    className="flex items-center justify-center gap-1.5 py-2 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-600 font-semibold text-xs transition"
+                  >
+                    <XCircle className="w-3.5 h-3.5" /> {editingId ? 'Cancel Edit' : editingDraftId ? 'Cancel Draft' : 'Clear All'}
+                  </button>
+                </div>
+              </div>
             </div>
-            <span className={`font-bold tabular-nums ${dueAmount < 0 ? 'text-emerald-700' : ''}`}>
-              {dueAmount < 0 ? `Adv ৳ ${Math.abs(dueAmount).toFixed(2)}` : `৳ ${dueAmount.toFixed(2)}`}
-            </span>    </div>
-
-          {showProfit && (
-            <div className="flex justify-between items-center p-2.5 rounded-lg bg-emerald-100 text-emerald-900 text-sm print:hidden">
-              <span className="font-semibold">Total Profit</span>
-              <span className="font-bold">৳ {totalProfit.toFixed(2)}</span>    </div>
-          )}
-
-          <div>
-            <label className="block text-xs font-medium text-slate-600 mb-1">Notes (Optional)</label>
-            <textarea
-              rows={2}
-              value={notes}
-              onChange={(e) => setNotes(e.target.value)}
-              placeholder="Add any note here..."
-              className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm"
-            />    </div>
-
-          <div className="space-y-2 pt-2 print:hidden">
-            <button
-              type="submit"
-              className="w-full flex items-center justify-center gap-2 py-2.5 rounded-xl bg-indigo-500 hover:bg-indigo-600 text-white font-semibold text-sm shadow-sm shadow-indigo-500/20 transition"
-            >
-              <Save className="w-4 h-4" /> {editingId ? 'Update Memo' : editingDraftId ? 'Convert & Save Final Memo' : 'Save Memo'}
-            </button>
-            {!editingId && (
-              <button
-                type="button"
-                onClick={handleSaveDraft}
-                className="w-full flex items-center justify-center gap-2 py-2 rounded-xl bg-amber-50 hover:bg-amber-100 border border-amber-200 text-amber-800 font-semibold text-sm transition"
-              >
-                <FileText className="w-4 h-4" /> {editingDraftId ? `Update Draft (${editingDraftNo})` : 'Save as Draft (Quote)'}
-              </button>
-            )}
-            <div className="grid grid-cols-2 gap-2">
-              <button
-                type="button"
-                onClick={() => window.print()}
-                className="flex items-center justify-center gap-1.5 py-2 rounded-xl bg-[#f4f5fb] hover:bg-indigo-50 text-slate-700 hover:text-indigo-600 font-semibold text-xs transition"
-              >
-                <Printer className="w-3.5 h-3.5" /> {editingDraftId ? 'Print Quote' : 'Print Memo'}
-              </button>
-              <button
-                type="button"
-                onClick={clearAll}
-                className="flex items-center justify-center gap-1.5 py-2 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-600 font-semibold text-xs transition"
-              >
-                <XCircle className="w-3.5 h-3.5" /> {editingId ? 'Cancel Edit' : editingDraftId ? 'Cancel Draft' : 'Clear All'}
-              </button>
-            </div>    </div>    </div>
+          );
+        })()}
       </form>
 
       {/* Collapsible Receive / Payment History Section at Bottom of Memo */}
