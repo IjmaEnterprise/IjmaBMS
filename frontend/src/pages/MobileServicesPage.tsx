@@ -1,5 +1,23 @@
-import { useEffect, useState } from 'react';
-import { RefreshCw, ArrowRightLeft, RotateCcw, CheckCircle2, Wallet, Smartphone, Eye, CreditCard, Edit2, Trash2, AlertTriangle } from 'lucide-react';
+import { useEffect, useMemo, useState } from 'react';
+import { useOutletContext } from 'react-router-dom';
+import {
+  RefreshCw,
+  ArrowRightLeft,
+  RotateCcw,
+  CheckCircle2,
+  Wallet,
+  Smartphone,
+  Eye,
+  CreditCard,
+  Edit2,
+  Trash2,
+  AlertTriangle,
+  Search,
+  Plus,
+  X,
+  TrendingUp,
+  Clock,
+} from 'lucide-react';
 import { api } from '../api';
 import NumInput from '../components/NumInput';
 
@@ -83,25 +101,84 @@ interface CardTx {
   face_value: number;
 }
 
+const inputCls =
+  'w-full px-3 py-2 rounded-xl bg-[#f8f9fc] border border-[#eceef5] text-sm text-slate-800 placeholder:text-slate-400 focus:outline-none focus:bg-white focus:border-indigo-400 focus:ring-2 focus:ring-indigo-500/15 transition';
+
+const compactInputCls =
+  'w-full px-2.5 py-1.5 rounded-xl bg-[#f8f9fc] border border-[#eceef5] text-xs font-medium text-slate-700 placeholder:text-slate-400 focus:outline-none focus:bg-white focus:border-indigo-400 transition';
+
+function isSimWallet(a: Account): boolean {
+  const n = a.name.toLowerCase();
+  return (
+    a.type === 'sim' ||
+    a.type === 'flexiload' ||
+    n.includes('sim') ||
+    n.includes('gp') ||
+    n.includes('bl') ||
+    n.includes('robi') ||
+    n.includes('airtel') ||
+    n.includes('teletalk') ||
+    n.includes('circle')
+  );
+}
+
+function getWalletDot(name: string): string {
+  const n = name.toLowerCase();
+  if (n.includes('bkash')) return 'bg-pink-500';
+  if (n.includes('nagad')) return 'bg-orange-500';
+  if (n.includes('rocket')) return 'bg-purple-600';
+  if (n.includes('gp') || n.includes('grameen')) return 'bg-sky-500';
+  if (n.includes('bl') || n.includes('banglalink')) return 'bg-amber-500';
+  if (n.includes('robi') || n.includes('airtel')) return 'bg-rose-500';
+  if (n.includes('teletalk')) return 'bg-emerald-500';
+  return 'bg-indigo-500';
+}
+
+function formatTypeLabel(sub: string, txType: string): { label: string; cls: string } {
+  const k = (sub || txType || '').toLowerCase();
+  if (k === 'recharge') return { label: 'Recharge', cls: 'bg-sky-50 text-sky-700' };
+  if (k === 'cash_in') return { label: 'Cash-In', cls: 'bg-emerald-50 text-emerald-700' };
+  if (k === 'cash_out') return { label: 'Cash-Out', cls: 'bg-violet-50 text-violet-700' };
+  if (k === 'bill_pay') return { label: 'Bill Pay', cls: 'bg-indigo-50 text-indigo-700' };
+  if (k === 'sim_load') return { label: 'SIM Load', cls: 'bg-teal-50 text-teal-700' };
+  if (k === 'mfs_load') return { label: 'MFS Load', cls: 'bg-amber-50 text-amber-700' };
+  if (k === 'transfer') return { label: 'Transfer', cls: 'bg-slate-100 text-slate-700' };
+  if (k === 'reconcile') return { label: 'Reconcile', cls: 'bg-amber-50 text-amber-700' };
+  if (k === 'reversal') return { label: 'Reversal', cls: 'bg-rose-50 text-rose-600' };
+  return { label: k || 'TX', cls: 'bg-slate-100 text-slate-600' };
+}
+
+function shiftDate(daysAgo: number): string {
+  const d = new Date();
+  d.setDate(d.getDate() - daysAgo);
+  return d.toISOString().slice(0, 10);
+}
+
 export default function MobileServicesPage() {
+  const outletCtx = useOutletContext<{ privacyMode?: boolean } | null>();
+  const privacyMode = Boolean(outletCtx?.privacyMode);
+
   const today = new Date().toISOString().slice(0, 10);
   const [accounts, setAccounts] = useState<Account[]>([]);
   const [txs, setTxs] = useState<MobileTx[]>([]);
   const [summary, setSummary] = useState<Summary | null>(null);
-  const [tab, setTab] = useState<'tx' | 'load' | 'transfer' | 'reconcile' | 'cards'>('tx');
+  const [tab, setTab] = useState<'tx' | 'load' | 'cards' | 'transfer' | 'reconcile'>('tx');
   const [msg, setMsg] = useState('');
   const [err, setErr] = useState('');
   const [viewTx, setViewTx] = useState<MobileTx | null>(null);
   const [editTx, setEditTx] = useState<MobileTx | null>(null);
 
-  // Filters
+  // History Filters
+  const [datePreset, setDatePreset] = useState<'all' | 'today' | '7d' | 'month'>('all');
   const [fFrom, setFFrom] = useState('');
   const [fTo, setFTo] = useState('');
   const [fAcc, setFAcc] = useState('');
   const [fType, setFType] = useState('');
+  const [fSearch, setFSearch] = useState('');
+  const [fDueOnly, setFDueOnly] = useState(false);
 
   // Customer TX state
-  const [subType, setSubType] = useState<'recharge' | 'bill_pay' | 'cash_in' | 'cash_out'>('recharge');
+  const [subType, setSubType] = useState<'recharge' | 'cash_in' | 'cash_out' | 'bill_pay'>('recharge');
   const [walletId, setWalletId] = useState('');
   const [cashAccId, setCashAccId] = useState('1');
   const [amount, setAmount] = useState(0);
@@ -111,7 +188,6 @@ export default function MobileServicesPage() {
   const [txDate, setTxDate] = useState(today);
   const [custPhone, setCustPhone] = useState('');
   const [custName, setCustName] = useState('');
-  const [refNo, setRefNo] = useState('');
   const [txNote, setTxNote] = useState('');
 
   // Load state
@@ -140,6 +216,7 @@ export default function MobileServicesPage() {
   // Cards state
   const [cards, setCards] = useState<RechargeCard[]>([]);
   const [cardTxs, setCardTxs] = useState<CardTx[]>([]);
+  const [showAddCard, setShowAddCard] = useState(false);
   const [cardOp, setCardOp] = useState('GP');
   const [cardType, setCardType] = useState('Minute');
   const [cardName, setCardName] = useState('');
@@ -165,18 +242,21 @@ export default function MobileServicesPage() {
     if (fAcc) qs.set('account_id', fAcc);
     if (fType) qs.set('sub_type', fType);
 
-    const res = await api<{ accounts: Account[]; transactions: MobileTx[]; summary: Summary }>(`/api/mobile?${qs.toString()}`);
+    const [res, cRes] = await Promise.all([
+      api<{ accounts: Account[]; transactions: MobileTx[]; summary: Summary }>(`/api/mobile?${qs.toString()}`),
+      api<{ cards: RechargeCard[]; transactions: CardTx[] }>('/api/mobile/cards'),
+    ]);
     setAccounts(res.accounts);
     setTxs(res.transactions);
     setSummary(res.summary);
 
-    const wallets = res.accounts.filter((a) => a.type !== 'cash' && a.type !== 'bank');
-    if (!walletId && wallets.length) setWalletId(String(wallets[0].id));
-    if (!loadWalletId && wallets.length) setLoadWalletId(String(wallets[0].id));
-    if (!trTo && wallets.length) setTrTo(String(wallets[0].id));
-    if (!recAccId && res.accounts.length) setRecAccId(String(res.accounts[0].id));
+    const allWallets = res.accounts.filter((a) => a.type !== 'cash' && a.type !== 'bank');
+    const sims = allWallets.filter(isSimWallet);
+    if (!walletId && allWallets.length) setWalletId(String((sims[0] || allWallets[0]).id));
+    if (!loadWalletId && allWallets.length) setLoadWalletId(String((sims[0] || allWallets[0]).id));
+    if (!trTo && allWallets.length) setTrTo(String(allWallets[0].id));
+    if (!recAccId && allWallets.length) setRecAccId(String(allWallets[0].id));
 
-    const cRes = await api<{ cards: RechargeCard[]; transactions: CardTx[] }>('/api/mobile/cards');
     setCards(cRes.cards);
     setCardTxs(cRes.transactions);
     if (!selCardId && cRes.cards.length) {
@@ -192,14 +272,105 @@ export default function MobileServicesPage() {
   const flash = (m: string, isErr = false) => {
     if (isErr) setErr(m);
     else setMsg(m);
-    setTimeout(() => { setMsg(''); setErr(''); }, 4000);
+    setTimeout(() => {
+      setMsg('');
+      setErr('');
+    }, 4000);
   };
 
-  const wallets = accounts.filter((a) => a.type !== 'cash' && a.type !== 'bank');
-  const cashBank = accounts.filter((a) => a.type === 'cash' || a.type === 'bank');
+  const wallets = useMemo(() => accounts.filter((a) => a.type !== 'cash' && a.type !== 'bank'), [accounts]);
+  const mfsWallets = useMemo(() => wallets.filter((a) => !isSimWallet(a)), [wallets]);
+  const simWallets = useMemo(() => wallets.filter(isSimWallet), [wallets]);
+  const cashBank = useMemo(() => accounts.filter((a) => a.type === 'cash' || a.type === 'bank'), [accounts]);
+
+  const primaryCash = useMemo(
+    () => accounts.find((a) => a.id === 1) || cashBank.find((a) => a.type === 'cash') || null,
+    [accounts, cashBank]
+  );
+  const totalWalletFloat = useMemo(
+    () => wallets.reduce((s, w) => s + Number(w.opening_balance || 0), 0),
+    [wallets]
+  );
+
+  // Switch TX mode cleanly and auto-pick matching wallet group if appropriate
+  const selectSubType = (next: typeof subType) => {
+    setSubType(next);
+    const cur = wallets.find((w) => String(w.id) === String(walletId));
+    if (next === 'recharge' && cur && !isSimWallet(cur) && simWallets.length > 0) {
+      setWalletId(String(simWallets[0].id));
+    } else if ((next === 'cash_in' || next === 'cash_out') && cur && isSimWallet(cur) && mfsWallets.length > 0) {
+      setWalletId(String(mfsWallets[0].id));
+    }
+  };
+
+  // Clicking a wallet card selects it in the active form
+  const handleWalletCardClick = (w: Account) => {
+    if (tab === 'tx') {
+      setWalletId(String(w.id));
+      if (isSimWallet(w) && (subType === 'cash_in' || subType === 'cash_out')) {
+        setSubType('recharge');
+      } else if (!isSimWallet(w) && subType === 'recharge') {
+        setSubType('cash_in');
+      }
+    } else if (tab === 'load') {
+      setLoadWalletId(String(w.id));
+      setLoadType(isSimWallet(w) ? 'sim_load' : 'mfs_load');
+    } else if (tab === 'transfer') {
+      setTrTo(String(w.id));
+    } else if (tab === 'reconcile') {
+      setRecAccId(String(w.id));
+    } else {
+      setTab('tx');
+      setWalletId(String(w.id));
+    }
+  };
+
+  const activeWalletId =
+    tab === 'tx' ? walletId : tab === 'load' ? loadWalletId : tab === 'transfer' ? trTo : tab === 'reconcile' ? recAccId : '';
+
+  const applyDatePreset = (preset: typeof datePreset) => {
+    setDatePreset(preset);
+    if (preset === 'all') {
+      setFFrom('');
+      setFTo('');
+    } else if (preset === 'today') {
+      setFFrom(today);
+      setFTo(today);
+    } else if (preset === '7d') {
+      setFFrom(shiftDate(6));
+      setFTo(today);
+    } else if (preset === 'month') {
+      setFFrom(`${today.slice(0, 7)}-01`);
+      setFTo(today);
+    }
+  };
+
+  const filteredTxs = useMemo(() => {
+    const q = fSearch.trim().toLowerCase();
+    return txs.filter((t) => {
+      if (fDueOnly && !(Number(t.due_amount || 0) > 0 && t.status === 'completed')) return false;
+      if (!q) return true;
+      const hay = `${t.account_name} ${t.customer_name || ''} ${t.customer_phone || ''} ${t.note || ''} ${t.sub_type || t.tx_type}`.toLowerCase();
+      return hay.includes(q);
+    });
+  }, [txs, fSearch, fDueOnly]);
+
+  const historyTotals = useMemo(() => {
+    return filteredTxs.reduce(
+      (acc, t) => {
+        if (t.status === 'reversed') return acc;
+        acc.amount += Number(t.amount || 0);
+        acc.profit += Number(t.profit_amount || 0);
+        acc.due += Number(t.due_amount || 0);
+        return acc;
+      },
+      { amount: 0, profit: 0, due: 0 }
+    );
+  }, [filteredTxs]);
 
   const handleTx = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (amount <= 0) return;
     try {
       await api('/api/mobile/tx', {
         method: 'POST',
@@ -214,12 +385,18 @@ export default function MobileServicesPage() {
           date: txDate,
           customer_phone: custPhone,
           customer_name: custName,
-          reference_no: refNo,
+          reference_no: '',
           note: txNote,
         }),
       });
-      setAmount(0); setFee(0); setSimComm(0); setPaidAmt(''); setCustPhone(''); setCustName(''); setRefNo(''); setTxNote('');
-      flash('Transaction recorded!');
+      setAmount(0);
+      setFee(0);
+      setSimComm(0);
+      setPaidAmt('');
+      setCustPhone('');
+      setCustName('');
+      setTxNote('');
+      flash('Transaction saved!');
       loadData();
     } catch (ex: unknown) {
       flash(ex instanceof Error ? ex.message : 'Failed', true);
@@ -228,6 +405,7 @@ export default function MobileServicesPage() {
 
   const handleLoad = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (loadCashPaid <= 0) return;
     try {
       const rec = loadType === 'mfs_load' ? Math.max(0, loadCashPaid - loadFee) : loadReceived;
       await api('/api/mobile/load', {
@@ -243,7 +421,10 @@ export default function MobileServicesPage() {
           note: loadNote,
         }),
       });
-      setLoadCashPaid(0); setLoadReceived(0); setLoadFee(0); setLoadNote('');
+      setLoadCashPaid(0);
+      setLoadReceived(0);
+      setLoadFee(0);
+      setLoadNote('');
       flash('Balance loaded successfully!');
       loadData();
     } catch (ex: unknown) {
@@ -253,6 +434,7 @@ export default function MobileServicesPage() {
 
   const handleTransfer = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (trAmt <= 0) return;
     try {
       await api('/api/mobile/transfer', {
         method: 'POST',
@@ -265,7 +447,9 @@ export default function MobileServicesPage() {
           note: trNote,
         }),
       });
-      setTrAmt(0); setTrFee(0); setTrNote('');
+      setTrAmt(0);
+      setTrFee(0);
+      setTrNote('');
       flash('Transfer completed!');
       loadData();
     } catch (ex: unknown) {
@@ -285,19 +469,42 @@ export default function MobileServicesPage() {
         }),
       });
       setRecReason('');
-      flash('Account reconciled!');
+      flash('Balance reconciled!');
       loadData();
     } catch (ex: unknown) {
       flash(ex instanceof Error ? ex.message : 'Failed', true);
     }
   };
 
+  // Live impact preview for Customer Transaction
+  const selTxWallet = wallets.find((w) => String(w.id) === String(walletId));
+  const selCashAcc = cashBank.find((c) => String(c.id) === String(cashAccId));
+  const txWalletDelta = subType === 'cash_out' ? amount : -amount;
+  const txExpectedCash = subType === 'cash_out' ? Math.max(0, amount - fee) : amount + fee;
+  const txActualCash = paidAmt !== '' ? Number(paidAmt || 0) : txExpectedCash;
+  const txCashDelta = subType === 'cash_out' ? -txActualCash : txActualCash;
+  const txLowWarn =
+    amount > 0 &&
+    ((txWalletDelta < 0 && selTxWallet && amount > Number(selTxWallet.opening_balance || 0) + 0.01) ||
+      (txCashDelta < 0 && selCashAcc && txActualCash > Number(selCashAcc.opening_balance || 0) + 0.01));
+
+  // Selected card for Sell/Buy preview & stock guard
+  const selCard = cards.find((c) => String(c.id) === String(selCardId));
+  const cardSellOverStock = !editingCardTxId && cardTxMode === 'sell' && selCard && cardQty > selCard.stock_qty;
+
+  // Ordered wallet options in New Entry dropdown (matching group on top)
+  const orderedTxWallets =
+    subType === 'recharge' ? [...simWallets, ...mfsWallets] : [...mfsWallets, ...simWallets];
+
+  const hasHistoryFilters = Boolean(fFrom || fTo || fAcc || fType || fSearch || fDueOnly);
+
   return (
     <div className="space-y-5">
+      {/* Header */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="text-lg font-extrabold tracking-tight text-slate-900">Flexiload &amp; MFS</h1>
-          <p className="text-xs text-slate-400 mt-0.5">SIM balances, bKash, Nagad, Rocket, Bill Pay, Cards &amp; Transfers</p>
+          <p className="text-xs text-slate-400 mt-0.5">Click any wallet below to start a quick transaction or load balance</p>
         </div>
         <button
           type="button"
@@ -309,50 +516,163 @@ export default function MobileServicesPage() {
         </button>
       </div>
 
-      {msg && <div className="p-3.5 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-700 text-xs font-semibold">{msg}</div>}
-      {err && <div className="p-3.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 text-xs font-semibold">{err}</div>}
-
-      {/* Live Wallet Cards */}
-      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
-        {accounts.map((a) => (
-          <div key={a.id} className="bg-white rounded-2xl border border-[#eef0f6] shadow-[0_2px_10px_rgba(15,23,42,0.025)] p-4">
-            <div className="flex items-center justify-between text-[10.5px] text-slate-400 mb-1.5">
-              <span className="font-semibold uppercase tracking-wide">{a.type}</span>
-              <span className={`w-6 h-6 rounded-full flex items-center justify-center ${a.type === 'sim' || a.type === 'flexiload' ? 'bg-indigo-50 text-indigo-600' : 'bg-emerald-50 text-emerald-600'}`}>
-                {a.type === 'sim' || a.type === 'flexiload' ? <Smartphone className="w-3 h-3" /> : <Wallet className="w-3 h-3" />}
-              </span>
-            </div>
-            <div className="font-semibold text-slate-700 text-xs truncate">{a.name}</div>
-            <div className="text-lg font-extrabold text-slate-900 mt-0.5 tabular-nums">৳ {Number(a.opening_balance || 0).toFixed(2)}</div>
-            {a.cost_ratio && a.cost_ratio !== 1 && (
-              <div className="text-[10.5px] text-slate-400 tabular-nums">Ratio: {Number(a.cost_ratio).toFixed(4)}</div>
-            )}
-          </div>
-        ))}
-      </div>
-
-      {/* Today's Summary */}
-      {summary && (
-        <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-3 bg-white rounded-2xl border border-[#eef0f6] shadow-[0_2px_10px_rgba(15,23,42,0.025)] px-5 py-4 text-xs tabular-nums">
-          <div><div className="text-[11px] text-slate-400 font-medium">Today Recharge</div><div className="text-sm font-extrabold text-slate-900 mt-0.5">৳ {summary.recharge.toFixed(2)}</div></div>
-          <div><div className="text-[11px] text-slate-400 font-medium">Bill Pay</div><div className="text-sm font-extrabold text-slate-900 mt-0.5">৳ {summary.bill_pay.toFixed(2)}</div></div>
-          <div><div className="text-[11px] text-slate-400 font-medium">Cash-In</div><div className="text-sm font-extrabold text-slate-900 mt-0.5">৳ {summary.cash_in.toFixed(2)}</div></div>
-          <div><div className="text-[11px] text-slate-400 font-medium">Cash-Out</div><div className="text-sm font-extrabold text-slate-900 mt-0.5">৳ {summary.cash_out.toFixed(2)}</div></div>
-          <div><div className="text-[11px] text-slate-400 font-medium">Load Charges</div><div className="text-sm font-extrabold text-rose-500 mt-0.5">৳ {summary.load_charges.toFixed(2)}</div></div>
-          <div><div className="text-[11px] text-slate-400 font-medium">Today Profit</div><div className="text-sm font-extrabold text-emerald-600 mt-0.5">+৳ {summary.profit.toFixed(2)}</div></div>
-          <div><div className="text-[11px] text-slate-400 font-medium">Pending Dues</div><div className="text-sm font-extrabold text-amber-600 mt-0.5">৳ {summary.total_due.toFixed(2)}</div></div>
+      {msg && (
+        <div className="px-4 py-2.5 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-700 text-xs font-semibold flex items-center justify-between">
+          <span>{msg}</span>
+          <button type="button" onClick={() => setMsg('')}>✕</button>
+        </div>
+      )}
+      {err && (
+        <div className="px-4 py-2.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 text-xs font-semibold flex items-center justify-between">
+          <span>{err}</span>
+          <button type="button" onClick={() => setErr('')}>✕</button>
         </div>
       )}
 
-      {/* Action Tabs */}
+      {/* 4 Clean Executive KPI Cards */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+        <div className="bg-white rounded-2xl border border-[#eef0f6] shadow-[0_2px_10px_rgba(15,23,42,0.025)] p-5 flex items-center gap-3.5">
+          <div className="w-10 h-10 rounded-full bg-indigo-50 text-indigo-600 flex items-center justify-center shrink-0">
+            <Smartphone className="w-4 h-4" />
+          </div>
+          <div>
+            <div className="text-xs font-medium text-slate-400">MFS &amp; SIM Float</div>
+            <div className="text-2xl font-extrabold text-slate-900 tabular-nums mt-0.5">
+              {privacyMode ? '•••••' : `৳ ${Math.round(totalWalletFloat).toLocaleString()}`}
+            </div>
+          </div>
+        </div>
+
+        <div className="bg-white rounded-2xl border border-[#eef0f6] shadow-[0_2px_10px_rgba(15,23,42,0.025)] p-5 flex items-center gap-3.5">
+          <div className="w-10 h-10 rounded-full bg-emerald-50 text-emerald-600 flex items-center justify-center shrink-0">
+            <Wallet className="w-4 h-4" />
+          </div>
+          <div>
+            <div className="text-xs font-medium text-slate-400">{primaryCash?.name || 'Cash in Hand'}</div>
+            <div className="text-2xl font-extrabold text-slate-900 tabular-nums mt-0.5">
+              {privacyMode ? '•••••' : `৳ ${Math.round(Number(primaryCash?.opening_balance || 0)).toLocaleString()}`}
+            </div>
+          </div>
+        </div>
+
+        <div className="bg-white rounded-2xl border border-[#eef0f6] shadow-[0_2px_10px_rgba(15,23,42,0.025)] p-5 flex items-center gap-3.5">
+          <div className="w-10 h-10 rounded-full bg-violet-50 text-violet-600 flex items-center justify-center shrink-0">
+            <TrendingUp className="w-4 h-4" />
+          </div>
+          <div>
+            <div className="text-xs font-medium text-slate-400">Today&apos;s Profit</div>
+            <div className="text-2xl font-extrabold text-emerald-600 tabular-nums mt-0.5">
+              {privacyMode ? '•••••' : `+৳ ${Number(summary?.profit || 0).toFixed(2)}`}
+            </div>
+          </div>
+        </div>
+
+        <button
+          type="button"
+          onClick={() => setFDueOnly((v) => !v)}
+          className={`text-left bg-white rounded-2xl border p-5 flex items-center gap-3.5 transition-all shadow-[0_2px_10px_rgba(15,23,42,0.025)] ${
+            fDueOnly ? 'border-amber-300 ring-2 ring-amber-500/15' : 'border-[#eef0f6] hover:border-amber-200'
+          }`}
+        >
+          <div className="w-10 h-10 rounded-full bg-amber-50 text-amber-600 flex items-center justify-center shrink-0">
+            <Clock className="w-4 h-4" />
+          </div>
+          <div>
+            <div className="text-xs font-medium text-slate-400">Pending Dues</div>
+            <div className="text-2xl font-extrabold text-amber-600 tabular-nums mt-0.5">
+              ৳ {Number(summary?.total_due || 0).toLocaleString(undefined, { maximumFractionDigits: 2 })}
+            </div>
+          </div>
+        </button>
+      </div>
+
+      {/* Grouped Clickable Wallet Strip (MFS + Flexiload SIMs) */}
+      {wallets.length > 0 && (
+        <div className="bg-white rounded-2xl border border-[#eef0f6] shadow-[0_2px_10px_rgba(15,23,42,0.025)] p-4 space-y-3">
+          {mfsWallets.length > 0 && (
+            <div className="space-y-1.5">
+              <div className="text-[10.5px] font-bold uppercase tracking-wider text-slate-400 px-0.5">
+                MFS Wallets
+              </div>
+              <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2.5">
+                {mfsWallets.map((w) => {
+                  const selected = String(w.id) === String(activeWalletId);
+                  return (
+                    <button
+                      key={w.id}
+                      type="button"
+                      onClick={() => handleWalletCardClick(w)}
+                      className={`text-left px-3.5 py-2.5 rounded-xl border transition-all ${
+                        selected
+                          ? 'bg-indigo-50/70 border-indigo-300 ring-2 ring-indigo-500/10'
+                          : 'bg-[#fafbfe] border-[#eef0f6] hover:border-indigo-200 hover:bg-white'
+                      }`}
+                    >
+                      <div className="flex items-center gap-1.5">
+                        <span className={`w-2 h-2 rounded-full shrink-0 ${getWalletDot(w.name)}`} />
+                        <span className="text-xs font-semibold text-slate-700 truncate">{w.name}</span>
+                      </div>
+                      <div className="text-base font-extrabold text-slate-900 mt-1 tabular-nums">
+                        {privacyMode ? '••••' : `৳ ${Number(w.opening_balance || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`}
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          {simWallets.length > 0 && (
+            <div className="space-y-1.5">
+              <div className="text-[10.5px] font-bold uppercase tracking-wider text-slate-400 px-0.5">
+                Flexiload SIMs
+              </div>
+              <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2.5">
+                {simWallets.map((w) => {
+                  const selected = String(w.id) === String(activeWalletId);
+                  return (
+                    <button
+                      key={w.id}
+                      type="button"
+                      onClick={() => handleWalletCardClick(w)}
+                      className={`text-left px-3.5 py-2.5 rounded-xl border transition-all ${
+                        selected
+                          ? 'bg-indigo-50/70 border-indigo-300 ring-2 ring-indigo-500/10'
+                          : 'bg-[#fafbfe] border-[#eef0f6] hover:border-indigo-200 hover:bg-white'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-1">
+                        <span className="flex items-center gap-1.5 min-w-0">
+                          <span className={`w-2 h-2 rounded-full shrink-0 ${getWalletDot(w.name)}`} />
+                          <span className="text-xs font-semibold text-slate-700 truncate">{w.name}</span>
+                        </span>
+                        {w.cost_ratio && w.cost_ratio !== 1 && (
+                          <span className="text-[10px] text-slate-400 tabular-nums shrink-0">
+                            {((1 - Number(w.cost_ratio)) * 100).toFixed(1)}%
+                          </span>
+                        )}
+                      </div>
+                      <div className="text-base font-extrabold text-slate-900 mt-1 tabular-nums">
+                        {privacyMode ? '••••' : `৳ ${Number(w.opening_balance || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`}
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Main Action Workspace */}
       <div className="bg-white rounded-2xl border border-[#eef0f6] shadow-[0_2px_10px_rgba(15,23,42,0.025)] p-5 space-y-4">
         <div className="inline-flex flex-wrap rounded-xl bg-[#f4f5fb] p-1 gap-0.5">
           {[
-            { id: 'tx', label: 'Customer Transaction' },
-            { id: 'load', label: 'Load Balance (SIM / MFS)' },
-            { id: 'transfer', label: 'Internal Transfer' },
-            { id: 'reconcile', label: 'Reconcile Balance' },
-            { id: 'cards', label: 'Recharge / Minute Cards' },
+            { id: 'tx', label: 'New Entry' },
+            { id: 'load', label: 'Load Balance' },
+            { id: 'cards', label: 'Cards' },
+            { id: 'transfer', label: 'Transfer' },
+            { id: 'reconcile', label: 'Reconcile' },
           ].map((t) => (
             <button
               key={t.id}
@@ -367,292 +687,407 @@ export default function MobileServicesPage() {
           ))}
         </div>
 
+        {/* TAB 1: NEW ENTRY (Customer Transaction) */}
         {tab === 'tx' && (
-          <form onSubmit={handleTx} className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-            <div>
-              <label className="block text-xs font-medium text-slate-600 mb-1">Type</label>
-              <select value={subType} onChange={(e) => setSubType(e.target.value as typeof subType)} className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm">
-                <option value="recharge">Mobile Recharge</option>
-                <option value="bill_pay">Bill Pay (Electric / Internet)</option>
-                <option value="cash_in">MFS Cash-In</option>
-                <option value="cash_out">MFS Cash-Out</option>
-              </select>
+          <form onSubmit={handleTx} className="space-y-4">
+            {/* 4 Simple Mode Pills */}
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+              {[
+                { id: 'recharge', label: 'Mobile Recharge', hint: 'SIM → Customer' },
+                { id: 'cash_in', label: 'MFS Cash-In', hint: 'Cash In · Wallet Out' },
+                { id: 'cash_out', label: 'MFS Cash-Out', hint: 'Wallet In · Cash Out' },
+                { id: 'bill_pay', label: 'Bill Pay', hint: 'Electric / Internet' },
+              ].map((m) => (
+                <button
+                  key={m.id}
+                  type="button"
+                  onClick={() => selectSubType(m.id as typeof subType)}
+                  className={`px-3 py-2.5 rounded-xl border text-left transition-all ${
+                    subType === m.id
+                      ? 'bg-indigo-50 border-indigo-400 text-indigo-900'
+                      : 'bg-[#fafbfe] border-[#eef0f6] text-slate-600 hover:bg-white'
+                  }`}
+                >
+                  <div className="text-xs font-bold">{m.label}</div>
+                  <div className="text-[10.5px] opacity-70 mt-0.5">{m.hint}</div>
+                </button>
+              ))}
             </div>
-            <div>
-              <label className="block text-xs font-medium text-slate-600 mb-1">SIM / MFS Wallet</label>
-              <select value={walletId} onChange={(e) => setWalletId(e.target.value)} className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm">
-                {wallets.map((w) => <option key={w.id} value={w.id}>{w.name} (৳{Number(w.opening_balance || 0).toFixed(2)})</option>)}
-              </select>
-            </div>
-            <div>
-              <label className="block text-xs font-medium text-slate-600 mb-1">Amount (৳)</label>
-              <NumInput min={0} value={amount} onChange={setAmount} className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm" />
-            </div>
-            <div>
-              <label className="block text-xs font-medium text-slate-600 mb-1">Service Fee / Comm (৳)</label>
-              <NumInput min={0} value={fee} onChange={setFee} className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm" />
-            </div>
-            {subType === 'recharge' && (
+
+            {/* Row 1: Core Fields */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
               <div>
-                <label className="block text-xs font-medium text-slate-600 mb-1">SIM Cashback / Comm (৳)</label>
-                <NumInput min={0} value={simComm} onChange={setSimComm} className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm" />
-              </div>
-            )}
-            <div>
-              <label className="block text-xs font-medium text-slate-600 mb-1">Cash Received (blank = full)</label>
-              <input type="text" placeholder="Full amount" value={paidAmt} onChange={(e) => setPaidAmt(e.target.value)} className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm" />
-            </div>
-            <div>
-              <label className="block text-xs font-medium text-slate-600 mb-1">Customer Phone</label>
-              <input type="text" value={custPhone} onChange={(e) => setCustPhone(e.target.value)} className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm" />
-            </div>
-            <div>
-              <label className="block text-xs font-medium text-slate-600 mb-1">Customer Name (for Due)</label>
-              <input type="text" value={custName} onChange={(e) => setCustName(e.target.value)} className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm" />
-            </div>
-            <div>
-              <label className="block text-xs font-medium text-slate-600 mb-1">Date & Cash Account</label>
-              <div className="flex gap-1.5">
-                <input type="date" value={txDate} onChange={(e) => setTxDate(e.target.value)} className="w-1/2 px-2 py-2 rounded-lg border border-slate-300 text-xs" />
-                <select value={cashAccId} onChange={(e) => setCashAccId(e.target.value)} className="w-1/2 px-2 py-2 rounded-lg border border-slate-300 text-xs">
-                  {cashBank.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
+                <label className="block text-[11px] font-semibold text-slate-500 mb-1">Wallet / SIM *</label>
+                <select value={walletId} onChange={(e) => setWalletId(e.target.value)} className={inputCls}>
+                  {orderedTxWallets.map((w) => (
+                    <option key={w.id} value={w.id}>
+                      {w.name} (৳{Number(w.opening_balance || 0).toFixed(0)})
+                    </option>
+                  ))}
                 </select>
               </div>
+              <div>
+                <label className="flex items-center justify-between text-[11px] font-semibold text-slate-500 mb-1">
+                  <span>Amount (৳) *</span>
+                  <span className="flex gap-1">
+                    {[50, 100, 500, 1000].map((q) => (
+                      <button
+                        key={q}
+                        type="button"
+                        onClick={() => setAmount(q)}
+                        className="px-1.5 py-0.2 rounded bg-slate-100 hover:bg-indigo-100 hover:text-indigo-700 text-[10px] font-semibold text-slate-500"
+                      >
+                        {q}
+                      </button>
+                    ))}
+                  </span>
+                </label>
+                <NumInput min={0} value={amount} onChange={setAmount} className={`${inputCls} font-bold`} />
+              </div>
+              <div>
+                <label className="block text-[11px] font-semibold text-slate-500 mb-1">
+                  {subType === 'cash_out' ? 'Cash-Out Charge / Fee (৳)' : 'Service Fee / Comm (৳)'}
+                </label>
+                <NumInput min={0} value={fee} onChange={setFee} className={inputCls} />
+              </div>
+              {subType === 'recharge' ? (
+                <div>
+                  <label className="block text-[11px] font-semibold text-slate-500 mb-1">SIM Cashback (Optional)</label>
+                  <NumInput min={0} value={simComm} onChange={setSimComm} className={inputCls} />
+                </div>
+              ) : (
+                <div>
+                  <label className="block text-[11px] font-semibold text-slate-500 mb-1">Date &amp; Cash Account</label>
+                  <div className="flex gap-1.5">
+                    <input type="date" value={txDate} onChange={(e) => setTxDate(e.target.value)} className={compactInputCls} />
+                    <select value={cashAccId} onChange={(e) => setCashAccId(e.target.value)} className={compactInputCls}>
+                      {cashBank.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
+                    </select>
+                  </div>
+                </div>
+              )}
             </div>
-            <div className="sm:col-span-2 lg:col-span-4 flex justify-end">
-              <button type="submit" className="px-5 py-2 rounded-xl bg-indigo-500 hover:bg-indigo-600 text-white text-sm font-semibold shadow-sm shadow-indigo-500/20">
+
+            {/* Row 2: Optional Customer / Partial Payment */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+              <div>
+                <label className="block text-[11px] font-semibold text-slate-500 mb-1">
+                  {subType === 'cash_out' ? 'Cash Given (blank = full)' : 'Cash Received (blank = full)'}
+                </label>
+                <input
+                  type="text"
+                  placeholder={amount > 0 ? `Full (৳${txExpectedCash.toFixed(0)})` : 'Full amount'}
+                  value={paidAmt}
+                  onChange={(e) => setPaidAmt(e.target.value)}
+                  className={inputCls}
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] font-semibold text-slate-500 mb-1">Customer Phone</label>
+                <input type="text" placeholder="01XXXXXXXXX" value={custPhone} onChange={(e) => setCustPhone(e.target.value)} className={inputCls} />
+              </div>
+              <div>
+                <label className="block text-[11px] font-semibold text-slate-500 mb-1">Customer Name (if Due)</label>
+                <input type="text" placeholder="Optional" value={custName} onChange={(e) => setCustName(e.target.value)} className={inputCls} />
+              </div>
+              {subType === 'recharge' ? (
+                <div>
+                  <label className="block text-[11px] font-semibold text-slate-500 mb-1">Date &amp; Cash Account</label>
+                  <div className="flex gap-1.5">
+                    <input type="date" value={txDate} onChange={(e) => setTxDate(e.target.value)} className={compactInputCls} />
+                    <select value={cashAccId} onChange={(e) => setCashAccId(e.target.value)} className={compactInputCls}>
+                      {cashBank.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
+                    </select>
+                  </div>
+                </div>
+              ) : (
+                <div>
+                  <label className="block text-[11px] font-semibold text-slate-500 mb-1">Note</label>
+                  <input type="text" placeholder="Optional note..." value={txNote} onChange={(e) => setTxNote(e.target.value)} className={inputCls} />
+                </div>
+              )}
+            </div>
+
+            {/* Live Impact Bar + Save */}
+            <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-[#f1f3f9]">
+              <div className="text-xs tabular-nums">
+                {amount > 0 ? (
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className={`px-2.5 py-1 rounded-lg font-semibold ${txWalletDelta >= 0 ? 'bg-emerald-50 text-emerald-700' : 'bg-slate-100 text-slate-700'}`}>
+                      {selTxWallet?.name || 'Wallet'}: {txWalletDelta >= 0 ? '+' : '−'}৳{Math.abs(txWalletDelta).toFixed(2)}
+                    </span>
+                    <span className={`px-2.5 py-1 rounded-lg font-semibold ${txCashDelta >= 0 ? 'bg-emerald-50 text-emerald-700' : 'bg-rose-50 text-rose-700'}`}>
+                      {selCashAcc?.name || 'Cash'}: {txCashDelta >= 0 ? '+' : '−'}৳{Math.abs(txCashDelta).toFixed(2)}
+                    </span>
+                    {txLowWarn && (
+                      <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-50 border border-amber-200 text-amber-800 font-semibold">
+                        <AlertTriangle className="w-3.5 h-3.5" /> Low balance
+                      </span>
+                    )}
+                  </div>
+                ) : (
+                  <span className="text-slate-400">Enter an amount to preview live wallet &amp; cash impact.</span>
+                )}
+              </div>
+              <button
+                type="submit"
+                disabled={amount <= 0}
+                className="px-5 py-2 rounded-xl bg-indigo-500 hover:bg-indigo-600 disabled:opacity-40 text-white text-xs font-bold shadow-sm shadow-indigo-500/20 transition"
+              >
                 Save Transaction
               </button>
             </div>
           </form>
         )}
 
+        {/* TAB 2: LOAD BALANCE */}
         {tab === 'load' && (
-          <form onSubmit={handleLoad} className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-            <div>
-              <label className="block text-xs font-medium text-slate-600 mb-1">Load Type</label>
-              <select value={loadType} onChange={(e) => setLoadType(e.target.value as typeof loadType)} className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm">
-                <option value="sim_load">Flexiload SIM (with Bonus)</option>
-                <option value="mfs_load">MFS Wallet (with Charge)</option>
-              </select>
+          <form onSubmit={handleLoad} className="space-y-4">
+            <div className="inline-flex rounded-xl bg-[#f4f5fb] p-1 gap-0.5">
+              <button
+                type="button"
+                onClick={() => setLoadType('sim_load')}
+                className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold transition ${
+                  loadType === 'sim_load' ? 'bg-white text-indigo-600 shadow-xs' : 'text-slate-500'
+                }`}
+              >
+                Flexiload SIM (with Bonus)
+              </button>
+              <button
+                type="button"
+                onClick={() => setLoadType('mfs_load')}
+                className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold transition ${
+                  loadType === 'mfs_load' ? 'bg-white text-indigo-600 shadow-xs' : 'text-slate-500'
+                }`}
+              >
+                MFS Wallet (with Charge)
+              </button>
             </div>
-            <div>
-              <label className="block text-xs font-medium text-slate-600 mb-1">Target Wallet</label>
-              <select value={loadWalletId} onChange={(e) => setLoadWalletId(e.target.value)} className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm">
-                {wallets.map((w) => <option key={w.id} value={w.id}>{w.name}</option>)}
-              </select>
-            </div>
-            <div>
-              <label className="block text-xs font-medium text-slate-600 mb-1">Paid From</label>
-              <select value={loadSourceId} onChange={(e) => setLoadSourceId(e.target.value)} className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm">
-                {cashBank.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
-              </select>
-            </div>
-            <div>
-              <label className="block text-xs font-medium text-slate-600 mb-1">Cash Paid (৳)</label>
-              <NumInput min={0} value={loadCashPaid} onChange={setLoadCashPaid} className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm" />
-            </div>
-            {loadType === 'sim_load' ? (
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
               <div>
-                <label className="block text-xs font-medium text-slate-600 mb-1">Received in SIM (৳)</label>
-                <NumInput min={0} value={loadReceived} onChange={setLoadReceived} className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm" />
+                <label className="block text-[11px] font-semibold text-slate-500 mb-1">Target Wallet</label>
+                <select value={loadWalletId} onChange={(e) => setLoadWalletId(e.target.value)} className={inputCls}>
+                  {wallets.map((w) => <option key={w.id} value={w.id}>{w.name}</option>)}
+                </select>
               </div>
-            ) : (
               <div>
-                <label className="block text-xs font-medium text-slate-600 mb-1">Load Charge / Fee (৳)</label>
-                <NumInput min={0} value={loadFee} onChange={setLoadFee} className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm" />
+                <label className="block text-[11px] font-semibold text-slate-500 mb-1">Paid From</label>
+                <select value={loadSourceId} onChange={(e) => setLoadSourceId(e.target.value)} className={inputCls}>
+                  {cashBank.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
+                </select>
+              </div>
+              <div>
+                <label className="block text-[11px] font-semibold text-slate-500 mb-1">Cash Paid (৳) *</label>
+                <NumInput min={0} value={loadCashPaid} onChange={setLoadCashPaid} className={`${inputCls} font-bold`} />
+              </div>
+              {loadType === 'sim_load' ? (
+                <div>
+                  <label className="flex items-center justify-between text-[11px] font-semibold text-slate-500 mb-1">
+                    <span>Received in SIM (৳) *</span>
+                    {loadCashPaid > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setLoadReceived(+(loadCashPaid * 1.03).toFixed(2))}
+                        className="text-[10px] font-semibold text-indigo-600 hover:underline"
+                      >
+                        +3%
+                      </button>
+                    )}
+                  </label>
+                  <NumInput min={0} value={loadReceived} onChange={setLoadReceived} className={`${inputCls} font-bold`} />
+                </div>
+              ) : (
+                <div>
+                  <label className="block text-[11px] font-semibold text-slate-500 mb-1">Load Charge / Fee (৳)</label>
+                  <NumInput min={0} value={loadFee} onChange={setLoadFee} className={inputCls} />
+                </div>
+              )}
+              <div>
+                <label className="block text-[11px] font-semibold text-slate-500 mb-1">Date</label>
+                <input type="date" value={loadDate} onChange={(e) => setLoadDate(e.target.value)} className={inputCls} />
+              </div>
+              <div className="sm:col-span-2">
+                <label className="block text-[11px] font-semibold text-slate-500 mb-1">Note</label>
+                <input type="text" placeholder="Optional..." value={loadNote} onChange={(e) => setLoadNote(e.target.value)} className={inputCls} />
+              </div>
+              <div className="flex items-end">
+                <button
+                  type="submit"
+                  disabled={loadCashPaid <= 0}
+                  className="w-full py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-40 text-white text-xs font-bold shadow-sm transition"
+                >
+                  Load Balance
+                </button>
+              </div>
+            </div>
+
+            {loadCashPaid > 0 && (
+              <div className="text-xs text-slate-600 bg-[#f8f9fc] rounded-xl border border-[#eceef5] px-3.5 py-2 tabular-nums">
+                {loadType === 'sim_load' ? (
+                  loadReceived >= loadCashPaid ? (
+                    <span>
+                      SIM Bonus:{' '}
+                      <b className="text-emerald-600">
+                        +৳{(loadReceived - loadCashPaid).toFixed(2)} ({loadCashPaid > 0 ? (((loadReceived - loadCashPaid) / loadCashPaid) * 100).toFixed(2) : '0'}%)
+                      </b>
+                      {loadReceived > 0 && ` · Cost Ratio: ${(loadCashPaid / loadReceived).toFixed(4)}`}
+                    </span>
+                  ) : (
+                    <span className="text-slate-400">Enter Received in SIM (usually higher than Cash Paid).</span>
+                  )
+                ) : (
+                  <span>
+                    Net Added to Wallet: <b className="text-emerald-600">৳{Math.max(0, loadCashPaid - loadFee).toFixed(2)}</b>
+                    {loadFee > 0 && <span className="text-rose-500"> · Load Charge: ৳{loadFee.toFixed(2)}</span>}
+                  </span>
+                )}
               </div>
             )}
-            <div>
-              <label className="block text-xs font-medium text-slate-600 mb-1">Date</label>
-              <input type="date" value={loadDate} onChange={(e) => setLoadDate(e.target.value)} className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm" />
-            </div>
-            <div>
-              <label className="block text-xs font-medium text-slate-600 mb-1">Note</label>
-              <input type="text" value={loadNote} onChange={(e) => setLoadNote(e.target.value)} className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm" />
-            </div>
-            <div className="flex items-end">
-              <button type="submit" className="w-full py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-semibold">
-                Load Balance
-              </button>
-            </div>
           </form>
         )}
 
-        {tab === 'transfer' && (
-          <form onSubmit={handleTransfer} className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
-            <div>
-              <label className="block text-xs font-medium text-slate-600 mb-1">From Account</label>
-              <select value={trFrom} onChange={(e) => setTrFrom(e.target.value)} className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm">
-                {accounts.map((a) => <option key={a.id} value={a.id}>{a.name} (৳{Number(a.opening_balance || 0).toFixed(2)})</option>)}
-              </select>
-            </div>
-            <div>
-              <label className="block text-xs font-medium text-slate-600 mb-1">To Account</label>
-              <select value={trTo} onChange={(e) => setTrTo(e.target.value)} className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm">
-                {accounts.map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
-              </select>
-            </div>
-            <div>
-              <label className="block text-xs font-medium text-slate-600 mb-1">Amount (৳)</label>
-              <NumInput min={0} value={trAmt} onChange={setTrAmt} className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm" />
-            </div>
-            <div>
-              <label className="block text-xs font-medium text-slate-600 mb-1">Transfer Fee (৳)</label>
-              <NumInput min={0} value={trFee} onChange={setTrFee} className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm" />
-            </div>
-            <div className="flex items-end">
-              <button type="submit" className="w-full py-2 rounded-lg bg-slate-800 hover:bg-slate-900 text-white text-sm font-semibold flex items-center justify-center gap-1.5">
-                <ArrowRightLeft className="w-4 h-4" /> Transfer
-              </button>
-            </div>
-          </form>
-        )}
-
-        {tab === 'reconcile' && (
-          <form onSubmit={handleReconcile} className="grid grid-cols-1 sm:grid-cols-4 gap-3">
-            <div>
-              <label className="block text-xs font-medium text-slate-600 mb-1">Account / Wallet</label>
-              <select value={recAccId} onChange={(e) => setRecAccId(e.target.value)} className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm">
-                {accounts.map((a) => <option key={a.id} value={a.id}>{a.name} (Sys: ৳{Number(a.opening_balance || 0).toFixed(2)})</option>)}
-              </select>
-            </div>
-            <div>
-              <label className="block text-xs font-medium text-slate-600 mb-1">Actual Balance (৳)</label>
-              <NumInput min={0} value={recActual} onChange={setRecActual} className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm" />
-            </div>
-            <div>
-              <label className="block text-xs font-medium text-slate-600 mb-1">Reason *</label>
-              <input type="text" required value={recReason} onChange={(e) => setRecReason(e.target.value)} placeholder="e.g. Verified with SIM" className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm" />
-            </div>
-            <div className="flex items-end">
-              <button type="submit" className="w-full py-2 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-sm font-semibold">
-                Adjust & Reconcile
-              </button>
-            </div>
-          </form>
-        )}
-
+        {/* TAB 3: RECHARGE / MINUTE CARDS */}
         {tab === 'cards' && (
-          <div className="space-y-5">
-            {/* Add / Edit Card Variant */}
-            <form
-              onSubmit={async (e) => {
-                e.preventDefault();
-                try {
-                  if (editingCardId) {
-                    const res = await api<{ ok: boolean; message?: string }>(`/api/mobile/cards/${editingCardId}`, {
-                      method: 'PUT',
-                      body: JSON.stringify({
-                        operator: cardOp,
-                        card_type: cardType,
-                        name: cardName,
-                        face_value: cardFace,
-                        initial_buy_qty: cardInitQty,
-                        total_paid: cardInitPaid,
-                        date: cardDate,
-                        account_id: Number(cardAccId || 1),
-                      }),
-                    });
-                    flash(res.message || 'Card updated & Cash Book synced!');
-                  } else {
-                    await api('/api/mobile/cards', {
-                      method: 'POST',
-                      body: JSON.stringify({
-                        operator: cardOp,
-                        card_type: cardType,
-                        name: cardName,
-                        face_value: cardFace,
-                        qty: cardInitQty,
-                        total_paid: cardInitPaid,
-                        date: cardDate,
-                        account_id: Number(cardAccId || 1),
-                      }),
-                    });
-                    flash('Card variant added & recorded in Buy History!');
-                  }
+          <div className="space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="text-xs text-slate-500">
+                Click any card tile to select it for fast Sell or Buy.
+              </div>
+              <button
+                type="button"
+                onClick={() => {
                   setEditingCardId(null);
                   setEditingCardSoldQty(0);
                   setCardName('');
                   setCardInitQty(0);
                   setCardInitPaid(0);
-                  loadData();
-                } catch (ex: unknown) {
-                  flash(ex instanceof Error ? ex.message : 'Failed to save card', true);
-                }
-              }}
-              className="space-y-2 p-3 rounded-lg bg-slate-50 border border-slate-200"
-            >
-              {editingCardId && (
-                <div className="flex flex-wrap items-center justify-between gap-2 text-xs bg-amber-50 border border-amber-200 text-amber-900 px-3 py-1.5 rounded-lg">
-                  <span>
-                    Editing Card #{editingCardId} ({cardOp} • {cardName})
-                    {editingCardSoldQty > 0 && (
-                      <> · <b>{editingCardSoldQty} pcs already sold</b> (Remaining Stock = Bought Qty − {editingCardSoldQty})</>
-                    )}
+                  setShowAddCard((p) => !p);
+                }}
+                className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-[#f4f5fb] hover:bg-indigo-50 text-indigo-600 text-xs font-semibold transition"
+              >
+                <Plus className="w-3.5 h-3.5" /> {showAddCard ? 'Close Form' : 'New Card Type'}
+              </button>
+            </div>
+
+            {/* Collapsible Add / Edit Card Form */}
+            {(showAddCard || editingCardId !== null) && (
+              <form
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  try {
+                    if (editingCardId) {
+                      const res = await api<{ ok: boolean; message?: string }>(`/api/mobile/cards/${editingCardId}`, {
+                        method: 'PUT',
+                        body: JSON.stringify({
+                          operator: cardOp,
+                          card_type: cardType,
+                          name: cardName,
+                          face_value: cardFace,
+                          initial_buy_qty: cardInitQty,
+                          total_paid: cardInitPaid,
+                          date: cardDate,
+                          account_id: Number(cardAccId || 1),
+                        }),
+                      });
+                      flash(res.message || 'Card updated & Cash Book synced!');
+                    } else {
+                      await api('/api/mobile/cards', {
+                        method: 'POST',
+                        body: JSON.stringify({
+                          operator: cardOp,
+                          card_type: cardType,
+                          name: cardName,
+                          face_value: cardFace,
+                          qty: cardInitQty,
+                          total_paid: cardInitPaid,
+                          date: cardDate,
+                          account_id: Number(cardAccId || 1),
+                        }),
+                      });
+                      flash('Card added & recorded in Buy History!');
+                    }
+                    setEditingCardId(null);
+                    setEditingCardSoldQty(0);
+                    setShowAddCard(false);
+                    setCardName('');
+                    setCardInitQty(0);
+                    setCardInitPaid(0);
+                    loadData();
+                  } catch (ex: unknown) {
+                    flash(ex instanceof Error ? ex.message : 'Failed to save card', true);
+                  }
+                }}
+                className="space-y-3 p-4 rounded-xl bg-[#f8f9fc] border border-[#eceef5]"
+              >
+                <div className="flex items-center justify-between text-xs">
+                  <span className="font-bold text-slate-800">
+                    {editingCardId
+                      ? `Edit Card #${editingCardId} (${cardOp} · ${cardName})${editingCardSoldQty > 0 ? ` — ${editingCardSoldQty} pcs sold` : ''}`
+                      : 'Add New Recharge / Minute Card'}
                   </span>
                   <button
                     type="button"
                     onClick={() => {
                       setEditingCardId(null);
                       setEditingCardSoldQty(0);
-                      setCardName('');
-                      setCardInitQty(0);
-                      setCardInitPaid(0);
+                      setShowAddCard(false);
                     }}
-                    className="font-semibold text-amber-800 hover:underline"
+                    className="p-1 rounded-lg text-slate-400 hover:bg-slate-200"
                   >
-                    Cancel Edit
+                    <X className="w-3.5 h-3.5" />
                   </button>
                 </div>
-              )}
-              <div className="grid grid-cols-2 sm:grid-cols-9 gap-2 items-end">
-                <div>
-                  <label className="block text-[11px] font-medium text-slate-600 mb-1">Buy Date</label>
-                  <input type="date" value={cardDate} onChange={(e) => setCardDate(e.target.value)} className="w-full px-2 py-1.5 rounded border border-slate-300 bg-white text-xs" />
+                <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-2.5 items-end">
+                  <div>
+                    <label className="block text-[10.5px] font-semibold text-slate-500 mb-1">Buy Date</label>
+                    <input type="date" value={cardDate} onChange={(e) => setCardDate(e.target.value)} className={compactInputCls} />
+                  </div>
+                  <div>
+                    <label className="block text-[10.5px] font-semibold text-slate-500 mb-1">Operator</label>
+                    <select value={cardOp} onChange={(e) => setCardOp(e.target.value)} className={compactInputCls}>
+                      {['GP', 'BL', 'Robi', 'Circle', 'Teletalk'].map((o) => <option key={o} value={o}>{o}</option>)}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-[10.5px] font-semibold text-slate-500 mb-1">Type</label>
+                    <select value={cardType} onChange={(e) => setCardType(e.target.value)} className={compactInputCls}>
+                      {['Minute', 'Internet', 'Recharge'].map((t) => <option key={t} value={t}>{t}</option>)}
+                    </select>
+                  </div>
+                  <div className="col-span-2">
+                    <label className="block text-[10.5px] font-semibold text-slate-500 mb-1">Card Name / Offer *</label>
+                    <input type="text" required placeholder="e.g. 29 for 45 min" value={cardName} onChange={(e) => setCardName(e.target.value)} className={compactInputCls} />
+                  </div>
+                  <div>
+                    <label className="block text-[10.5px] font-semibold text-slate-500 mb-1">Face ৳</label>
+                    <NumInput min={1} value={cardFace} onChange={setCardFace} className={compactInputCls} />
+                  </div>
+                  <div>
+                    <label className="block text-[10.5px] font-semibold text-slate-500 mb-1">
+                      {editingCardId ? 'Total Bought' : 'Init Qty'}
+                    </label>
+                    <NumInput min={editingCardSoldQty} value={cardInitQty} onChange={setCardInitQty} className={compactInputCls} />
+                  </div>
+                  <div>
+                    <label className="block text-[10.5px] font-semibold text-slate-500 mb-1">Total Paid ৳</label>
+                    <NumInput min={0} value={cardInitPaid} onChange={setCardInitPaid} className={compactInputCls} />
+                  </div>
                 </div>
-                <div>
-                  <label className="block text-[11px] font-medium text-slate-600 mb-1">Operator</label>
-                  <select value={cardOp} onChange={(e) => setCardOp(e.target.value)} className="w-full px-2 py-1.5 rounded border border-slate-300 bg-white text-xs">
-                    {['GP', 'BL', 'Robi', 'Circle', 'Teletalk'].map((o) => <option key={o} value={o}>{o}</option>)}
-                  </select>
-                </div>
-                <div>
-                  <label className="block text-[11px] font-medium text-slate-600 mb-1">Type</label>
-                  <select value={cardType} onChange={(e) => setCardType(e.target.value)} className="w-full px-2 py-1.5 rounded border border-slate-300 bg-white text-xs">
-                    {['Minute', 'Internet', 'Recharge'].map((t) => <option key={t} value={t}>{t}</option>)}
-                  </select>
-                </div>
-                <div className="col-span-2">
-                  <label className="block text-[11px] font-medium text-slate-600 mb-1">Card Name / Offer *</label>
-                  <input type="text" required placeholder="e.g. 29 for 45 min" value={cardName} onChange={(e) => setCardName(e.target.value)} className="w-full px-2.5 py-1.5 rounded border border-slate-300 bg-white text-xs" />
-                </div>
-                <div>
-                  <label className="block text-[11px] font-medium text-slate-600 mb-1">Face ৳</label>
-                  <NumInput min={1} value={cardFace} onChange={setCardFace} className="w-full px-2 py-1.5 rounded border border-slate-300 bg-white text-xs" />
-                </div>
-                <div>
-                  <label className="block text-[11px] font-medium text-slate-600 mb-1">
-                    {editingCardId ? 'Total Bought' : 'Init Qty'}
-                  </label>
-                  <NumInput min={editingCardSoldQty} value={cardInitQty} onChange={setCardInitQty} className="w-full px-2 py-1.5 rounded border border-slate-300 bg-white text-xs" />
-                </div>
-                <div>
-                  <label className="block text-[11px] font-medium text-slate-600 mb-1">Total Paid ৳</label>
-                  <NumInput min={0} value={cardInitPaid} onChange={setCardInitPaid} className="w-full px-2 py-1.5 rounded border border-slate-300 bg-white text-xs" />
-                </div>
-                <div>
-                  <button type="submit" className="w-full px-3 py-1.5 rounded bg-slate-800 hover:bg-slate-900 text-white text-xs font-semibold">
-                    {editingCardId ? 'Save Update' : '+ Add Card'}
+                <div className="flex justify-end">
+                  <button type="submit" className="px-4 py-1.5 rounded-xl bg-indigo-500 hover:bg-indigo-600 text-white text-xs font-semibold">
+                    {editingCardId ? 'Save Update' : 'Save Card'}
                   </button>
                 </div>
-              </div>
-            </form>
+              </form>
+            )}
 
-            {/* Card Stock Cards */}
+            {/* Clickable Card Stock Tiles */}
             <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-3">
               {cards.map((c) => {
-                const openEditCard = () => {
+                const isSelected = String(c.id) === String(selCardId);
+                const openEditCard = (e: React.MouseEvent) => {
+                  e.stopPropagation();
                   const sold = Number(c.sold_qty || 0);
                   const boughtQty = Number(c.buy_tx_count || 0) > 0 ? Number(c.total_bought_qty || 0) : c.stock_qty + sold;
                   const boughtCost =
@@ -661,6 +1096,7 @@ export default function MobileServicesPage() {
                       : +(boughtQty * Number(c.avg_cost || 0)).toFixed(2);
                   setEditingCardId(c.id);
                   setEditingCardSoldQty(sold);
+                  setShowAddCard(true);
                   setCardOp(c.operator);
                   setCardType(c.card_type);
                   setCardName(c.name);
@@ -673,155 +1109,221 @@ export default function MobileServicesPage() {
                 return (
                   <div
                     key={c.id}
-                    className={`p-3 rounded-lg border bg-white flex flex-col justify-between ${
-                      c.missing_buy_record ? 'border-amber-300 bg-amber-50/30' : 'border-slate-200'
+                    onClick={() => {
+                      if (!editingCardTxId) {
+                        setSelCardId(String(c.id));
+                        setCardPrice(c.face_value);
+                      }
+                    }}
+                    className={`p-3.5 rounded-xl border cursor-pointer transition-all flex flex-col justify-between ${
+                      c.missing_buy_record
+                        ? 'border-amber-300 bg-amber-50/40'
+                        : isSelected
+                        ? 'border-indigo-400 bg-indigo-50/50 ring-2 ring-indigo-500/10'
+                        : 'border-[#eef0f6] bg-[#fafbfe] hover:bg-white hover:border-indigo-200'
                     }`}
                   >
-                    <div className="flex items-center justify-between text-xs text-slate-500">
-                      <span className="font-semibold text-blue-600">{c.operator} • {c.card_type}</span>
-                      <button type="button" onClick={openEditCard} className="text-amber-600 hover:underline" title="Edit Card & Initial Buy">
+                    <div className="flex items-center justify-between text-xs">
+                      <span className="flex items-center gap-1.5 font-bold text-slate-700">
+                        <span className={`w-2 h-2 rounded-full ${getWalletDot(c.operator)}`} />
+                        {c.operator} · {c.card_type}
+                      </span>
+                      <button type="button" onClick={openEditCard} className="p-1 rounded text-slate-400 hover:text-amber-600 hover:bg-amber-50" title="Edit Card">
                         <Edit2 className="w-3.5 h-3.5" />
                       </button>
                     </div>
-                    <div className="font-medium text-slate-800 text-xs mt-1">{c.name}</div>
-                    <div className="mt-2 flex items-baseline justify-between">
-                      <span className="text-base font-bold text-slate-900">{c.stock_qty} pcs</span>
-                      <span className="text-xs text-slate-500">Val: ৳{(c.stock_qty * c.face_value).toFixed(0)} | Avg: ৳{Number(c.avg_cost || 0).toFixed(2)}</span>
+                    <div className="font-semibold text-slate-800 text-xs mt-1">{c.name} (৳{c.face_value})</div>
+                    <div className="mt-2 flex items-baseline justify-between tabular-nums">
+                      <span className={`text-base font-extrabold ${c.stock_qty <= 0 ? 'text-rose-600' : 'text-slate-900'}`}>
+                        {c.stock_qty} pcs
+                      </span>
+                      <span className="text-[11px] text-slate-400">
+                        Avg: ৳{Number(c.avg_cost || 0).toFixed(2)}
+                      </span>
                     </div>
                     {c.missing_buy_record && (
                       <button
                         type="button"
                         onClick={openEditCard}
-                        className="mt-2 w-full inline-flex items-center justify-center gap-1 px-2 py-1 rounded bg-amber-100 hover:bg-amber-200 text-amber-900 text-[11px] font-semibold"
+                        className="mt-2 w-full inline-flex items-center justify-center gap-1 px-2 py-1 rounded-lg bg-amber-100 hover:bg-amber-200 text-amber-900 text-[11px] font-semibold"
                       >
-                        <AlertTriangle className="w-3 h-3" /> Missing Buy Record · Click to Fix
+                        <AlertTriangle className="w-3 h-3" /> Missing Buy Record
                       </button>
                     )}
                   </div>
                 );
               })}
+              {cards.length === 0 && (
+                <div className="col-span-full text-center py-6 text-xs text-slate-400">
+                  No cards yet. Click <b>+ New Card Type</b> to add one.
+                </div>
+              )}
             </div>
 
-            {/* Buy / Sell Card Form */}
-            <form
-              onSubmit={async (e) => {
-                e.preventDefault();
-                try {
-                  if (editingCardTxId) {
-                    const total = cardTxMode === 'buy' ? cardTotalPaid : cardPrice * cardQty;
-                    await api(`/api/mobile/cards/tx/${editingCardTxId}`, {
-                      method: 'PUT',
-                      body: JSON.stringify({
-                        qty: cardQty,
-                        unit_price: cardTxMode === 'buy' ? total / cardQty : cardPrice,
-                        total_amount: total,
-                        paid_amount: total,
-                        account_id: Number(cardAccId || 1),
-                        date: cardDate,
-                        customer_name: cardCust,
-                      }),
-                    });
-                    setEditingCardTxId(null);
-                    flash('Card transaction updated & Cash Book synced!');
-                  } else {
-                    await api('/api/mobile/cards/tx', {
-                      method: 'POST',
-                      body: JSON.stringify({
-                        card_id: Number(selCardId),
-                        tx_type: cardTxMode,
-                        qty: cardQty,
-                        unit_price: cardPrice,
-                        total_amount: cardTotalPaid,
-                        account_id: Number(cardAccId || 1),
-                        date: cardDate,
-                        customer_name: cardCust,
-                      }),
-                    });
-                    flash(cardTxMode === 'buy' ? 'Cards purchased!' : 'Card sold!');
-                  }
-                  setCardQty(1); setCardTotalPaid(0); setCardCust('');
-                  loadData();
-                } catch (ex: unknown) {
-                  flash(ex instanceof Error ? ex.message : 'Failed', true);
-                }
-              }}
-              className="grid grid-cols-1 sm:grid-cols-8 gap-2 p-3 rounded-lg bg-blue-50/50 border border-blue-200"
-            >
-              <input type="date" value={cardDate} onChange={(e) => setCardDate(e.target.value)} className="px-2 py-2 rounded border border-slate-300 bg-white text-xs" />
-              <select value={cardTxMode} onChange={(e) => setCardTxMode(e.target.value as 'sell' | 'buy')} disabled={!!editingCardTxId} className="px-2 py-2 rounded border border-slate-300 bg-white text-xs font-semibold disabled:opacity-60">
-                <option value="sell">Sell Card</option>
-                <option value="buy">Buy Card (Stock In)</option>
-              </select>
-              <select
-                value={selCardId}
-                disabled={!!editingCardTxId}
-                onChange={(e) => {
-                  setSelCardId(e.target.value);
-                  const found = cards.find((x) => x.id === Number(e.target.value));
-                  if (found) setCardPrice(found.face_value);
-                }}
-                className="px-2 py-2 rounded border border-slate-300 bg-white text-xs sm:col-span-2 disabled:opacity-60"
-              >
-                {cards.map((c) => <option key={c.id} value={c.id}>{c.operator} - {c.name} (#{c.id} · Stock: {c.stock_qty})</option>)}
-              </select>
-              <select value={cardAccId} onChange={(e) => setCardAccId(e.target.value)} className="px-2 py-2 rounded border border-slate-300 bg-white text-xs">
-                {accounts.filter((a) => a.type === 'cash' || a.type === 'bank').map((a) => (
-                  <option key={a.id} value={a.id}>{a.name}</option>
-                ))}
-              </select>
-              <NumInput min={1} value={cardQty} onChange={setCardQty} placeholder="Qty" className="px-2 py-2 rounded border border-slate-300 bg-white text-xs" />
-              {cardTxMode === 'sell' ? (
-                <NumInput min={0} value={cardPrice} onChange={setCardPrice} placeholder="Sell Price ৳" className="px-2 py-2 rounded border border-slate-300 bg-white text-xs" />
-              ) : (
-                <NumInput min={0} value={cardTotalPaid} onChange={setCardTotalPaid} placeholder="Total Paid ৳" className="px-2 py-2 rounded border border-slate-300 bg-white text-xs" />
-              )}
-              <div className="flex gap-1">
-                <button type="submit" className="flex-1 px-2.5 py-2 rounded bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold flex items-center justify-center gap-1">
-                  <CreditCard className="w-3.5 h-3.5" /> {editingCardTxId ? 'Update' : cardTxMode === 'sell' ? 'Sell' : 'Buy'}
-                </button>
-                {editingCardTxId && (
-                  <button
-                    type="button"
-                    onClick={() => {
+            {/* Clean Sell / Buy Card Bar */}
+            {cards.length > 0 && (
+              <form
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  if (cardSellOverStock) return;
+                  try {
+                    if (editingCardTxId) {
+                      const total = cardTxMode === 'buy' ? cardTotalPaid : cardPrice * cardQty;
+                      await api(`/api/mobile/cards/tx/${editingCardTxId}`, {
+                        method: 'PUT',
+                        body: JSON.stringify({
+                          qty: cardQty,
+                          unit_price: cardTxMode === 'buy' ? total / cardQty : cardPrice,
+                          total_amount: total,
+                          paid_amount: total,
+                          account_id: Number(cardAccId || 1),
+                          date: cardDate,
+                          customer_name: cardCust,
+                        }),
+                      });
                       setEditingCardTxId(null);
-                      setCardQty(1);
-                      setCardTotalPaid(0);
-                    }}
-                    className="px-2 py-2 rounded border border-slate-300 bg-white text-xs text-slate-600"
-                  >
-                    ✕
-                  </button>
+                      flash('Card transaction updated & Cash Book synced!');
+                    } else {
+                      await api('/api/mobile/cards/tx', {
+                        method: 'POST',
+                        body: JSON.stringify({
+                          card_id: Number(selCardId),
+                          tx_type: cardTxMode,
+                          qty: cardQty,
+                          unit_price: cardPrice,
+                          total_amount: cardTotalPaid,
+                          account_id: Number(cardAccId || 1),
+                          date: cardDate,
+                          customer_name: cardCust,
+                        }),
+                      });
+                      flash(cardTxMode === 'buy' ? 'Cards purchased!' : 'Card sold!');
+                    }
+                    setCardQty(1);
+                    setCardTotalPaid(0);
+                    setCardCust('');
+                    loadData();
+                  } catch (ex: unknown) {
+                    flash(ex instanceof Error ? ex.message : 'Failed', true);
+                  }
+                }}
+                className="p-4 rounded-xl bg-[#f8f9fc] border border-[#eceef5] space-y-3"
+              >
+                <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-2.5 items-end">
+                  <div>
+                    <label className="block text-[10.5px] font-semibold text-slate-500 mb-1">Action</label>
+                    <select value={cardTxMode} onChange={(e) => setCardTxMode(e.target.value as 'sell' | 'buy')} disabled={!!editingCardTxId} className={`${compactInputCls} font-bold`}>
+                      <option value="sell">Sell Card</option>
+                      <option value="buy">Buy Card</option>
+                    </select>
+                  </div>
+                  <div className="col-span-2">
+                    <label className="block text-[10.5px] font-semibold text-slate-500 mb-1">Card</label>
+                    <select
+                      value={selCardId}
+                      disabled={!!editingCardTxId}
+                      onChange={(e) => {
+                        setSelCardId(e.target.value);
+                        const found = cards.find((x) => x.id === Number(e.target.value));
+                        if (found) setCardPrice(found.face_value);
+                      }}
+                      className={compactInputCls}
+                    >
+                      {cards.map((c) => (
+                        <option key={c.id} value={c.id}>
+                          {c.operator} - {c.name} (#{c.id} · {c.stock_qty} pcs)
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-[10.5px] font-semibold text-slate-500 mb-1">Qty</label>
+                    <NumInput min={1} value={cardQty} onChange={setCardQty} className={`${compactInputCls} ${cardSellOverStock ? 'border-rose-400 text-rose-600 font-bold' : ''}`} />
+                  </div>
+                  <div>
+                    <label className="block text-[10.5px] font-semibold text-slate-500 mb-1">
+                      {cardTxMode === 'sell' ? 'Sell Price / pc (৳)' : 'Total Paid (৳)'}
+                    </label>
+                    {cardTxMode === 'sell' ? (
+                      <NumInput min={0} value={cardPrice} onChange={setCardPrice} className={compactInputCls} />
+                    ) : (
+                      <NumInput min={0} value={cardTotalPaid} onChange={setCardTotalPaid} className={compactInputCls} />
+                    )}
+                  </div>
+                  <div>
+                    <label className="block text-[10.5px] font-semibold text-slate-500 mb-1">Date &amp; Acc</label>
+                    <div className="flex gap-1">
+                      <input type="date" value={cardDate} onChange={(e) => setCardDate(e.target.value)} className={compactInputCls} />
+                      <select value={cardAccId} onChange={(e) => setCardAccId(e.target.value)} className={compactInputCls}>
+                        {cashBank.map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
+                      </select>
+                    </div>
+                  </div>
+                  <div className="flex gap-1">
+                    <button
+                      type="submit"
+                      disabled={Boolean(cardSellOverStock)}
+                      className="flex-1 px-3 py-1.5 rounded-xl bg-indigo-500 hover:bg-indigo-600 disabled:bg-slate-300 text-white text-xs font-bold flex items-center justify-center gap-1"
+                    >
+                      <CreditCard className="w-3.5 h-3.5" /> {editingCardTxId ? 'Update' : cardTxMode === 'sell' ? 'Sell' : 'Buy'}
+                    </button>
+                    {editingCardTxId && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEditingCardTxId(null);
+                          setCardQty(1);
+                          setCardTotalPaid(0);
+                        }}
+                        className="px-2 py-1.5 rounded-xl border border-[#eceef5] bg-white text-xs text-slate-500"
+                      >
+                        ✕
+                      </button>
+                    )}
+                  </div>
+                </div>
+                {cardSellOverStock && selCard && (
+                  <div className="text-xs font-semibold text-rose-600 flex items-center gap-1.5">
+                    <AlertTriangle className="w-3.5 h-3.5" />
+                    Only {selCard.stock_qty} pcs in stock for {selCard.operator} {selCard.name}.
+                  </div>
                 )}
-              </div>
-            </form>
+              </form>
+            )}
 
-            {/* Card Transactions */}
-            <div className="overflow-x-auto">
-              <table className="w-full text-xs text-left">
-                <thead className="bg-slate-50 border-b text-slate-600 uppercase">
+            {/* Card History Table */}
+            <div className="border border-[#eef0f6] rounded-xl overflow-x-auto">
+              <table className="w-full text-xs text-left tabular-nums">
+                <thead className="bg-[#f8f9fc] border-b border-[#f1f3f9] text-[11px] font-semibold text-slate-400 uppercase">
                   <tr>
-                    <th className="px-3 py-2">Date</th>
-                    <th className="px-3 py-2">Type</th>
-                    <th className="px-3 py-2">Card</th>
-                    <th className="px-3 py-2">Account</th>
-                    <th className="px-3 py-2 text-right">Qty</th>
-                    <th className="px-3 py-2 text-right">Unit ৳</th>
-                    <th className="px-3 py-2 text-right">Total ৳</th>
-                    <th className="px-3 py-2 text-right">Profit ৳</th>
-                    <th className="px-3 py-2 text-right">Actions</th>
+                    <th className="px-3 py-2.5">Date</th>
+                    <th className="px-3 py-2.5">Type</th>
+                    <th className="px-3 py-2.5">Card</th>
+                    <th className="px-3 py-2.5">Account</th>
+                    <th className="px-3 py-2.5 text-right">Qty</th>
+                    <th className="px-3 py-2.5 text-right">Unit ৳</th>
+                    <th className="px-3 py-2.5 text-right">Total ৳</th>
+                    <th className="px-3 py-2.5 text-right">Profit ৳</th>
+                    <th className="px-3 py-2.5 text-right">Actions</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-slate-100">
+                <tbody className="divide-y divide-[#f5f6fa]">
                   {cardTxs.map((ct) => (
-                    <tr key={ct.id} className="hover:bg-slate-50">
-                      <td className="px-3 py-2">{ct.date}</td>
-                      <td className="px-3 py-2 uppercase font-semibold">{ct.tx_type}</td>
-                      <td className="px-3 py-2">{ct.operator} - {ct.card_name} (#{ct.card_id})</td>
+                    <tr key={ct.id} className="hover:bg-[#f8f9fc]">
+                      <td className="px-3 py-2 text-slate-500">{ct.date}</td>
+                      <td className="px-3 py-2">
+                        <span className={`px-2 py-0.5 rounded-md text-[10px] font-bold uppercase ${ct.tx_type === 'sell' ? 'bg-indigo-50 text-indigo-700' : 'bg-emerald-50 text-emerald-700'}`}>
+                          {ct.tx_type}
+                        </span>
+                      </td>
+                      <td className="px-3 py-2 font-medium text-slate-800">{ct.operator} - {ct.card_name} (#{ct.card_id})</td>
                       <td className="px-3 py-2 text-slate-500">{ct.account_name || 'Cash in Hand'}</td>
-                      <td className="px-3 py-2 text-right">{ct.qty}</td>
-                      <td className="px-3 py-2 text-right">৳ {Number(ct.unit_price).toFixed(2)}</td>
-                      <td className="px-3 py-2 text-right font-semibold">৳ {Number(ct.total_amount).toFixed(2)}</td>
-                      <td className="px-3 py-2 text-right text-emerald-600 font-semibold">৳ {Number(ct.profit_amount).toFixed(2)}</td>
+                      <td className="px-3 py-2 text-right font-semibold">{ct.qty}</td>
+                      <td className="px-3 py-2 text-right text-slate-600">৳ {Number(ct.unit_price).toFixed(2)}</td>
+                      <td className="px-3 py-2 text-right font-bold text-slate-900">৳ {Number(ct.total_amount).toFixed(2)}</td>
+                      <td className="px-3 py-2 text-right text-emerald-600 font-bold">
+                        {privacyMode ? '•••' : `৳ ${Number(ct.profit_amount).toFixed(2)}`}
+                      </td>
                       <td className="px-3 py-2 text-right whitespace-nowrap space-x-1">
                         <button
                           type="button"
@@ -837,7 +1339,7 @@ export default function MobileServicesPage() {
                             setCardCust(ct.customer_name || '');
                           }}
                           title="Edit Transaction"
-                          className="p-1 text-amber-600 hover:bg-amber-50 rounded"
+                          className="p-1 text-slate-500 hover:text-amber-600 hover:bg-amber-50 rounded-lg"
                         >
                           <Edit2 className="w-3.5 h-3.5" />
                         </button>
@@ -854,137 +1356,321 @@ export default function MobileServicesPage() {
                             }
                           }}
                           title="Delete Transaction"
-                          className="p-1 text-rose-600 hover:bg-rose-50 rounded"
+                          className="p-1 text-rose-500 hover:bg-rose-50 rounded-lg"
                         >
                           <Trash2 className="w-3.5 h-3.5" />
                         </button>
                       </td>
                     </tr>
                   ))}
+                  {cardTxs.length === 0 && (
+                    <tr>
+                      <td colSpan={9} className="px-4 py-6 text-center text-slate-400">No card transactions yet.</td>
+                    </tr>
+                  )}
                 </tbody>
               </table>
             </div>
           </div>
         )}
+
+        {/* TAB 4: INTERNAL TRANSFER */}
+        {tab === 'transfer' && (
+          <form onSubmit={handleTransfer} className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3 items-end">
+            <div>
+              <label className="block text-[11px] font-semibold text-slate-500 mb-1">From Account</label>
+              <select value={trFrom} onChange={(e) => setTrFrom(e.target.value)} className={inputCls}>
+                {accounts.map((a) => (
+                  <option key={a.id} value={a.id}>{a.name} (৳{Number(a.opening_balance || 0).toFixed(0)})</option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label className="block text-[11px] font-semibold text-slate-500 mb-1">To Account</label>
+              <select value={trTo} onChange={(e) => setTrTo(e.target.value)} className={inputCls}>
+                {accounts.map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
+              </select>
+            </div>
+            <div>
+              <label className="block text-[11px] font-semibold text-slate-500 mb-1">Amount (৳) *</label>
+              <NumInput min={0} value={trAmt} onChange={setTrAmt} className={`${inputCls} font-bold`} />
+            </div>
+            <div>
+              <label className="block text-[11px] font-semibold text-slate-500 mb-1">Transfer Fee (৳)</label>
+              <NumInput min={0} value={trFee} onChange={setTrFee} className={inputCls} />
+            </div>
+            <div>
+              <label className="block text-[11px] font-semibold text-slate-500 mb-1">Date</label>
+              <input type="date" value={trDate} onChange={(e) => setTrDate(e.target.value)} className={inputCls} />
+            </div>
+            <div>
+              <button
+                type="submit"
+                disabled={trAmt <= 0}
+                className="w-full py-2 rounded-xl bg-indigo-500 hover:bg-indigo-600 disabled:opacity-40 text-white text-xs font-bold flex items-center justify-center gap-1.5"
+              >
+                <ArrowRightLeft className="w-3.5 h-3.5" /> Transfer
+              </button>
+            </div>
+          </form>
+        )}
+
+        {/* TAB 5: RECONCILE */}
+        {tab === 'reconcile' && (() => {
+          const selRec = accounts.find((a) => String(a.id) === String(recAccId));
+          const sysBal = Number(selRec?.opening_balance || 0);
+          const diff = recActual - sysBal;
+          return (
+            <form onSubmit={handleReconcile} className="space-y-3">
+              <div className="grid grid-cols-1 sm:grid-cols-4 gap-3 items-end">
+                <div>
+                  <label className="block text-[11px] font-semibold text-slate-500 mb-1">Account / Wallet</label>
+                  <select value={recAccId} onChange={(e) => setRecAccId(e.target.value)} className={inputCls}>
+                    {accounts.map((a) => (
+                      <option key={a.id} value={a.id}>{a.name} (Sys: ৳{Number(a.opening_balance || 0).toFixed(2)})</option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-[11px] font-semibold text-slate-500 mb-1">Actual Balance (৳) *</label>
+                  <NumInput min={0} value={recActual} onChange={setRecActual} className={`${inputCls} font-bold`} />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-semibold text-slate-500 mb-1">Reason *</label>
+                  <input type="text" required value={recReason} onChange={(e) => setRecReason(e.target.value)} placeholder="e.g. Checked on SIM" className={inputCls} />
+                </div>
+                <div>
+                  <button type="submit" className="w-full py-2 rounded-xl bg-amber-500 hover:bg-amber-600 text-white text-xs font-bold">
+                    Adjust &amp; Reconcile
+                  </button>
+                </div>
+              </div>
+              {selRec && (
+                <div className="text-xs text-slate-500 bg-[#f8f9fc] rounded-xl border border-[#eceef5] px-3.5 py-2 tabular-nums">
+                  System: <b className="text-slate-800">৳{sysBal.toFixed(2)}</b> → Actual: <b className="text-slate-800">৳{recActual.toFixed(2)}</b> · Difference:{' '}
+                  <b className={diff >= 0 ? 'text-emerald-600' : 'text-rose-600'}>
+                    {diff >= 0 ? '+' : '−'}৳{Math.abs(diff).toFixed(2)}
+                  </b>
+                </div>
+              )}
+            </form>
+          );
+        })()}
       </div>
 
-      {/* Combined Transaction History */}
-      <div className="bg-white rounded-xl border border-slate-200 p-5 space-y-4">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="text-sm font-semibold text-slate-800">Transaction History</div>
-          <div className="flex flex-wrap gap-2">
-            <input type="date" value={fFrom} onChange={(e) => setFFrom(e.target.value)} className="px-2.5 py-1.5 rounded-lg border border-slate-300 text-xs" />
-            <input type="date" value={fTo} onChange={(e) => setFTo(e.target.value)} className="px-2.5 py-1.5 rounded-lg border border-slate-300 text-xs" />
-            <select value={fAcc} onChange={(e) => setFAcc(e.target.value)} className="px-2.5 py-1.5 rounded-lg border border-slate-300 text-xs">
-              <option value="">All Accounts</option>
+      {/* Transaction History */}
+      <div className="bg-white rounded-2xl border border-[#eef0f6] shadow-[0_2px_10px_rgba(15,23,42,0.025)] overflow-hidden">
+        <div className="p-4 border-b border-[#f1f3f9] space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="text-sm font-bold text-slate-900">Transaction History</div>
+            <div className="inline-flex rounded-xl bg-[#f4f5fb] p-0.5 text-[11px] font-semibold">
+              {[
+                { id: 'today', label: 'Today' },
+                { id: '7d', label: '7D' },
+                { id: 'month', label: 'Month' },
+                { id: 'all', label: 'All' },
+              ].map((p) => (
+                <button
+                  key={p.id}
+                  type="button"
+                  onClick={() => applyDatePreset(p.id as typeof datePreset)}
+                  className={`px-2.5 py-1 rounded-lg transition ${
+                    datePreset === p.id ? 'bg-white text-indigo-600 shadow-xs' : 'text-slate-500 hover:text-slate-800'
+                  }`}
+                >
+                  {p.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="relative flex-1 min-w-[180px]">
+              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+              <input
+                type="text"
+                placeholder="Search customer, phone, wallet, note..."
+                value={fSearch}
+                onChange={(e) => setFSearch(e.target.value)}
+                className="w-full pl-8 pr-3 py-1.5 rounded-xl bg-[#f8f9fc] border border-[#eceef5] text-xs font-medium text-slate-700 placeholder:text-slate-400 focus:outline-none focus:bg-white focus:border-indigo-400"
+              />
+            </div>
+            <select value={fAcc} onChange={(e) => setFAcc(e.target.value)} className="px-2.5 py-1.5 rounded-xl bg-[#f8f9fc] border border-[#eceef5] text-xs font-medium text-slate-700">
+              <option value="">All Wallets</option>
               {accounts.map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
             </select>
-            <select value={fType} onChange={(e) => setFType(e.target.value)} className="px-2.5 py-1.5 rounded-lg border border-slate-300 text-xs">
+            <select value={fType} onChange={(e) => setFType(e.target.value)} className="px-2.5 py-1.5 rounded-xl bg-[#f8f9fc] border border-[#eceef5] text-xs font-medium text-slate-700">
               <option value="">All Types</option>
               <option value="recharge">Recharge</option>
-              <option value="bill_pay">Bill Pay</option>
               <option value="cash_in">Cash-In</option>
               <option value="cash_out">Cash-Out</option>
+              <option value="bill_pay">Bill Pay</option>
               <option value="sim_load">SIM Load</option>
               <option value="mfs_load">MFS Load</option>
               <option value="transfer">Transfer</option>
             </select>
+            <button
+              type="button"
+              onClick={() => setFDueOnly((v) => !v)}
+              className={`px-3 py-1.5 rounded-xl text-xs font-semibold border transition ${
+                fDueOnly ? 'bg-amber-50 border-amber-300 text-amber-700' : 'bg-[#f8f9fc] border-[#eceef5] text-slate-600 hover:bg-white'
+              }`}
+            >
+              Due Only
+            </button>
+            {hasHistoryFilters && (
+              <button
+                type="button"
+                onClick={() => {
+                  setDatePreset('all');
+                  setFFrom('');
+                  setFTo('');
+                  setFAcc('');
+                  setFType('');
+                  setFSearch('');
+                  setFDueOnly(false);
+                }}
+                className="px-2.5 py-1.5 rounded-xl bg-[#f4f5fb] hover:bg-indigo-50 text-xs font-semibold text-indigo-600"
+              >
+                Reset
+              </button>
+            )}
           </div>
         </div>
 
         <div className="overflow-x-auto">
-          <table className="w-full text-sm text-left">
-            <thead className="bg-slate-50 border-b border-slate-200 text-slate-600 text-xs uppercase">
+          <table className="w-full text-[13px] text-left tabular-nums">
+            <thead className="bg-white border-b border-[#f1f3f9] text-[11px] font-semibold text-slate-400 uppercase tracking-wide">
               <tr>
-                <th className="px-3 py-2">Date</th>
-                <th className="px-3 py-2">Type</th>
-                <th className="px-3 py-2">Wallet / Account</th>
-                <th className="px-3 py-2">Customer / Phone</th>
-                <th className="px-3 py-2 text-right">Amount</th>
-                <th className="px-3 py-2 text-right">Fee</th>
-                <th className="px-3 py-2 text-right">Profit</th>
-                <th className="px-3 py-2 text-right">Due</th>
-                <th className="px-3 py-2 text-center">Status</th>
-                <th className="px-3 py-2 text-right">Actions</th>
+                <th className="px-4 py-3">Date</th>
+                <th className="px-3 py-3">Type</th>
+                <th className="px-3 py-3">Wallet</th>
+                <th className="px-3 py-3">Customer / Note</th>
+                <th className="px-3 py-3 text-right">Amount</th>
+                <th className="px-3 py-3 text-right">Fee</th>
+                <th className="px-3 py-3 text-right">Profit</th>
+                <th className="px-3 py-3 text-right">Due</th>
+                <th className="px-4 py-3 text-right">Actions</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-slate-100">
-              {txs.map((t) => (
-                <tr key={t.id} className={`hover:bg-slate-50 ${t.status === 'reversed' ? 'opacity-50' : ''}`}>
-                  <td className="px-3 py-2 text-xs text-slate-600">{t.date}</td>
-                  <td className="px-3 py-2 text-xs font-medium uppercase">{t.sub_type || t.tx_type}</td>
-                  <td className="px-3 py-2 font-medium text-slate-800">{t.account_name}</td>
-                  <td className="px-3 py-2 text-xs text-slate-600">{t.customer_name || t.customer_phone || '—'}</td>
-                  <td className="px-3 py-2 text-right font-semibold">৳ {Number(t.amount || 0).toFixed(2)}</td>
-                  <td className="px-3 py-2 text-right text-xs">৳ {Number(t.fee_amount || 0).toFixed(2)}</td>
-                  <td className="px-3 py-2 text-right text-emerald-600 font-medium">৳ {Number(t.profit_amount || 0).toFixed(2)}</td>
-                  <td className="px-3 py-2 text-right text-rose-600 font-medium">{t.due_amount > 0 ? `৳ ${Number(t.due_amount).toFixed(2)}` : '—'}</td>
-                  <td className="px-3 py-2 text-center text-xs">{t.status}</td>
-                  <td className="px-3 py-2 text-right space-x-1 whitespace-nowrap">
-                    <button
-                      onClick={() => setViewTx(t)}
-                      title="View Details"
-                      className="p-1 rounded text-slate-600 hover:bg-slate-100"
-                    >
-                      <Eye className="w-4 h-4" />
-                    </button>
-                    {t.due_amount > 0 && t.status === 'completed' && (
+            <tbody className="divide-y divide-[#f5f6fa]">
+              {filteredTxs.map((t) => {
+                const badge = formatTypeLabel(t.sub_type, t.tx_type);
+                return (
+                  <tr key={t.id} className={`hover:bg-[#f8f9fc] transition-colors ${t.status === 'reversed' ? 'opacity-45 line-through' : ''}`}>
+                    <td className="px-4 py-2.5 text-xs text-slate-500 whitespace-nowrap">{t.date}</td>
+                    <td className="px-3 py-2.5">
+                      <span className={`px-2 py-0.5 rounded-md text-[10.5px] font-bold ${badge.cls}`}>{badge.label}</span>
+                    </td>
+                    <td className="px-3 py-2.5 font-semibold text-slate-800 whitespace-nowrap">{t.account_name}</td>
+                    <td className="px-3 py-2.5 text-xs text-slate-600 max-w-[200px] truncate" title={t.note || ''}>
+                      {t.customer_name || t.customer_phone || t.note || '—'}
+                    </td>
+                    <td className="px-3 py-2.5 text-right font-bold text-slate-900">৳ {Number(t.amount || 0).toFixed(2)}</td>
+                    <td className="px-3 py-2.5 text-right text-xs text-slate-500">
+                      {Number(t.fee_amount || 0) > 0 ? `৳ ${Number(t.fee_amount).toFixed(2)}` : '—'}
+                    </td>
+                    <td className="px-3 py-2.5 text-right text-emerald-600 font-semibold">
+                      {privacyMode ? '•••' : Number(t.profit_amount || 0) !== 0 ? `৳ ${Number(t.profit_amount).toFixed(2)}` : '—'}
+                    </td>
+                    <td className="px-3 py-2.5 text-right text-rose-600 font-bold">
+                      {t.due_amount > 0 ? `৳ ${Number(t.due_amount).toFixed(2)}` : '—'}
+                    </td>
+                    <td className="px-4 py-2.5 text-right space-x-1 whitespace-nowrap">
                       <button
-                        onClick={async () => {
-                          await api(`/api/mobile/tx/${t.id}/collect-due`, { method: 'POST', body: JSON.stringify({ amount: t.due_amount }) });
-                          flash('Due collected!');
-                          loadData();
-                        }}
-                        title="Collect Due"
-                        className="p-1 rounded text-emerald-600 hover:bg-emerald-50"
+                        type="button"
+                        onClick={() => setViewTx(t)}
+                        title="View Details"
+                        className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100"
                       >
-                        <CheckCircle2 className="w-4 h-4" />
+                        <Eye className="w-3.5 h-3.5" />
                       </button>
-                    )}
-                    {t.status === 'completed' && t.sub_type !== 'reversal' && t.sub_type !== 'transfer' && (
-                      <button
-                        onClick={() =>
-                          setEditTx({
-                            ...t,
-                            paid_amount: Number(t.paid_amount ?? t.cash_amount ?? 0),
-                            fee_amount: Number(t.fee_amount ?? 0),
-                            customer_name: t.customer_name || '',
-                            customer_phone: t.customer_phone || '',
-                            note: t.note || '',
-                          })
-                        }
-                        title="Edit Transaction"
-                        className="p-1 rounded text-amber-600 hover:bg-amber-50"
-                      >
-                        <Edit2 className="w-4 h-4" />
-                      </button>
-                    )}
-                    {t.status === 'completed' && t.sub_type !== 'reversal' && (
-                      <button
-                        onClick={async () => {
-                          await api(`/api/mobile/tx/${t.id}/reverse`, { method: 'POST' });
-                          flash('Transaction reversed!');
-                          loadData();
-                        }}
-                        title="Reverse Transaction"
-                        className="p-1 rounded text-rose-600 hover:bg-rose-50"
-                      >
-                        <RotateCcw className="w-4 h-4" />
-                      </button>
-                    )}
+                      {t.due_amount > 0 && t.status === 'completed' && (
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            if (!confirm(`Collect ৳${Number(t.due_amount).toFixed(2)} pending due?`)) return;
+                            await api(`/api/mobile/tx/${t.id}/collect-due`, { method: 'POST', body: JSON.stringify({ amount: t.due_amount }) });
+                            flash('Due collected!');
+                            loadData();
+                          }}
+                          title="Collect Due"
+                          className="p-1.5 rounded-lg text-emerald-600 hover:bg-emerald-50"
+                        >
+                          <CheckCircle2 className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                      {t.status === 'completed' && t.sub_type !== 'reversal' && t.sub_type !== 'transfer' && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setEditTx({
+                              ...t,
+                              paid_amount: Number(t.paid_amount ?? t.cash_amount ?? 0),
+                              fee_amount: Number(t.fee_amount ?? 0),
+                              customer_name: t.customer_name || '',
+                              customer_phone: t.customer_phone || '',
+                              note: t.note || '',
+                            })
+                          }
+                          title="Edit Transaction"
+                          className="p-1.5 rounded-lg text-slate-500 hover:text-amber-600 hover:bg-amber-50"
+                        >
+                          <Edit2 className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                      {t.status === 'completed' && t.sub_type !== 'reversal' && (
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            if (!confirm(`Reverse ${badge.label} #${t.id} (৳${Number(t.amount).toFixed(2)} on ${t.account_name})?`)) return;
+                            await api(`/api/mobile/tx/${t.id}/reverse`, { method: 'POST' });
+                            flash('Transaction reversed!');
+                            loadData();
+                          }}
+                          title="Reverse Transaction"
+                          className="p-1.5 rounded-lg text-rose-500 hover:bg-rose-50"
+                        >
+                          <RotateCcw className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                    </td>
+                  </tr>
+                );
+              })}
+              {filteredTxs.length === 0 && (
+                <tr>
+                  <td colSpan={9} className="px-4 py-8 text-center text-xs text-slate-400">
+                    No transactions found.
                   </td>
                 </tr>
-              ))}
-              {txs.length === 0 && (
-                <tr><td colSpan={10} className="px-4 py-6 text-center text-slate-400">No transactions found.</td></tr>
               )}
             </tbody>
           </table>
         </div>
+
+        {/* Clean Summary Footer */}
+        {filteredTxs.length > 0 && (
+          <div className="px-4 py-3 bg-[#f8f9fc] border-t border-[#f1f3f9] flex flex-wrap items-center justify-between gap-2 text-xs tabular-nums">
+            <span className="text-slate-500">
+              Showing <b className="text-slate-800">{filteredTxs.length}</b> transaction{filteredTxs.length === 1 ? '' : 's'}
+            </span>
+            <div className="flex flex-wrap items-center gap-4">
+              <span className="text-slate-600">Total: <b className="text-slate-900">৳ {historyTotals.amount.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</b></span>
+              <span className="text-slate-600">
+                Profit: <b className="text-emerald-600">{privacyMode ? '••••' : `৳ ${historyTotals.profit.toFixed(2)}`}</b>
+              </span>
+              {historyTotals.due > 0 && (
+                <span className="text-slate-600">Due: <b className="text-rose-600">৳ {historyTotals.due.toFixed(2)}</b></span>
+              )}
+            </div>
+          </div>
+        )}
       </div>
 
+      {/* Edit Transaction Modal */}
       {editTx && (
-        <div className="fixed inset-0 bg-black/40 z-50 flex items-center justify-center p-4" onClick={() => setEditTx(null)}>
+        <div className="fixed inset-0 bg-slate-900/35 backdrop-blur-[2px] z-50 flex items-center justify-center p-4" onClick={() => setEditTx(null)}>
           <form
             onSubmit={async (e) => {
               e.preventDefault();
@@ -1008,80 +1694,80 @@ export default function MobileServicesPage() {
                 flash(ex instanceof Error ? ex.message : 'Update failed', true);
               }
             }}
-            className="bg-white rounded-xl max-w-md w-full p-5 space-y-3 shadow-xl"
+            className="bg-white rounded-2xl border border-[#eef0f6] max-w-md w-full p-6 space-y-4 shadow-2xl"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="flex items-center justify-between border-b pb-2">
+            <div className="flex items-center justify-between border-b border-[#f1f3f9] pb-3">
               <div className="font-bold text-slate-900">Edit Transaction #{editTx.id}</div>
-              <button type="button" onClick={() => setEditTx(null)} className="text-xs px-2 py-1 rounded bg-slate-100 hover:bg-slate-200">Close</button>
+              <button type="button" onClick={() => setEditTx(null)} className="p-1 rounded-lg text-slate-400 hover:bg-slate-100">
+                <X className="w-4 h-4" />
+              </button>
             </div>
-            <div className="grid grid-cols-2 gap-2.5 text-xs">
+            <div className="grid grid-cols-2 gap-3 text-xs">
               <div>
-                <label className="block text-slate-600 mb-1">Date</label>
-                <input type="date" value={editTx.date} onChange={(e) => setEditTx({ ...editTx, date: e.target.value })} className="w-full px-2.5 py-1.5 rounded border border-slate-300" />
+                <label className="block text-[11px] font-semibold text-slate-500 mb-1">Date</label>
+                <input type="date" value={editTx.date} onChange={(e) => setEditTx({ ...editTx, date: e.target.value })} className={inputCls} />
               </div>
               <div>
-                <label className="block text-slate-600 mb-1">
-                  {editTx.sub_type === 'sim_load' || editTx.sub_type === 'mfs_load'
-                    ? 'Received in Wallet (৳)'
-                    : 'Amount (৳)'}
+                <label className="block text-[11px] font-semibold text-slate-500 mb-1">
+                  {editTx.sub_type === 'sim_load' || editTx.sub_type === 'mfs_load' ? 'Received in Wallet (৳)' : 'Amount (৳)'}
                 </label>
-                <NumInput min={0} value={editTx.amount} onChange={(v) => setEditTx({ ...editTx, amount: v })} className="w-full px-2.5 py-1.5 rounded border border-slate-300" />
+                <NumInput min={0} value={editTx.amount} onChange={(v) => setEditTx({ ...editTx, amount: v })} className={inputCls} />
               </div>
               <div>
-                <label className="block text-slate-600 mb-1">Fee / Comm (৳)</label>
-                <NumInput min={0} value={editTx.fee_amount} onChange={(v) => setEditTx({ ...editTx, fee_amount: v })} className="w-full px-2.5 py-1.5 rounded border border-slate-300" />
+                <label className="block text-[11px] font-semibold text-slate-500 mb-1">Fee / Comm (৳)</label>
+                <NumInput min={0} value={editTx.fee_amount} onChange={(v) => setEditTx({ ...editTx, fee_amount: v })} className={inputCls} />
               </div>
               <div>
-                <label className="block text-slate-600 mb-1">
-                  {editTx.sub_type === 'sim_load' || editTx.sub_type === 'mfs_load'
-                    ? 'Cash Paid (৳)'
-                    : 'Cash Paid / Recv (৳)'}
+                <label className="block text-[11px] font-semibold text-slate-500 mb-1">
+                  {editTx.sub_type === 'sim_load' || editTx.sub_type === 'mfs_load' ? 'Cash Paid (৳)' : 'Cash Paid / Recv (৳)'}
                 </label>
-                <NumInput min={0} value={editTx.paid_amount} onChange={(v) => setEditTx({ ...editTx, paid_amount: v })} className="w-full px-2.5 py-1.5 rounded border border-slate-300" />
+                <NumInput min={0} value={editTx.paid_amount} onChange={(v) => setEditTx({ ...editTx, paid_amount: v })} className={inputCls} />
               </div>
               <div>
-                <label className="block text-slate-600 mb-1">Customer Name</label>
-                <input type="text" value={editTx.customer_name || ''} onChange={(e) => setEditTx({ ...editTx, customer_name: e.target.value })} className="w-full px-2.5 py-1.5 rounded border border-slate-300" />
+                <label className="block text-[11px] font-semibold text-slate-500 mb-1">Customer Name</label>
+                <input type="text" value={editTx.customer_name || ''} onChange={(e) => setEditTx({ ...editTx, customer_name: e.target.value })} className={inputCls} />
               </div>
               <div>
-                <label className="block text-slate-600 mb-1">Phone</label>
-                <input type="text" value={editTx.customer_phone || ''} onChange={(e) => setEditTx({ ...editTx, customer_phone: e.target.value })} className="w-full px-2.5 py-1.5 rounded border border-slate-300" />
+                <label className="block text-[11px] font-semibold text-slate-500 mb-1">Phone</label>
+                <input type="text" value={editTx.customer_phone || ''} onChange={(e) => setEditTx({ ...editTx, customer_phone: e.target.value })} className={inputCls} />
               </div>
               <div className="col-span-2">
-                <label className="block text-slate-600 mb-1">Note</label>
-                <input type="text" value={editTx.note || ''} onChange={(e) => setEditTx({ ...editTx, note: e.target.value })} className="w-full px-2.5 py-1.5 rounded border border-slate-300" />
+                <label className="block text-[11px] font-semibold text-slate-500 mb-1">Note</label>
+                <input type="text" value={editTx.note || ''} onChange={(e) => setEditTx({ ...editTx, note: e.target.value })} className={inputCls} />
               </div>
             </div>
-            <div className="flex justify-end gap-2 pt-2">
-              <button type="button" onClick={() => setEditTx(null)} className="px-3 py-1.5 rounded bg-slate-100 text-xs font-medium">Cancel</button>
-              <button type="submit" className="px-4 py-1.5 rounded bg-blue-600 text-white text-xs font-semibold">Update Transaction</button>
+            <div className="flex justify-end gap-2 pt-2 border-t border-[#f1f3f9]">
+              <button type="button" onClick={() => setEditTx(null)} className="px-4 py-2 rounded-xl text-xs font-semibold text-slate-500 hover:bg-slate-100">Cancel</button>
+              <button type="submit" className="px-4 py-2 rounded-xl bg-indigo-500 hover:bg-indigo-600 text-white text-xs font-semibold">Update</button>
             </div>
           </form>
         </div>
       )}
 
+      {/* View Transaction Modal */}
       {viewTx && (
-        <div className="fixed inset-0 bg-black/40 z-50 flex items-center justify-center p-4" onClick={() => setViewTx(null)}>
-          <div className="bg-white rounded-xl max-w-md w-full p-5 space-y-3 shadow-xl" onClick={(e) => e.stopPropagation()}>
-            <div className="flex items-center justify-between border-b pb-2">
+        <div className="fixed inset-0 bg-slate-900/35 backdrop-blur-[2px] z-50 flex items-center justify-center p-4" onClick={() => setViewTx(null)}>
+          <div className="bg-white rounded-2xl border border-[#eef0f6] max-w-md w-full p-6 space-y-4 shadow-2xl" onClick={(e) => e.stopPropagation()}>
+            <div className="flex items-center justify-between border-b border-[#f1f3f9] pb-3">
               <div className="font-bold text-slate-900">Transaction #{viewTx.id}</div>
-              <button onClick={() => setViewTx(null)} className="text-xs px-2 py-1 rounded bg-slate-100 hover:bg-slate-200">Close</button>
+              <button type="button" onClick={() => setViewTx(null)} className="p-1 rounded-lg text-slate-400 hover:bg-slate-100">
+                <X className="w-4 h-4" />
+              </button>
             </div>
-            <div className="grid grid-cols-2 gap-2 text-sm">
-              <div className="text-slate-500">Date:</div><div className="font-medium">{viewTx.date}</div>
-              <div className="text-slate-500">Type:</div><div className="font-medium uppercase">{viewTx.sub_type || viewTx.tx_type}</div>
-              <div className="text-slate-500">Wallet:</div><div className="font-medium">{viewTx.account_name}</div>
-              <div className="text-slate-500">Status:</div><div className="font-medium uppercase">{viewTx.status}</div>
-              <div className="text-slate-500">Amount:</div><div className="font-semibold">৳ {Number(viewTx.amount || 0).toFixed(2)}</div>
-              <div className="text-slate-500">Cash Paid/Rec:</div><div className="font-medium">৳ {Number(viewTx.cash_amount || 0).toFixed(2)}</div>
-              <div className="text-slate-500">Fee / Comm:</div><div className="font-medium">৳ {Number(viewTx.fee_amount || 0).toFixed(2)}</div>
-              <div className="text-slate-500">Profit:</div><div className="font-semibold text-emerald-600">৳ {Number(viewTx.profit_amount || 0).toFixed(2)}</div>
-              <div className="text-slate-500">Due:</div><div className="font-semibold text-rose-600">৳ {Number(viewTx.due_amount || 0).toFixed(2)}</div>
-              <div className="text-slate-500">Cost Ratio:</div><div className="font-medium">{Number(viewTx.cost_ratio_snapshot || 1).toFixed(4)}</div>
-              {viewTx.customer_name && <><div className="text-slate-500">Customer:</div><div className="font-medium">{viewTx.customer_name}</div></>}
-              {viewTx.customer_phone && <><div className="text-slate-500">Phone:</div><div className="font-medium">{viewTx.customer_phone}</div></>}
-              {viewTx.note && <><div className="text-slate-500">Note:</div><div className="font-medium">{viewTx.note}</div></>}
+            <div className="grid grid-cols-2 gap-y-2 text-xs tabular-nums">
+              <div className="text-slate-400">Date</div><div className="font-semibold text-slate-800">{viewTx.date}</div>
+              <div className="text-slate-400">Type</div><div className="font-semibold text-slate-800 uppercase">{viewTx.sub_type || viewTx.tx_type}</div>
+              <div className="text-slate-400">Wallet</div><div className="font-semibold text-slate-800">{viewTx.account_name}</div>
+              <div className="text-slate-400">Status</div><div className="font-semibold text-slate-800 uppercase">{viewTx.status}</div>
+              <div className="text-slate-400">Amount</div><div className="font-bold text-slate-900">৳ {Number(viewTx.amount || 0).toFixed(2)}</div>
+              <div className="text-slate-400">Cash Paid / Recv</div><div className="font-semibold text-slate-800">৳ {Number(viewTx.cash_amount || 0).toFixed(2)}</div>
+              <div className="text-slate-400">Fee / Comm</div><div className="font-semibold text-slate-800">৳ {Number(viewTx.fee_amount || 0).toFixed(2)}</div>
+              <div className="text-slate-400">Profit</div><div className="font-bold text-emerald-600">{privacyMode ? '••••' : `৳ ${Number(viewTx.profit_amount || 0).toFixed(2)}`}</div>
+              <div className="text-slate-400">Due</div><div className="font-bold text-rose-600">৳ {Number(viewTx.due_amount || 0).toFixed(2)}</div>
+              {viewTx.customer_name && <><div className="text-slate-400">Customer</div><div className="font-semibold text-slate-800">{viewTx.customer_name}</div></>}
+              {viewTx.customer_phone && <><div className="text-slate-400">Phone</div><div className="font-semibold text-slate-800">{viewTx.customer_phone}</div></>}
+              {viewTx.note && <><div className="text-slate-400">Note</div><div className="font-semibold text-slate-800">{viewTx.note}</div></>}
             </div>
           </div>
         </div>
