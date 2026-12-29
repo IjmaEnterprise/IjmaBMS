@@ -17,6 +17,8 @@ import {
   Lock,
   SlidersHorizontal,
   Trash2,
+  Archive,
+  RotateCcw,
 } from 'lucide-react';
 import { api } from '../api';
 import { useAuth } from '../AuthContext';
@@ -41,6 +43,9 @@ interface VariantRow {
   discount_group_id: number | null;
   discount_group_name: string | null;
   discount_pct: number | null;
+  is_active?: number;
+  has_history?: boolean;
+  history_count?: number;
 }
 
 interface Option {
@@ -116,7 +121,7 @@ export default function ProductsPage() {
   const [variants, setVariants] = useState<VariantRow[]>([]);
   const [search, setSearch] = useState('');
   const [catFilter, setCatFilter] = useState('');
-  const [statusFilter, setStatusFilter] = useState<'all' | 'in' | 'low' | 'out' | 'negative'>('all');
+  const [statusFilter, setStatusFilter] = useState<'all' | 'in' | 'low' | 'out' | 'negative' | 'archived'>('all');
   const [sortBy, setSortBy] = useState<'name' | 'stock_asc' | 'stock_desc'>('name');
   const [page, setPage] = useState(1);
   const [perPage, setPerPage] = useState(15);
@@ -166,7 +171,7 @@ export default function ProductsPage() {
   });
 
   const load = () => {
-    api<{ items: VariantRow[] }>('/api/catalog/variants').then((r) => setVariants(r.items));
+    api<{ items: VariantRow[] }>('/api/catalog/variants?include_archived=1').then((r) => setVariants(r.items));
     api<{ items: Option[] }>('/api/catalog/main-categories').then((r) => setMainCats(r.items));
     api<{ items: Option[] }>('/api/catalog/sub-categories').then((r) => setSubCats(r.items));
     api<{ items: Option[] }>('/api/catalog/brands').then((r) => setBrands(r.items));
@@ -281,6 +286,41 @@ export default function ProductsPage() {
       load();
     } catch (err) {
       alert(err instanceof Error ? err.message : 'Failed to reverse adjustment');
+    }
+  };
+
+  const handleDeleteVariant = async (v: VariantRow) => {
+    const label = `${v.product_en}${v.variant_en && v.variant_en !== 'Standard' ? ` — ${v.variant_en}` : ''}`;
+    if (!confirm(`Permanently delete "${label}"?\n\nThis product has 0 transaction history and 0 stock, so deleting it is completely safe.`)) {
+      return;
+    }
+    try {
+      await api(`/api/catalog/variants/${v.id}`, { method: 'DELETE' });
+      setImportMsg(`Deleted "${label}".`);
+      setTimeout(() => setImportMsg(''), 4000);
+      load();
+    } catch (err) {
+      alert(err instanceof Error ? err.message : 'Delete failed');
+    }
+  };
+
+  const handleToggleArchive = async (v: VariantRow, nextActive: 0 | 1) => {
+    const label = `${v.product_en}${v.variant_en && v.variant_en !== 'Standard' ? ` — ${v.variant_en}` : ''}`;
+    const msg =
+      nextActive === 0
+        ? `Archive "${label}"?\n\nIt will be hidden from Sales & Purchases dropdowns, while all past memos and reports remain 100% intact. You can restore it anytime from the Archived filter.`
+        : `Restore "${label}" back to your active product catalog?`;
+    if (!confirm(msg)) return;
+    try {
+      await api(`/api/catalog/variants/${v.id}/archive`, {
+        method: 'PATCH',
+        body: JSON.stringify({ is_active: nextActive }),
+      });
+      setImportMsg(nextActive === 0 ? `Archived "${label}".` : `Restored "${label}".`);
+      setTimeout(() => setImportMsg(''), 4000);
+      load();
+    } catch (err) {
+      alert(err instanceof Error ? err.message : 'Archive action failed');
     }
   };
 
@@ -503,20 +543,28 @@ export default function ProductsPage() {
     load();
   };
 
-  const lowCount = variants.filter((v) => v.stock_qty > 0 && v.stock_qty <= v.reorder_qty).length;
-  const outCount = variants.filter((v) => v.stock_qty <= 0).length;
-  const negativeCount = variants.filter((v) => v.stock_qty < -0.0001).length;
-  const totalValue = variants.reduce((s, v) => s + Math.max(0, v.stock_qty) * (v.cost_wac || 0), 0);
+  const activeVariants = variants.filter((v) => v.is_active !== 0);
+  const archivedCount = variants.filter((v) => v.is_active === 0).length;
+  const lowCount = activeVariants.filter((v) => v.stock_qty > 0 && v.stock_qty <= v.reorder_qty).length;
+  const outCount = activeVariants.filter((v) => v.stock_qty <= 0).length;
+  const negativeCount = activeVariants.filter((v) => v.stock_qty < -0.0001).length;
+  const totalValue = activeVariants.reduce((s, v) => s + Math.max(0, v.stock_qty) * (v.cost_wac || 0), 0);
 
   const filtered = variants
     .filter((v) => {
+      const isArchived = v.is_active === 0;
+      if (statusFilter === 'archived') {
+        if (!isArchived) return false;
+      } else if (isArchived) {
+        return false;
+      }
       const matchSearch =
         v.product_en.toLowerCase().includes(search.toLowerCase()) ||
         v.variant_en.toLowerCase().includes(search.toLowerCase()) ||
         (v.sku || '').toLowerCase().includes(search.toLowerCase());
       const matchCat = !catFilter || v.sub_category_en === catFilter;
       const matchStatus =
-        statusFilter === 'all'
+        statusFilter === 'all' || statusFilter === 'archived'
           ? true
           : statusFilter === 'negative'
           ? v.stock_qty < -0.0001
@@ -643,7 +691,7 @@ export default function ProductsPage() {
           </div>
           <div>
             <div className="text-xs font-medium text-slate-400">Total Products</div>
-            <div className="text-2xl font-extrabold text-slate-900 tabular-nums mt-0.5">{variants.length}</div>
+            <div className="text-2xl font-extrabold text-slate-900 tabular-nums mt-0.5">{activeVariants.length}</div>
           </div>
         </button>
 
@@ -754,14 +802,15 @@ export default function ProductsPage() {
         </select>
         <select
           value={statusFilter}
-          onChange={(e) => { setStatusFilter(e.target.value as 'all' | 'in' | 'low' | 'out' | 'negative'); setPage(1); }}
+          onChange={(e) => { setStatusFilter(e.target.value as 'all' | 'in' | 'low' | 'out' | 'negative' | 'archived'); setPage(1); }}
           className="px-3 py-2 rounded-xl bg-[#f8f9fc] border border-[#eceef5] text-xs font-medium text-slate-700"
         >
-          <option value="all">All Statuses</option>
+          <option value="all">All Active</option>
           <option value="in">In Stock</option>
           <option value="low">Low Stock</option>
           <option value="out">Out of Stock</option>
           {negativeCount > 0 && <option value="negative">Negative Stock ({negativeCount})</option>}
+          {archivedCount > 0 && <option value="archived">Archived ({archivedCount})</option>}
         </select>
         <select
           value={sortBy}
@@ -978,16 +1027,20 @@ export default function ProductsPage() {
             </thead>
             <tbody className="divide-y divide-[#f5f6fa] tabular-nums">
               {filtered.slice((page - 1) * perPage, page * perPage).map((v, idx) => {
-                const status =
-                  v.stock_qty < -0.0001
-                    ? { label: 'Negative Stock', cls: 'bg-rose-100 text-rose-700 ring-1 ring-rose-200' }
-                    : v.stock_qty <= 0
-                    ? { label: 'Out of Stock', cls: 'bg-rose-50 text-rose-600' }
-                    : v.stock_qty <= v.reorder_qty
-                    ? { label: 'Low Stock', cls: 'bg-amber-50 text-amber-600' }
-                    : { label: 'In Stock', cls: 'bg-emerald-50 text-emerald-600' };
+                const isArchived = v.is_active === 0;
+                const canHardDelete = !v.has_history && Math.abs(v.stock_qty) < 1e-4;
+                const canArchive = !isArchived && Boolean(v.has_history) && Math.abs(v.stock_qty) < 1e-4;
+                const status = isArchived
+                  ? { label: 'Archived', cls: 'bg-slate-100 text-slate-500' }
+                  : v.stock_qty < -0.0001
+                  ? { label: 'Negative Stock', cls: 'bg-rose-100 text-rose-700 ring-1 ring-rose-200' }
+                  : v.stock_qty <= 0
+                  ? { label: 'Out of Stock', cls: 'bg-rose-50 text-rose-600' }
+                  : v.stock_qty <= v.reorder_qty
+                  ? { label: 'Low Stock', cls: 'bg-amber-50 text-amber-600' }
+                  : { label: 'In Stock', cls: 'bg-emerald-50 text-emerald-600' };
                 return (
-                  <tr key={v.id} className="hover:bg-[#f8f9fc] transition-colors">
+                  <tr key={v.id} className={`hover:bg-[#f8f9fc] transition-colors ${isArchived ? 'opacity-75' : ''}`}>
                     <td className="px-5 py-3 text-slate-400 text-xs">{(page - 1) * perPage + idx + 1}</td>
                     <td className="px-3 py-3">
                       <div className="font-semibold text-slate-800">
@@ -1024,22 +1077,56 @@ export default function ProductsPage() {
                       </button>
                       {isAdmin && (
                         <>
-                          <button
-                            type="button"
-                            onClick={() => openAdjust(v)}
-                            title="Adjust Stock (with Reason)"
-                            className="p-1.5 rounded-lg text-amber-600 hover:bg-amber-50 transition"
-                          >
-                            <SlidersHorizontal className="w-3.5 h-3.5" />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setEditing(v)}
-                            title="Edit Product Details"
-                            className="p-1.5 rounded-lg text-slate-500 hover:bg-slate-100 transition"
-                          >
-                            <Edit2 className="w-3.5 h-3.5" />
-                          </button>
+                          {!isArchived && (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => openAdjust(v)}
+                                title="Adjust Stock (with Reason)"
+                                className="p-1.5 rounded-lg text-amber-600 hover:bg-amber-50 transition"
+                              >
+                                <SlidersHorizontal className="w-3.5 h-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setEditing(v)}
+                                title="Edit Product Details"
+                                className="p-1.5 rounded-lg text-slate-500 hover:bg-slate-100 transition"
+                              >
+                                <Edit2 className="w-3.5 h-3.5" />
+                              </button>
+                            </>
+                          )}
+                          {canHardDelete && (
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteVariant(v)}
+                              title="Delete Product (0 history)"
+                              className="p-1.5 rounded-lg text-rose-500 hover:bg-rose-50 transition"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                          {canArchive && (
+                            <button
+                              type="button"
+                              onClick={() => handleToggleArchive(v, 0)}
+                              title="Archive Product (hide from dropdowns, keep history)"
+                              className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100 transition"
+                            >
+                              <Archive className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                          {isArchived && (
+                            <button
+                              type="button"
+                              onClick={() => handleToggleArchive(v, 1)}
+                              title="Restore Product to Active Catalog"
+                              className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-emerald-50 hover:bg-emerald-100 text-emerald-700 text-[11px] font-semibold transition"
+                            >
+                              <RotateCcw className="w-3 h-3" /> Restore
+                            </button>
+                          )}
                         </>
                       )}
                     </td>

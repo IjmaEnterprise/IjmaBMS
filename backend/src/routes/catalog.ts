@@ -180,6 +180,7 @@ catalog.patch('/discount-groups/:id', requireRole('admin'), async (c) => {
 catalog.get('/variants', async (c) => {
   const user = c.get('user');
   const hideCost = user.role === 'sales';
+  const includeArchived = c.req.query('include_archived') === '1';
 
   const { results } = await c.env.DB.prepare(
     `SELECT v.id, v.product_id, v.name_en as variant_en, v.name_bn as variant_bn,
@@ -198,13 +199,27 @@ catalog.get('/variants', async (c) => {
      JOIN main_categories mc ON mc.id = sc.main_category_id
      LEFT JOIN brands b ON b.id = p.brand_id
      LEFT JOIN discount_groups dg ON dg.id = p.discount_group_id
-     WHERE v.is_active = 1
+     ${includeArchived ? '' : 'WHERE v.is_active = 1'}
      ORDER BY p.id DESC, v.id ASC`
   ).all<Record<string, unknown>>();
 
-  const { results: batches } = await c.env.DB.prepare(
-    'SELECT variant_id, unit_cost, qty_remaining, batch_date FROM stock_batches WHERE qty_remaining > 0 ORDER BY id ASC'
-  ).all<{ variant_id: number; unit_cost: number; qty_remaining: number; batch_date: string }>();
+  const [{ results: batches }, { results: historyRows }] = await Promise.all([
+    c.env.DB.prepare(
+      'SELECT variant_id, unit_cost, qty_remaining, batch_date FROM stock_batches WHERE qty_remaining > 0 ORDER BY id ASC'
+    ).all<{ variant_id: number; unit_cost: number; qty_remaining: number; batch_date: string }>(),
+    includeArchived
+      ? c.env.DB.prepare(
+          `SELECT variant_id, COUNT(*) as cnt FROM (
+             SELECT variant_id FROM purchase_items
+             UNION ALL SELECT variant_id FROM sale_items
+             UNION ALL SELECT variant_id FROM returns
+             UNION ALL SELECT variant_id FROM daily_cash_counter
+             UNION ALL SELECT variant_id FROM stock_moves
+             UNION ALL SELECT variant_id FROM stock_batches
+           ) GROUP BY variant_id`
+        ).all<{ variant_id: number; cnt: number }>()
+      : Promise.resolve({ results: [] as Array<{ variant_id: number; cnt: number }> }),
+  ]);
 
   const batchMap = new Map<number, typeof batches>();
   for (const b of batches) {
@@ -213,9 +228,28 @@ catalog.get('/variants', async (c) => {
     batchMap.set(b.variant_id, arr);
   }
 
-  const items = hideCost
-    ? results.map((r) => ({ ...r, cost_wac: undefined, last_purchase_cost: undefined }))
-    : results.map((r) => ({ ...r, batches: batchMap.get(Number(r.id)) || [] }));
+  const historyMap = new Map<number, number>();
+  for (const h of historyRows) {
+    historyMap.set(Number(h.variant_id), Number(h.cnt || 0));
+  }
+
+  const items = results.map((r) => {
+    const vid = Number(r.id);
+    const histCount = includeArchived ? (historyMap.get(vid) || 0) : undefined;
+    if (hideCost) {
+      return {
+        ...r,
+        cost_wac: undefined,
+        last_purchase_cost: undefined,
+        ...(includeArchived ? { history_count: histCount, has_history: (histCount || 0) > 0 } : {}),
+      };
+    }
+    return {
+      ...r,
+      batches: batchMap.get(vid) || [],
+      ...(includeArchived ? { history_count: histCount, has_history: (histCount || 0) > 0 } : {}),
+    };
+  });
 
   return c.json({ items });
 });
@@ -443,6 +477,105 @@ catalog.post('/variants/:id/adjust', requireRole('admin'), async (c) => {
     .first<{ stock_qty: number }>();
 
   return c.json({ ok: true, move_id: Number(ins.meta.last_row_id), stock_qty: Number(updated?.stock_qty ?? 0) }, 201);
+});
+
+// Admin-only Safe Delete: ONLY allowed when variant has ZERO transaction / stock history
+catalog.delete('/variants/:id', requireRole('admin'), async (c) => {
+  const id = Number(c.req.param('id'));
+  const user = c.get('user');
+
+  const existing = await c.env.DB.prepare(
+    `SELECT v.id, v.product_id, v.name_en as variant_en, v.stock_qty, p.name_en as product_en
+     FROM variants v JOIN products p ON p.id = v.product_id WHERE v.id = ?`
+  )
+    .bind(id)
+    .first<{ id: number; product_id: number; variant_en: string; stock_qty: number; product_en: string }>();
+  if (!existing) return c.json({ error: 'Product not found' }, 404);
+
+  const [purC, saleC, retC, ctrC, moveC, batchC] = await Promise.all([
+    c.env.DB.prepare('SELECT COUNT(*) as c FROM purchase_items WHERE variant_id = ?').bind(id).first<{ c: number }>(),
+    c.env.DB.prepare('SELECT COUNT(*) as c FROM sale_items WHERE variant_id = ?').bind(id).first<{ c: number }>(),
+    c.env.DB.prepare('SELECT COUNT(*) as c FROM returns WHERE variant_id = ?').bind(id).first<{ c: number }>(),
+    c.env.DB.prepare('SELECT COUNT(*) as c FROM daily_cash_counter WHERE variant_id = ?').bind(id).first<{ c: number }>(),
+    c.env.DB.prepare('SELECT COUNT(*) as c FROM stock_moves WHERE variant_id = ?').bind(id).first<{ c: number }>(),
+    c.env.DB.prepare('SELECT COUNT(*) as c FROM stock_batches WHERE variant_id = ?').bind(id).first<{ c: number }>(),
+  ]);
+
+  const counts = {
+    purchases: Number(purC?.c || 0),
+    sales: Number(saleC?.c || 0),
+    returns: Number(retC?.c || 0),
+    cash_counter: Number(ctrC?.c || 0),
+    stock_moves: Number(moveC?.c || 0),
+    stock_batches: Number(batchC?.c || 0),
+  };
+  const totalRefs = Object.values(counts).reduce((a, b) => a + b, 0);
+
+  if (totalRefs > 0 || Math.abs(Number(existing.stock_qty || 0)) > 1e-4) {
+    const parts: string[] = [];
+    if (counts.purchases > 0) parts.push(`${counts.purchases} purchase${counts.purchases > 1 ? 's' : ''}`);
+    if (counts.sales > 0) parts.push(`${counts.sales} sale${counts.sales > 1 ? 's' : ''}`);
+    if (counts.returns > 0) parts.push(`${counts.returns} return${counts.returns > 1 ? 's' : ''}`);
+    if (counts.cash_counter > 0) parts.push(`${counts.cash_counter} cash-counter row${counts.cash_counter > 1 ? 's' : ''}`);
+    if (counts.stock_moves > 0) parts.push(`${counts.stock_moves} stock move${counts.stock_moves > 1 ? 's' : ''}`);
+    return c.json(
+      {
+        error: `Cannot delete "${existing.product_en}" — it has transaction history (${parts.join(', ') || 'non-zero stock'}). Archive it instead to hide safely while preserving memos.`,
+        counts,
+      },
+      400
+    );
+  }
+
+  await c.env.DB.prepare('DELETE FROM variants WHERE id = ?').bind(id).run();
+  const sibling = await c.env.DB.prepare('SELECT COUNT(*) as c FROM variants WHERE product_id = ?')
+    .bind(existing.product_id)
+    .first<{ c: number }>();
+  if (Number(sibling?.c || 0) === 0) {
+    await c.env.DB.prepare('DELETE FROM products WHERE id = ?').bind(existing.product_id).run();
+  }
+
+  await c.env.DB.prepare(
+    'INSERT INTO audit_log (user_id, action, table_name, row_id, details) VALUES (?, ?, ?, ?, ?)'
+  )
+    .bind(user.id, 'delete', 'variants', id, JSON.stringify(existing))
+    .run();
+
+  return c.json({ ok: true, deleted: true });
+});
+
+// Admin-only Archive / Restore (hides product from Sales/Purchase dropdowns without breaking historical memos)
+catalog.patch('/variants/:id/archive', requireRole('admin'), async (c) => {
+  const id = Number(c.req.param('id'));
+  const user = c.get('user');
+  const body = await c.req.json<{ is_active: number | boolean }>();
+  const nextActive = body.is_active ? 1 : 0;
+
+  const existing = await c.env.DB.prepare(
+    `SELECT v.id, v.stock_qty, v.unit, p.name_en as product_en
+     FROM variants v JOIN products p ON p.id = v.product_id WHERE v.id = ?`
+  )
+    .bind(id)
+    .first<{ id: number; stock_qty: number; unit: string; product_en: string }>();
+  if (!existing) return c.json({ error: 'Product not found' }, 404);
+
+  if (nextActive === 0 && Math.abs(Number(existing.stock_qty || 0)) > 1e-4) {
+    return c.json(
+      {
+        error: `Cannot archive "${existing.product_en}" while stock is non-zero (${existing.stock_qty} ${existing.unit}). Adjust stock to 0 first.`,
+      },
+      400
+    );
+  }
+
+  await c.env.DB.prepare('UPDATE variants SET is_active = ? WHERE id = ?').bind(nextActive, id).run();
+  await c.env.DB.prepare(
+    'INSERT INTO audit_log (user_id, action, table_name, row_id, details) VALUES (?, ?, ?, ?, ?)'
+  )
+    .bind(user.id, nextActive === 0 ? 'archive' : 'restore', 'variants', id, JSON.stringify({ product_en: existing.product_en, is_active: nextActive }))
+    .run();
+
+  return c.json({ ok: true, is_active: nextActive });
 });
 
 // Admin-only Reverse / Delete a mistaken manual stock adjustment (never touches real Purchase/Sale rows!)
