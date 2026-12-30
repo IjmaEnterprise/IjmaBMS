@@ -2,6 +2,7 @@ import { Hono } from 'hono';
 import { sign } from 'hono/jwt';
 import bcrypt from 'bcryptjs';
 import { authMiddleware } from '../middleware/auth';
+import { resolvePermissions, type Role } from '../lib/permissions';
 import type { AppVariables, Env, Lang } from '../types';
 
 const auth = new Hono<{ Bindings: Env; Variables: AppVariables }>();
@@ -39,7 +40,7 @@ auth.post('/login', async (c) => {
   }
 
   const user = await c.env.DB.prepare(
-    'SELECT id, name, username, password_hash, role, lang, is_active FROM users WHERE username = ?'
+    "SELECT id, name, username, password_hash, role, COALESCE(role_label, '') as role_label, lang, is_active, permissions FROM users WHERE username = ?"
   )
     .bind(body.username.trim().toLowerCase())
     .first<{
@@ -48,8 +49,10 @@ auth.post('/login', async (c) => {
       username: string;
       password_hash: string;
       role: 'admin' | 'sales' | 'accounts';
+      role_label: string;
       lang: Lang;
       is_active: number;
+      permissions: string | null;
     }>();
 
   if (!user || !user.is_active) {
@@ -61,11 +64,15 @@ auth.post('/login', async (c) => {
     return c.json({ error: 'Invalid credentials' }, 401);
   }
 
+  const effectiveRole: Role =
+    user.role_label === 'manager' && user.role !== 'admin' ? 'manager' : user.role;
+  const permissions = resolvePermissions(effectiveRole, user.permissions);
+
   const payload = {
     id: user.id,
     username: user.username,
     name: user.name,
-    role: user.role,
+    role: effectiveRole,
     lang: user.lang,
     exp: Math.floor(Date.now() / 1000) + 60 * 60 * 24 * 7, // 7 days
   };
@@ -77,22 +84,16 @@ auth.post('/login', async (c) => {
       id: user.id,
       username: user.username,
       name: user.name,
-      role: user.role,
+      role: effectiveRole,
       lang: user.lang,
+      permissions,
     },
   });
 });
 
 auth.get('/me', authMiddleware, async (c) => {
   const current = c.get('user');
-  const user = await c.env.DB.prepare(
-    'SELECT id, name, username, role, lang FROM users WHERE id = ? AND is_active = 1'
-  )
-    .bind(current.id)
-    .first();
-
-  if (!user) return c.json({ error: 'User not found' }, 404);
-  return c.json({ user });
+  return c.json({ user: current });
 });
 
 auth.patch('/lang', authMiddleware, async (c) => {

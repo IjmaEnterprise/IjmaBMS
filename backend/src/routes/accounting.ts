@@ -1,5 +1,6 @@
 import { Hono } from 'hono';
-import { authMiddleware, requireRole } from '../middleware/auth';
+import { authMiddleware, requireAnyPerm, requirePerm } from '../middleware/auth';
+import { hasPerm } from '../lib/permissions';
 import { postJournalEntry, reverseJournalEntry, toPaisa } from '../lib/journal';
 import { getGojPerCoil, parseReturnUnitTag, toDisplaySaleItem } from '../lib/units';
 import { computeForwardCashLedger } from '../lib/cashflow';
@@ -7,14 +8,14 @@ import { getCashBookData } from '../lib/cashBook';
 import type { AppVariables, Env } from '../types';
 
 const accounting = new Hono<{ Bindings: Env; Variables: AppVariables }>();
-accounting.use('*', authMiddleware, requireRole('admin', 'accounts'));
+accounting.use('*', authMiddleware, requireAnyPerm('page_reports', 'page_cash', 'page_capital'));
 
 accounting.get('/coa', async (c) => {
   const { results } = await c.env.DB.prepare('SELECT * FROM chart_of_accounts ORDER BY code ASC').all();
   return c.json({ accounts: results });
 });
 
-accounting.post('/coa', requireRole('admin', 'accounts'), async (c) => {
+accounting.post('/coa', requirePerm('page_reports'), async (c) => {
   const b = await c.req.json<{ code: string; name: string; type: string; normal_balance: string; parent_id?: number }>();
   if (!b.code || !b.name || !b.type || !b.normal_balance) {
     return c.json({ error: 'code, name, type, and normal_balance are required' }, 400);
@@ -27,7 +28,7 @@ accounting.post('/coa', requireRole('admin', 'accounts'), async (c) => {
   return c.json({ id: res.meta.last_row_id }, 201);
 });
 
-accounting.patch('/coa/:id', requireRole('admin', 'accounts'), async (c) => {
+accounting.patch('/coa/:id', requirePerm('page_reports'), async (c) => {
   const id = Number(c.req.param('id'));
   const b = await c.req.json<{ name?: string; is_active?: number }>();
   await c.env.DB.prepare(
@@ -69,7 +70,7 @@ accounting.get('/journals/:id', async (c) => {
   return c.json({ entry, lines });
 });
 
-accounting.post('/journals', requireRole('admin', 'accounts'), async (c) => {
+accounting.post('/journals', requirePerm('page_reports'), async (c) => {
   const user = c.get('user');
   const b = await c.req.json<{
     voucher_no?: string;
@@ -100,7 +101,7 @@ accounting.post('/journals', requireRole('admin', 'accounts'), async (c) => {
   }
 });
 
-accounting.post('/journals/:id/reverse', requireRole('admin', 'accounts'), async (c) => {
+accounting.post('/journals/:id/reverse', requirePerm('edit_delete_records'), async (c) => {
   const user = c.get('user');
   const id = Number(c.req.param('id'));
   const b = await c.req.json<{ reason?: string }>().catch(() => ({ reason: 'Manual reversal' }));
@@ -117,7 +118,7 @@ accounting.get('/periods', async (c) => {
   return c.json({ periods: results });
 });
 
-accounting.post('/periods/lock', requireRole('admin'), async (c) => {
+accounting.post('/periods/lock', requirePerm('tab_settings_controls'), async (c) => {
   const user = c.get('user');
   const { year_month, status } = await c.req.json<{ year_month: string; status: 'open' | 'locked' }>();
   if (!year_month) return c.json({ error: 'year_month required (YYYY-MM)' }, 400);
@@ -131,7 +132,7 @@ accounting.post('/periods/lock', requireRole('admin'), async (c) => {
   return c.json({ ok: true });
 });
 
-accounting.get('/audit-logs', requireRole('admin', 'accounts'), async (c) => {
+accounting.get('/audit-logs', requireAnyPerm('tab_settings_controls', 'page_reports'), async (c) => {
   const { results } = await c.env.DB.prepare('SELECT * FROM audit_logs ORDER BY id DESC LIMIT 200').all();
   return c.json({ logs: results });
 });
@@ -202,7 +203,7 @@ accounting.get('/opening-audit', async (c) => {
   });
 });
 
-accounting.post('/opening-lock', requireRole('admin'), async (c) => {
+accounting.post('/opening-lock', requirePerm('tab_settings_controls'), async (c) => {
   const user = c.get('user');
   const existing = await c.env.DB.prepare(
     "SELECT id FROM journal_entries WHERE voucher_type = 'opening' AND status = 'posted' LIMIT 1"

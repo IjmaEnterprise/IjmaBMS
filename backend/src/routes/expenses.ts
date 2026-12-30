@@ -1,6 +1,7 @@
 import { Hono } from 'hono';
 import type { AppVariables, Env } from '../types';
-import { authMiddleware, requireRole } from '../middleware/auth';
+import { authMiddleware, requireAnyPerm } from '../middleware/auth';
+import { isAccountAllowed } from '../lib/permissions';
 import { syncAccountBalances } from '../lib/cashflow';
 import { assertPeriodOpen } from '../lib/journal';
 import { logAudit } from '../lib/audit';
@@ -16,7 +17,7 @@ import {
 } from '../lib/liabilityFunds';
 
 const expenses = new Hono<{ Bindings: Env; Variables: AppVariables }>();
-expenses.use('*', authMiddleware, requireRole('admin', 'accounts'));
+expenses.use('*', authMiddleware, requireAnyPerm('page_expenses', 'page_capital', 'page_cash'));
 
 expenses.get('/categories', async (c) => {
   const { results } = await c.env.DB.prepare(
@@ -101,6 +102,9 @@ expenses.post('/', async (c) => {
     ? (body.accounting_type as string)
     : 'operating_expense';
   const accountId = Number(body.account_id || 1);
+  if (!isAccountAllowed(user, accountId)) {
+    return c.json({ error: 'Forbidden: you do not have access to the selected payment account' }, 403);
+  }
   const acc = await c.env.DB.prepare('SELECT id FROM accounts WHERE id = ?').bind(accountId).first();
   if (!acc) return c.json({ error: 'Invalid account' }, 400);
 
@@ -161,6 +165,9 @@ expenses.put('/:id', async (c) => {
     ? (body.accounting_type as string)
     : 'operating_expense';
   const accountId = Number(body.account_id || 1);
+  if (!isAccountAllowed(user, accountId)) {
+    return c.json({ error: 'Forbidden: you do not have access to the selected payment account' }, 403);
+  }
   const acc = await c.env.DB.prepare('SELECT id FROM accounts WHERE id = ?').bind(accountId).first();
   if (!acc) return c.json({ error: 'Invalid account' }, 400);
 

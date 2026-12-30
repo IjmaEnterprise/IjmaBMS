@@ -1,11 +1,12 @@
 import { Hono } from 'hono';
-import { authMiddleware, requireRole } from '../middleware/auth';
+import { authMiddleware, requireAnyPerm, requirePerm } from '../middleware/auth';
+import { hasPerm, isAccountAllowed } from '../lib/permissions';
 import { recalculateVariants } from '../lib/inventory';
 import { assertPeriodOpen } from '../lib/journal';
 import { logAudit } from '../lib/audit';
 import { syncAccountBalances } from '../lib/cashflow';
 import { triggerCustomerShareAutoSync } from '../lib/customerShare';
-import { getGojPerCoil, resolveLinePricing, toDisplaySaleItem } from '../lib/units';
+import { getGojPerCoil, getUnitFactor, resolveLinePricing, toDisplaySaleItem } from '../lib/units';
 import { computeAllPartyMemosLedger, getMemoLedgerSnapshot, getPreviousDueForMemo, recalculatePartyLedger } from '../lib/partyLedger';
 import {
   capAllocationsForMemo,
@@ -122,15 +123,14 @@ sales.get('/', async (c) => {
     };
   });
 
-  const items =
-    user.role === 'sales'
-      ? enriched.map((r) => ({ ...r, total_profit: undefined }))
-      : enriched;
+  const items = !hasPerm(user, 'view_profit')
+    ? enriched.map((r) => ({ ...r, total_profit: undefined }))
+    : enriched;
 
   return c.json({ items });
 });
 
-sales.post('/', requireRole('admin', 'sales', 'accounts'), async (c) => {
+sales.post('/', requirePerm('tab_sales_memo'), async (c) => {
   await Promise.all([ensureReferrerTables(c.env.DB), ensureSalesIdempotencyCol(c.env.DB)]);
   const user = c.get('user');
   const body = await c.req.json<{
@@ -215,17 +215,34 @@ sales.post('/', requireRole('admin', 'sales', 'accounts'), async (c) => {
     return c.json({ error: err instanceof Error ? err.message : 'Accounting period is locked' }, 400);
   }
 
+  const canEditPrice = hasPerm(user, 'edit_price_margin');
+  const canDiscount = hasPerm(user, 'manage_discount');
+  if (!canDiscount && lessCommission > 0.005) {
+    return c.json({ error: 'Forbidden: you do not have permission to apply bill-level discount / less' }, 403);
+  }
+  if (!canDiscount && body.items.some((it) => Number(it.discount_pct ?? 0) > 0.005)) {
+    return c.json({ error: 'Forbidden: you do not have permission to apply item discounts' }, 403);
+  }
+  const reqAccountId = paidAmount > 0 ? Number(body.account_id || 1) : null;
+  if (reqAccountId && !isAccountAllowed(user, reqAccountId)) {
+    return c.json({ error: 'Forbidden: you do not have access to the selected payment account' }, 403);
+  }
+
   const gojPerCoil = await getGojPerCoil(c.env.DB);
   const variantIds = Array.from(new Set(body.items.map((it) => Number(it.variant_id)).filter((n) => n > 0)));
   const unitByVariant = new Map<number, string>();
+  const priceByVariant = new Map<number, number>();
   if (variantIds.length > 0) {
     const placeholders = variantIds.map(() => '?').join(', ');
     const { results: vRows } = await c.env.DB.prepare(
-      `SELECT id, unit FROM variants WHERE id IN (${placeholders})`
+      `SELECT id, unit, sale_price FROM variants WHERE id IN (${placeholders})`
     )
       .bind(...variantIds)
-      .all<{ id: number; unit: string }>();
-    for (const v of vRows) unitByVariant.set(v.id, v.unit || 'Pcs');
+      .all<{ id: number; unit: string; sale_price: number }>();
+    for (const v of vRows) {
+      unitByVariant.set(v.id, v.unit || 'Pcs');
+      priceByVariant.set(v.id, Number(v.sale_price || 0));
+    }
   }
 
   let subtotal = 0;
@@ -242,8 +259,18 @@ sales.post('/', requireRole('admin', 'sales', 'accounts'), async (c) => {
 
   for (const item of body.items) {
     const baseUnit = unitByVariant.get(Number(item.variant_id)) || 'Pcs';
-    const priced = resolveLinePricing(item, baseUnit, gojPerCoil);
-    const discPct = Math.min(100, Math.max(0, Number(item.discount_pct ?? 0)));
+    const masterPrice = priceByVariant.get(Number(item.variant_id)) || 0;
+    const effectiveItem =
+      !canEditPrice && masterPrice > 0
+        ? {
+            ...item,
+            unit_price: masterPrice,
+            sell_price:
+              Math.round((masterPrice / getUnitFactor(item.sell_unit, baseUnit, gojPerCoil)) * 100) / 100,
+          }
+        : item;
+    const priced = resolveLinePricing(effectiveItem, baseUnit, gojPerCoil);
+    const discPct = canDiscount ? Math.min(100, Math.max(0, Number(item.discount_pct ?? 0))) : 0;
 
     subtotal += priced.gross;
     itemDiscount += priced.discount_amount;
@@ -502,7 +529,7 @@ sales.get('/drafts', async (c) => {
   return c.json({ items });
 });
 
-sales.post('/drafts', requireRole('admin', 'sales', 'accounts'), async (c) => {
+sales.post('/drafts', requirePerm('tab_sales_drafts'), async (c) => {
   await ensureDraftAndCounterTables(c.env.DB);
   await ensureReferrerTables(c.env.DB);
   const user = c.get('user');
@@ -567,7 +594,7 @@ sales.post('/drafts', requireRole('admin', 'sales', 'accounts'), async (c) => {
   return c.json({ id: Number(res.meta.last_row_id), draft_no: draftNo, ...totals }, 201);
 });
 
-sales.put('/drafts/:id', requireRole('admin', 'sales', 'accounts'), async (c) => {
+sales.put('/drafts/:id', requirePerm('tab_sales_drafts'), async (c) => {
   await ensureDraftAndCounterTables(c.env.DB);
   await ensureReferrerTables(c.env.DB);
   const id = Number(c.req.param('id'));
@@ -632,7 +659,7 @@ sales.put('/drafts/:id', requireRole('admin', 'sales', 'accounts'), async (c) =>
   return c.json({ id, draft_no: existing.draft_no, ...totals });
 });
 
-sales.delete('/drafts/:id', requireRole('admin', 'sales', 'accounts'), async (c) => {
+sales.delete('/drafts/:id', requirePerm('tab_sales_drafts'), async (c) => {
   await ensureDraftAndCounterTables(c.env.DB);
   const id = Number(c.req.param('id'));
   await c.env.DB.prepare('DELETE FROM sale_drafts WHERE id = ?').bind(id).run();
@@ -685,7 +712,7 @@ sales.get('/cash-counter', async (c) => {
   });
 });
 
-sales.post('/cash-counter', requireRole('admin', 'sales', 'accounts'), async (c) => {
+sales.post('/cash-counter', requirePerm('tab_sales_counter'), async (c) => {
   await ensureDraftAndCounterTables(c.env.DB);
   const user = c.get('user');
   const body = await c.req.json<{
@@ -709,20 +736,32 @@ sales.post('/cash-counter', requireRole('admin', 'sales', 'accounts'), async (c)
   }
 
   const variant = await c.env.DB.prepare(
-    `SELECT v.id, v.name_en as variant_en, COALESCE(v.unit, 'Pcs') as unit, p.name_en as product_en
+    `SELECT v.id, v.name_en as variant_en, COALESCE(v.unit, 'Pcs') as unit, COALESCE(v.sale_price, 0) as sale_price, p.name_en as product_en
      FROM variants v
      JOIN products p ON p.id = v.product_id
      WHERE v.id = ?`
   )
     .bind(variantId)
-    .first<{ id: number; variant_en: string; unit: string; product_en: string }>();
+    .first<{ id: number; variant_en: string; unit: string; sale_price: number; product_en: string }>();
 
   if (!variant) return c.json({ error: 'Product not found' }, 404);
+  if (!isAccountAllowed(user, Number(body.account_id || 1))) {
+    return c.json({ error: 'Forbidden: you do not have access to the selected payment account' }, 403);
+  }
+  const canEditPrice = hasPerm(user, 'edit_price_margin');
+  const canDiscount = hasPerm(user, 'manage_discount');
+  if (!canDiscount && discPct > 0.005) {
+    return c.json({ error: 'Forbidden: you do not have permission to apply discounts' }, 403);
+  }
 
   const date = (body.date || new Date().toISOString().slice(0, 10)).slice(0, 10);
   const gojPerCoil = await getGojPerCoil(c.env.DB);
+  const effectiveSellPrice =
+    !canEditPrice && variant.sale_price > 0
+      ? Math.round((variant.sale_price / getUnitFactor(body.sell_unit, variant.unit, gojPerCoil)) * 100) / 100
+      : sellPrice;
   const priced = resolveLinePricing(
-    { qty: sellQty, unit_price: sellPrice, sell_qty: sellQty, sell_price: sellPrice, sell_unit: body.sell_unit, discount_pct: discPct },
+    { qty: sellQty, unit_price: effectiveSellPrice, sell_qty: sellQty, sell_price: effectiveSellPrice, sell_unit: body.sell_unit, discount_pct: canDiscount ? discPct : 0 },
     variant.unit,
     gojPerCoil
   );
@@ -769,7 +808,7 @@ sales.post('/cash-counter', requireRole('admin', 'sales', 'accounts'), async (c)
   return c.json({ id: Number(res.meta.last_row_id), line_total: priced.line_total }, 201);
 });
 
-sales.delete('/cash-counter/:id', requireRole('admin', 'sales', 'accounts'), async (c) => {
+sales.delete('/cash-counter/:id', requirePerm('tab_sales_counter'), async (c) => {
   await ensureDraftAndCounterTables(c.env.DB);
   const id = Number(c.req.param('id'));
   const res = await c.env.DB.prepare("DELETE FROM daily_cash_counter WHERE id = ? AND status = 'open'").bind(id).run();
@@ -779,7 +818,7 @@ sales.delete('/cash-counter/:id', requireRole('admin', 'sales', 'accounts'), asy
   return c.json({ ok: true });
 });
 
-sales.post('/cash-counter/close', requireRole('admin', 'sales', 'accounts'), async (c) => {
+sales.post('/cash-counter/close', requirePerm('tab_sales_counter'), async (c) => {
   await ensureDraftAndCounterTables(c.env.DB);
   const user = c.get('user');
   const body = await c.req.json<{
@@ -981,7 +1020,8 @@ sales.post('/cash-counter/close', requireRole('admin', 'sales', 'accounts'), asy
 
 sales.get('/:id', async (c) => {
   const user = c.get('user');
-  const hideCost = user.role === 'sales';
+  const hideCost = !hasPerm(user, 'view_cost');
+  const hideProfit = !hasPerm(user, 'view_profit');
   const id = Number(c.req.param('id'));
   const sale = await c.env.DB.prepare('SELECT * FROM sales WHERE id = ?').bind(id).first<Record<string, unknown>>();
   if (!sale) return c.json({ error: 'Not found' }, 404);
@@ -1020,7 +1060,8 @@ sales.get('/:id', async (c) => {
     );
     return {
       ...it,
-      ...(hideCost ? { cost_snapshot: undefined, line_profit: undefined } : {}),
+      ...(hideCost ? { cost_snapshot: undefined } : {}),
+      ...(hideProfit ? { line_profit: undefined } : {}),
       sell_unit: disp.display_unit,
       display_qty: disp.display_qty,
       display_unit: disp.display_unit,
@@ -1036,14 +1077,14 @@ sales.get('/:id', async (c) => {
   sale.total_paid = alloc.total_paid;
   sale.bill_due = alloc.bill_due;
   sale.payment_status = alloc.payment_status;
-  if (hideCost) {
+  if (hideProfit) {
     sale.total_profit = undefined;
   }
 
   return c.json({ sale, items, linked_payments: linkedPayments, goj_per_coil: gojPerCoil });
 });
 
-sales.put('/:id', requireRole('admin', 'sales', 'accounts'), async (c) => {
+sales.put('/:id', requireAnyPerm('edit_delete_records'), async (c) => {
   await ensureReferrerTables(c.env.DB);
   const id = Number(c.req.param('id'));
   const user = c.get('user');
@@ -1340,14 +1381,14 @@ sales.put('/:id', requireRole('admin', 'sales', 'accounts'), async (c) => {
     closing_balance: closingBalance,
     recalc: {
       affected_sales_count: recalc.affected_sales_count,
-      profit_delta: user.role === 'sales' ? undefined : recalc.profit_delta,
+      profit_delta: !hasPerm(user, 'view_profit') ? undefined : recalc.profit_delta,
     },
     party_recalc: partyRecalc,
   });
 });
 
-// Admin-only Safe Cancel / Delete Sale Memo (restores FIFO stock, cascades Customer Khata, syncs Cash Book, logs audit)
-sales.delete('/:id', requireRole('admin'), async (c) => {
+// Safe Cancel / Delete Sale Memo (requires edit_delete_records)
+sales.delete('/:id', requirePerm('edit_delete_records'), async (c) => {
   const id = Number(c.req.param('id'));
   const user = c.get('user');
   let reason = '';

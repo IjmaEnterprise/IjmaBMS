@@ -1,5 +1,6 @@
 import { Hono } from 'hono';
-import { authMiddleware, requireRole } from '../middleware/auth';
+import { authMiddleware, requirePerm } from '../middleware/auth';
+import { hasPerm, isAccountAllowed } from '../lib/permissions';
 import { recalculateVariants } from '../lib/inventory';
 import { assertPeriodOpen } from '../lib/journal';
 import { assertPurchaseReductionSafe, StockShortageError } from '../lib/stockGuard';
@@ -44,7 +45,7 @@ async function ensurePurchaseItemSplitCols(db: D1Database) {
   }
 }
 
-purchases.get('/', requireRole('admin', 'accounts'), async (c) => {
+purchases.get('/', requirePerm('page_purchases'), async (c) => {
   const { results } = await c.env.DB.prepare(
     `SELECT p.*, s.name as supplier_display_name
      FROM purchases p
@@ -90,7 +91,7 @@ purchases.get('/', requireRole('admin', 'accounts'), async (c) => {
   return c.json({ items });
 });
 
-purchases.get('/:id', requireRole('admin', 'accounts'), async (c) => {
+purchases.get('/:id', requirePerm('page_purchases'), async (c) => {
   const id = Number(c.req.param('id'));
   const purchase = await c.env.DB.prepare(
     `SELECT p.*, s.name as supplier_display_name
@@ -140,7 +141,7 @@ purchases.get('/:id', requireRole('admin', 'accounts'), async (c) => {
   return c.json({ purchase, items, linked_payments: linkedPayments });
 });
 
-purchases.post('/', requireRole('admin', 'accounts'), async (c) => {
+purchases.post('/', requirePerm('page_purchases'), async (c) => {
   await ensurePurchaseItemSplitCols(c.env.DB);
   const user = c.get('user');
   const body = await c.req.json<{
@@ -264,6 +265,9 @@ purchases.post('/', requireRole('admin', 'accounts'), async (c) => {
   }
   const date = body.date || new Date().toISOString().slice(0, 10);
   const payAccountId = paidAmount > 0 ? Number(body.account_id || 1) : (body.account_id ? Number(body.account_id) : null);
+  if (paidAmount > 0 && !isAccountAllowed(user, payAccountId)) {
+    return c.json({ error: 'Forbidden: you do not have access to the selected payment account' }, 403);
+  }
 
   let resolvedSupplierName = (body.supplier_name ?? '').trim();
   if (body.supplier_id && !resolvedSupplierName) {
@@ -341,8 +345,8 @@ purchases.post('/', requireRole('admin', 'accounts'), async (c) => {
       )
       .run();
 
-    if (line.selling_price > 0) {
-      // Only update master selling price if explicitly edited OR product currently has no selling price (<= 0)
+    if (line.selling_price > 0 && hasPerm(user, 'edit_price_margin')) {
+      // Only update master selling price if user has edit_price_margin AND explicitly edited OR product currently has no selling price (<= 0)
       if (line.update_sale_price) {
         await c.env.DB.prepare('UPDATE variants SET sale_price = ? WHERE id = ?')
           .bind(line.selling_price, line.variant_id)
@@ -431,7 +435,7 @@ purchases.post('/', requireRole('admin', 'accounts'), async (c) => {
 });
 
 // Atomic Edit / Replace Purchase Memo (Chronological FIFO Cost Replay + Period Lock)
-purchases.put('/:id', requireRole('admin', 'accounts'), async (c) => {
+purchases.put('/:id', requirePerm('edit_delete_records'), async (c) => {
   try {
   const id = Number(c.req.param('id'));
   const user = c.get('user');
@@ -605,6 +609,9 @@ purchases.put('/:id', requireRole('admin', 'accounts'), async (c) => {
   const dueAmount = Number((finalPayable - paidAmount).toFixed(2));
   const memoNo = (body.memo_no || old.memo_no).trim();
   const payAccountId = paidAmount > 0 ? Number(body.account_id || 1) : (body.account_id ? Number(body.account_id) : null);
+  if (paidAmount > 0 && !isAccountAllowed(user, payAccountId)) {
+    return c.json({ error: 'Forbidden: you do not have access to the selected payment account' }, 403);
+  }
 
   let resolvedSupplierName = (body.supplier_name ?? '').trim();
   if (body.supplier_id && !resolvedSupplierName) {
@@ -740,7 +747,7 @@ purchases.put('/:id', requireRole('admin', 'accounts'), async (c) => {
 });
 
 // Admin-only Safe Cancel / Delete Purchase Memo (blocks if items were already sold or linked Khata payments exist!)
-purchases.delete('/:id', requireRole('admin'), async (c) => {
+purchases.delete('/:id', requirePerm('edit_delete_records'), async (c) => {
   const id = Number(c.req.param('id'));
   const user = c.get('user');
   let reason = '';

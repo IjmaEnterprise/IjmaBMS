@@ -1,6 +1,7 @@
 import { Hono } from 'hono';
 import type { AppVariables, Env } from '../types';
-import { authMiddleware, requireRole } from '../middleware/auth';
+import { authMiddleware, requirePerm } from '../middleware/auth';
+import { hasPerm, isAccountAllowed } from '../lib/permissions';
 import { recalculateVariants } from '../lib/inventory';
 import { assertPeriodOpen } from '../lib/journal';
 import { getGojPerCoil, parseReturnUnitTag, resolveLinePricing, toDisplaySaleItem } from '../lib/units';
@@ -44,8 +45,8 @@ returns.get('/', async (c) => {
   const user = c.get('user');
   const gojPerCoil = await getGojPerCoil(c.env.DB);
 
-  // Sales staff should only see Sales Returns (not supplier purchase costs/returns)
-  const whereClause = user.role === 'sales' ? "WHERE r.return_type = 'sale_return'" : '';
+  // Only users with Purchases access can see supplier purchase returns
+  const whereClause = !hasPerm(user, 'page_purchases') ? "WHERE r.return_type = 'sale_return'" : '';
 
   const { results } = await c.env.DB.prepare(
     `SELECT r.*,
@@ -84,7 +85,7 @@ returns.get('/memo-returned', async (c) => {
   await ensureReturnsHardeningCols(c.env.DB);
   const user = c.get('user');
   const returnType = c.req.query('return_type') === 'purchase_return' ? 'purchase_return' : 'sale_return';
-  if (returnType === 'purchase_return' && user.role === 'sales') {
+  if (returnType === 'purchase_return' && !hasPerm(user, 'page_purchases')) {
     return c.json({ error: 'Forbidden' }, 403);
   }
   const memoId = Number(c.req.query('memo_id') || 0);
@@ -130,9 +131,11 @@ returns.post('/', async (c) => {
 
   const returnType = body.return_type === 'purchase_return' ? 'purchase_return' : 'sale_return';
 
-  // Role security: sales staff cannot create supplier purchase returns
-  if (returnType === 'purchase_return' && !['admin', 'accounts'].includes(user.role)) {
-    return c.json({ error: 'Only Admin or Accounts can record Purchase Returns' }, 403);
+  if (returnType === 'purchase_return' && !hasPerm(user, 'page_purchases')) {
+    return c.json({ error: 'Forbidden: you do not have permission to record Purchase Returns' }, 403);
+  }
+  if (body.refund_method === 'cash_refund' && !isAccountAllowed(user, Number(body.account_id || 1))) {
+    return c.json({ error: 'Forbidden: you do not have access to the selected payment account' }, 403);
   }
 
   // Idempotency guard: safe retry on network drop
@@ -389,7 +392,7 @@ returns.post('/', async (c) => {
 });
 
 // Admin-only Safe Cancel / Reverse Return
-returns.delete('/:id', requireRole('admin'), async (c) => {
+returns.delete('/:id', requirePerm('edit_delete_records'), async (c) => {
   await ensureReturnsHardeningCols(c.env.DB);
   const id = Number(c.req.param('id'));
   const user = c.get('user');

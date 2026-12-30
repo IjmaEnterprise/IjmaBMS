@@ -20,6 +20,8 @@ import {
   FileSpreadsheet,
 } from 'lucide-react';
 import { api } from '../api';
+import { useAuth } from '../AuthContext';
+import type { BoolPermKey } from '../lib/permissions';
 import ProductSearchSelect from '../components/ProductSearchSelect';
 import MonthlyStatementPanel from '../components/MonthlyStatementPanel';
 import { formatStockQty, isCoilUnit } from '../lib/units';
@@ -63,12 +65,24 @@ function formatPeriodLabel(period: string): string {
 }
 
 export default function ReportsPage() {
+  const { can } = useAuth();
   const outletCtx = useOutletContext<{ privacyMode?: boolean } | null>();
   const privacyMode = Boolean(outletCtx?.privacyMode);
   const m = (n: number) => (privacyMode ? '৳ •••' : `৳ ${fmt(n)}`);
   const mSigned = (n: number) => (privacyMode ? '৳ •••' : n < 0 ? `−৳ ${fmt(Math.abs(n))}` : `৳ ${fmt(n)}`);
 
-  const [tab, setTab] = useState<'monthly_statement' | 'performance' | 'analytics' | 'product_ledger' | 'opening'>('monthly_statement');
+  const allReportTabs: Array<{ id: 'monthly_statement' | 'performance' | 'analytics' | 'product_ledger' | 'opening'; perm: BoolPermKey; label: string; icon: typeof FileSpreadsheet }> = [
+    { id: 'monthly_statement', perm: 'tab_reports_monthly', label: 'Monthly Statement', icon: FileSpreadsheet },
+    { id: 'performance', perm: 'tab_reports_growth', label: 'Profit & Growth', icon: TrendingUp },
+    { id: 'analytics', perm: 'tab_reports_analytics', label: 'Sales Analytics', icon: BarChart3 },
+    { id: 'product_ledger', perm: 'tab_reports_ledger', label: 'Product History', icon: Package },
+    { id: 'opening', perm: 'tab_reports_opening', label: 'Opening Check', icon: ShieldCheck },
+  ];
+  const reportTabs = allReportTabs.filter((t) => can(t.perm));
+
+  const [tab, setTab] = useState<'monthly_statement' | 'performance' | 'analytics' | 'product_ledger' | 'opening'>(
+    reportTabs[0]?.id ?? 'monthly_statement'
+  );
   const [variants, setVariants] = useState<
     Array<{ id: number; product_en: string; variant_en: string; unit: string; stock_qty: number; reorder_qty?: number }>
   >([]);
@@ -507,13 +521,7 @@ export default function ReportsPage() {
 
       {/* Friendly Plain-English Pill Tabs */}
       <div className="inline-flex flex-wrap rounded-xl bg-white border border-[#eceef5] p-1 print:hidden">
-        {[
-          { id: 'monthly_statement', label: 'Monthly Statement', icon: FileSpreadsheet },
-          { id: 'performance', label: 'Profit & Growth', icon: TrendingUp },
-          { id: 'analytics', label: 'Sales Analytics', icon: BarChart3 },
-          { id: 'product_ledger', label: 'Product History', icon: Package },
-          { id: 'opening', label: 'Opening Check', icon: ShieldCheck },
-        ].map((t) => {
+        {reportTabs.map((t) => {
           const Icon = t.icon;
           return (
             <button

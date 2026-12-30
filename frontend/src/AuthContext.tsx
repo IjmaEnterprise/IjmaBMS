@@ -1,24 +1,40 @@
 import React, { createContext, useContext, useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { api, clearToken, getToken, setToken } from './api';
+import {
+  hasPerm,
+  ROLE_PRESETS,
+  type BoolPermKey,
+  type Role,
+  type UserPermissions,
+} from './lib/permissions';
 
 export interface User {
   id: number;
   name: string;
   username: string;
-  role: 'admin' | 'sales' | 'accounts';
+  role: Role;
   lang: 'en' | 'bn';
+  permissions: UserPermissions;
 }
 
 interface AuthContextValue {
   user: User | null;
   loading: boolean;
+  can: (perm: BoolPermKey) => boolean;
   login: (username: string, password: string) => Promise<void>;
   logout: () => void;
   toggleLang: () => Promise<void>;
 }
 
 const AuthContext = createContext<AuthContextValue | null>(null);
+
+function normalizeUser(raw: User): User {
+  return {
+    ...raw,
+    permissions: raw.permissions || ROLE_PRESETS[raw.role] || ROLE_PRESETS.sales,
+  };
+}
 
 export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [user, setUser] = useState<User | null>(null);
@@ -34,9 +50,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
     api<{ user: User }>('/api/auth/me')
       .then((res) => {
-        setUser(res.user);
-        i18n.changeLanguage(res.user.lang);
-        localStorage.setItem('bms_lang', res.user.lang);
+        const u = normalizeUser(res.user);
+        setUser(u);
+        i18n.changeLanguage(u.lang);
+        localStorage.setItem('bms_lang', u.lang);
       })
       .catch(() => {
         clearToken();
@@ -49,10 +66,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       method: 'POST',
       body: JSON.stringify({ username, password }),
     });
+    const u = normalizeUser(res.user);
     setToken(res.token);
-    setUser(res.user);
-    i18n.changeLanguage(res.user.lang);
-    localStorage.setItem('bms_lang', res.user.lang);
+    setUser(u);
+    i18n.changeLanguage(u.lang);
+    localStorage.setItem('bms_lang', u.lang);
   };
 
   const logout = () => {
@@ -73,8 +91,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     }
   };
 
+  const can = (perm: BoolPermKey) => hasPerm(user, perm);
+
   return (
-    <AuthContext.Provider value={{ user, loading, login, logout, toggleLang }}>
+    <AuthContext.Provider value={{ user, loading, can, login, logout, toggleLang }}>
       {children}
     </AuthContext.Provider>
   );

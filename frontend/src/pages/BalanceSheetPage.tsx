@@ -24,6 +24,7 @@ import {
   Share2,
 } from 'lucide-react';
 import { api } from '../api';
+import { useAuth } from '../AuthContext';
 import UniversalShareModal, { type ShareTarget } from '../components/UniversalShareModal';
 
 interface CashBreakdown {
@@ -217,10 +218,15 @@ const PRESET_SOURCES = [
 ];
 
 export default function BalanceSheetPage() {
+  const { can } = useAuth();
   const outletCtx = useOutletContext<{ privacyMode?: boolean } | null>();
   const privacyMode = Boolean(outletCtx?.privacyMode);
 
-  const [activeTab, setActiveTab] = useState<'balance' | 'capital' | 'funds'>('balance');
+  const canTabBalance = can('tab_capital_balance');
+  const canTabCapital = can('tab_capital_sources');
+  const canTabFunds = can('tab_capital_funds');
+  const firstCapTab: 'balance' | 'capital' | 'funds' = canTabBalance ? 'balance' : canTabCapital ? 'capital' : 'funds';
+  const [activeTab, setActiveTab] = useState<'balance' | 'capital' | 'funds'>(firstCapTab);
   const [loading, setLoading] = useState(true);
   const [capItems, setCapItems] = useState<CapitalRow[]>([]);
   const [capTotal, setCapTotal] = useState(0);
@@ -630,44 +636,50 @@ export default function BalanceSheetPage() {
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <div className="inline-flex flex-wrap rounded-xl border border-[#eceef5] bg-white p-1 gap-0.5">
-            <button
-              type="button"
-              onClick={() => setActiveTab('balance')}
-              className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
-                activeTab === 'balance' ? 'bg-indigo-500 text-white shadow-xs' : 'text-slate-500 hover:text-slate-900'
-              }`}
-            >
-              Balance Sheet
-            </button>
-            <button
-              type="button"
-              onClick={() => setActiveTab('capital')}
-              className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
-                activeTab === 'capital' ? 'bg-indigo-500 text-white shadow-xs' : 'text-slate-500 hover:text-slate-900'
-              }`}
-            >
-              <Landmark className="w-3.5 h-3.5" />
-              <span>Capital &amp; Suppliers</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => setActiveTab('funds')}
-              className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
-                activeTab === 'funds' ? 'bg-indigo-500 text-white shadow-xs' : 'text-slate-500 hover:text-slate-900'
-              }`}
-            >
-              <Wallet className={`w-3.5 h-3.5 ${activeTab === 'funds' ? 'text-white' : 'text-amber-500'}`} />
-              <span>Member Deposits</span>
-              {fundsData.summary.total_liability > 0 && (
-                <span
-                  className={`px-1.5 py-0.2 rounded-full text-[10px] font-bold tabular-nums ${
-                    activeTab === 'funds' ? 'bg-indigo-400 text-white' : 'bg-amber-50 text-amber-700'
-                  }`}
-                >
-                  {privacyMode ? '•••' : `৳${Math.round(fundsData.summary.total_liability).toLocaleString()}`}
-                </span>
-              )}
-            </button>
+            {canTabBalance && (
+              <button
+                type="button"
+                onClick={() => setActiveTab('balance')}
+                className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
+                  activeTab === 'balance' ? 'bg-indigo-500 text-white shadow-xs' : 'text-slate-500 hover:text-slate-900'
+                }`}
+              >
+                Balance Sheet
+              </button>
+            )}
+            {canTabCapital && (
+              <button
+                type="button"
+                onClick={() => setActiveTab('capital')}
+                className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
+                  activeTab === 'capital' ? 'bg-indigo-500 text-white shadow-xs' : 'text-slate-500 hover:text-slate-900'
+                }`}
+              >
+                <Landmark className="w-3.5 h-3.5" />
+                <span>Capital &amp; Suppliers</span>
+              </button>
+            )}
+            {canTabFunds && (
+              <button
+                type="button"
+                onClick={() => setActiveTab('funds')}
+                className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
+                  activeTab === 'funds' ? 'bg-indigo-500 text-white shadow-xs' : 'text-slate-500 hover:text-slate-900'
+                }`}
+              >
+                <Wallet className={`w-3.5 h-3.5 ${activeTab === 'funds' ? 'text-white' : 'text-amber-500'}`} />
+                <span>Member Deposits</span>
+                {fundsData.summary.total_liability > 0 && (
+                  <span
+                    className={`px-1.5 py-0.2 rounded-full text-[10px] font-bold tabular-nums ${
+                      activeTab === 'funds' ? 'bg-indigo-400 text-white' : 'bg-amber-50 text-amber-700'
+                    }`}
+                  >
+                    {privacyMode ? '•••' : `৳${Math.round(fundsData.summary.total_liability).toLocaleString()}`}
+                  </span>
+                )}
+              </button>
+            )}
           </div>
           <button
             type="button"

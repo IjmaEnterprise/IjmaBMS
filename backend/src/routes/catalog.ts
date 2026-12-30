@@ -1,5 +1,6 @@
 import { Hono } from 'hono';
-import { authMiddleware, requireRole } from '../middleware/auth';
+import { authMiddleware, requireAnyPerm, requirePerm } from '../middleware/auth';
+import { hasPerm } from '../lib/permissions';
 import { recalculateVariants } from '../lib/inventory';
 import { assertPeriodOpen } from '../lib/journal';
 import { assertStockAvailable, StockShortageError } from '../lib/stockGuard';
@@ -30,7 +31,7 @@ catalog.get('/main-categories', async (c) => {
   return c.json({ items: results });
 });
 
-catalog.post('/main-categories', requireRole('admin'), async (c) => {
+catalog.post('/main-categories', requireAnyPerm('page_products', 'tab_settings_catalog'), async (c) => {
   const { name_en, name_bn } = await c.req.json<{ name_en: string; name_bn?: string }>();
   if (!name_en) return c.json({ error: 'name_en required' }, 400);
   const res = await c.env.DB.prepare('INSERT INTO main_categories (name_en, name_bn) VALUES (?, ?)')
@@ -39,7 +40,7 @@ catalog.post('/main-categories', requireRole('admin'), async (c) => {
   return c.json({ id: res.meta.last_row_id }, 201);
 });
 
-catalog.patch('/main-categories/:id', requireRole('admin'), async (c) => {
+catalog.patch('/main-categories/:id', requireAnyPerm('page_products', 'tab_settings_catalog'), async (c) => {
   const id = Number(c.req.param('id'));
   const b = await c.req.json<{ name_en?: string; name_bn?: string }>();
   await c.env.DB.prepare('UPDATE main_categories SET name_en = COALESCE(?, name_en), name_bn = COALESCE(?, name_bn) WHERE id = ?')
@@ -59,7 +60,7 @@ catalog.get('/sub-categories', async (c) => {
   return c.json({ items: results });
 });
 
-catalog.post('/sub-categories', requireRole('admin'), async (c) => {
+catalog.post('/sub-categories', requireAnyPerm('page_products', 'tab_settings_catalog'), async (c) => {
   const { main_category_id, name_en, name_bn } = await c.req.json<{
     main_category_id: number;
     name_en: string;
@@ -74,7 +75,7 @@ catalog.post('/sub-categories', requireRole('admin'), async (c) => {
   return c.json({ id: res.meta.last_row_id }, 201);
 });
 
-catalog.patch('/sub-categories/:id', requireRole('admin'), async (c) => {
+catalog.patch('/sub-categories/:id', requireAnyPerm('page_products', 'tab_settings_catalog'), async (c) => {
   const id = Number(c.req.param('id'));
   const b = await c.req.json<{ name_en?: string; name_bn?: string; main_category_id?: number }>();
   await c.env.DB.prepare(
@@ -91,7 +92,7 @@ catalog.get('/brands', async (c) => {
   return c.json({ items: results });
 });
 
-catalog.post('/brands', requireRole('admin'), async (c) => {
+catalog.post('/brands', requireAnyPerm('page_products', 'tab_settings_catalog', 'page_purchases'), async (c) => {
   const { name_en, name_bn, note } = await c.req.json<{
     name_en: string;
     name_bn?: string;
@@ -104,7 +105,7 @@ catalog.post('/brands', requireRole('admin'), async (c) => {
   return c.json({ id: res.meta.last_row_id }, 201);
 });
 
-catalog.patch('/brands/:id', requireRole('admin'), async (c) => {
+catalog.patch('/brands/:id', requireAnyPerm('page_products', 'tab_settings_catalog'), async (c) => {
   const id = Number(c.req.param('id'));
   const { name_en, name_bn, note } = await c.req.json<{
     name_en?: string;
@@ -123,7 +124,7 @@ catalog.patch('/brands/:id', requireRole('admin'), async (c) => {
   return c.json({ ok: true });
 });
 
-catalog.delete('/brands/:id', requireRole('admin'), async (c) => {
+catalog.delete('/brands/:id', requireAnyPerm('tab_settings_catalog', 'edit_delete_records'), async (c) => {
   const id = Number(c.req.param('id'));
   await c.env.DB.prepare('UPDATE products SET brand_id = NULL WHERE brand_id = ?').bind(id).run();
   await c.env.DB.prepare('DELETE FROM brands WHERE id = ?').bind(id).run();
@@ -136,7 +137,7 @@ catalog.get('/discount-groups', async (c) => {
   return c.json({ items: results });
 });
 
-catalog.post('/discount-groups', requireRole('admin'), async (c) => {
+catalog.post('/discount-groups', requireAnyPerm('tab_settings_catalog', 'page_purchases'), async (c) => {
   const { name, percent, spec1_pct, spec2_pct } = await c.req.json<{
     name: string;
     percent: number;
@@ -152,7 +153,7 @@ catalog.post('/discount-groups', requireRole('admin'), async (c) => {
   return c.json({ id: res.meta.last_row_id }, 201);
 });
 
-catalog.patch('/discount-groups/:id', requireRole('admin'), async (c) => {
+catalog.patch('/discount-groups/:id', requireAnyPerm('tab_settings_catalog', 'page_purchases'), async (c) => {
   const id = Number(c.req.param('id'));
   const user = c.get('user');
   const { name, percent, spec1_pct, spec2_pct, is_active } = await c.req.json<{
@@ -196,7 +197,7 @@ catalog.patch('/discount-groups/:id', requireRole('admin'), async (c) => {
 // --- Products & Variants ---
 catalog.get('/variants', async (c) => {
   const user = c.get('user');
-  const hideCost = user.role === 'sales';
+  const hideCost = !hasPerm(user, 'view_cost');
   const includeArchived = c.req.query('include_archived') === '1';
 
   const { results } = await c.env.DB.prepare(
@@ -324,7 +325,7 @@ catalog.get('/variants', async (c) => {
   return c.json({ items });
 });
 
-catalog.post('/products', requireRole('admin'), async (c) => {
+catalog.post('/products', requireAnyPerm('page_products', 'page_purchases'), async (c) => {
   const body = await c.req.json<{
     sub_category_id: number;
     brand_id?: number | null;
@@ -398,7 +399,7 @@ catalog.post('/products', requireRole('admin'), async (c) => {
 });
 
 // Safe edit variant (corrects mistakes in name, sku, cost, sale_price, reorder_qty, or stock_qty with audit + stock_move)
-catalog.patch('/variants/:id', requireRole('admin'), async (c) => {
+catalog.patch('/variants/:id', requireAnyPerm('page_products', 'edit_price_margin'), async (c) => {
   const id = Number(c.req.param('id'));
   const user = c.get('user');
   const body = await c.req.json<{
@@ -470,6 +471,14 @@ catalog.patch('/variants/:id', requireRole('admin'), async (c) => {
     return c.json({ error: 'Sale price cannot be negative' }, 400);
   }
 
+  const canEditPrice = hasPerm(user, 'edit_price_margin');
+  if (!canEditPrice && body.sale_price !== undefined && Math.abs(Number(body.sale_price) - Number(existing.sale_price || 0)) >= 0.005) {
+    return c.json({ error: 'Forbidden: you do not have permission to edit Selling Price or Margin' }, 403);
+  }
+  if (!canEditPrice && body.cost_wac !== undefined && Math.abs(Number(body.cost_wac) - Number(existing.cost_wac || 0)) >= 0.005) {
+    return c.json({ error: 'Forbidden: you do not have permission to edit Cost Price' }, 403);
+  }
+
   await c.env.DB.prepare(
     `UPDATE variants
      SET name_en = COALESCE(?, name_en),
@@ -527,8 +536,8 @@ catalog.patch('/variants/:id', requireRole('admin'), async (c) => {
   return c.json({ ok: true, cost_locked: costLocked });
 });
 
-// Fast 1-click Admin Sale Price Update (with audit log price-change trail)
-catalog.patch('/variants/:id/price', requireRole('admin'), async (c) => {
+// Fast 1-click Sale Price Update (requires edit_price_margin permission + audit trail)
+catalog.patch('/variants/:id/price', requirePerm('edit_price_margin'), async (c) => {
   const id = Number(c.req.param('id'));
   const user = c.get('user');
   const body = await c.req.json<{ sale_price: number }>();
@@ -568,7 +577,7 @@ catalog.patch('/variants/:id/price', requireRole('admin'), async (c) => {
 });
 
 // Dedicated Admin Stock Adjustment Voucher (mandatory reason + Period Lock + audit trail + FIFO replay)
-catalog.post('/variants/:id/adjust', requireRole('admin'), async (c) => {
+catalog.post('/variants/:id/adjust', requirePerm('edit_delete_records'), async (c) => {
   const id = Number(c.req.param('id'));
   const user = c.get('user');
   const body = await c.req.json<{
@@ -659,7 +668,7 @@ catalog.post('/variants/:id/adjust', requireRole('admin'), async (c) => {
 });
 
 // Shop-Wide Manual Stock Adjustment History (Admin-only)
-catalog.get('/adjustments', requireRole('admin'), async (c) => {
+catalog.get('/adjustments', requirePerm('page_products'), async (c) => {
   const gojPerCoil = await getGojPerCoil(c.env.DB);
   const { results } = await c.env.DB.prepare(
     `SELECT sm.id, sm.variant_id, sm.date, sm.qty_delta, sm.unit_cost, sm.note,
@@ -702,7 +711,7 @@ catalog.get('/adjustments', requireRole('admin'), async (c) => {
 });
 
 // Admin-only Safe Delete: ONLY allowed when variant has ZERO transaction / stock history
-catalog.delete('/variants/:id', requireRole('admin'), async (c) => {
+catalog.delete('/variants/:id', requirePerm('edit_delete_records'), async (c) => {
   const id = Number(c.req.param('id'));
   const user = c.get('user');
 
@@ -767,7 +776,7 @@ catalog.delete('/variants/:id', requireRole('admin'), async (c) => {
 });
 
 // Admin-only Archive / Restore (hides product from Sales/Purchase dropdowns without breaking historical memos)
-catalog.patch('/variants/:id/archive', requireRole('admin'), async (c) => {
+catalog.patch('/variants/:id/archive', requirePerm('edit_delete_records'), async (c) => {
   const id = Number(c.req.param('id'));
   const user = c.get('user');
   const body = await c.req.json<{ is_active: number | boolean }>();
@@ -801,7 +810,7 @@ catalog.patch('/variants/:id/archive', requireRole('admin'), async (c) => {
 });
 
 // Admin-only Reverse / Delete a mistaken manual stock adjustment (Period Lock + Sold-Stock Guard!)
-catalog.delete('/stock-moves/:moveId', requireRole('admin'), async (c) => {
+catalog.delete('/stock-moves/:moveId', requirePerm('edit_delete_records'), async (c) => {
   const moveId = Number(c.req.param('moveId'));
   const user = c.get('user');
   const move = await c.env.DB.prepare('SELECT id, variant_id, date, type, qty_delta, note FROM stock_moves WHERE id = ?')
@@ -851,7 +860,7 @@ catalog.delete('/stock-moves/:moveId', requireRole('admin'), async (c) => {
 });
 
 // Bulk CSV import for products + variants
-catalog.post('/import', requireRole('admin'), async (c) => {
+catalog.post('/import', requirePerm('page_products'), async (c) => {
   const { rows } = await c.req.json<{
     rows: Array<{
       main_category?: string;
@@ -958,7 +967,7 @@ catalog.post('/import', requireRole('admin'), async (c) => {
 catalog.get('/variants/:id/history', async (c) => {
   const id = Number(c.req.param('id'));
   const user = c.get('user');
-  const hideCost = user.role === 'sales';
+  const hideCost = !hasPerm(user, 'view_cost');
   const gojPerCoil = await getGojPerCoil(c.env.DB);
   const vRow = await c.env.DB.prepare("SELECT COALESCE(unit, 'Pcs') as unit, stock_qty FROM variants WHERE id = ?")
     .bind(id)
@@ -1136,7 +1145,7 @@ catalog.get('/export-rename-csv', async (c) => {
 });
 
 // Bulk Rename Import (ID-safe, with optional duplicate merge confirmation)
-catalog.post('/import-rename-csv', requireRole('admin'), async (c) => {
+catalog.post('/import-rename-csv', requirePerm('page_products'), async (c) => {
   const body = await c.req.json<{
     rows: Array<{
       variant_id: number;

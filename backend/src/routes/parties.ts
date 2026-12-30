@@ -1,5 +1,6 @@
 import { Hono } from 'hono';
-import { authMiddleware, requireRole } from '../middleware/auth';
+import { authMiddleware, requireAnyPerm, requirePerm } from '../middleware/auth';
+import { hasPerm, isAccountAllowed } from '../lib/permissions';
 import { assertPeriodOpen } from '../lib/journal';
 import { getPreviousDueForMemo, recalculatePartyLedger } from '../lib/partyLedger';
 import { syncAccountBalances } from '../lib/cashflow';
@@ -95,7 +96,7 @@ parties.get('/customers', async (c) => {
   return c.json({ items: results });
 });
 
-parties.post('/customers', requireRole('admin', 'sales', 'accounts'), async (c) => {
+parties.post('/customers', requireAnyPerm('tab_khata_customers', 'page_sales'), async (c) => {
   const user = c.get('user');
   const body = await c.req.json<{
     name: string;
@@ -133,7 +134,7 @@ parties.post('/customers', requireRole('admin', 'sales', 'accounts'), async (c) 
   return c.json({ id: newId }, 201);
 });
 
-parties.patch('/customers/:id', requireRole('admin', 'accounts'), async (c) => {
+parties.patch('/customers/:id', requirePerm('tab_khata_customers'), async (c) => {
   const user = c.get('user');
   const id = Number(c.req.param('id'));
   const existing = await c.env.DB.prepare('SELECT id, name, opening_due FROM customers WHERE id = ?')
@@ -197,7 +198,7 @@ parties.patch('/customers/:id', requireRole('admin', 'accounts'), async (c) => {
 });
 
 // --- Suppliers ---
-parties.get('/suppliers', requireRole('admin', 'accounts'), async (c) => {
+parties.get('/suppliers', requireAnyPerm('tab_khata_suppliers', 'page_purchases', 'tab_capital_sources'), async (c) => {
   const { results } = await c.env.DB.prepare(
     `SELECT s.*,
        ROUND(
@@ -219,7 +220,7 @@ parties.get('/suppliers', requireRole('admin', 'accounts'), async (c) => {
   return c.json({ items: results });
 });
 
-parties.post('/suppliers', requireRole('admin', 'accounts'), async (c) => {
+parties.post('/suppliers', requireAnyPerm('tab_khata_suppliers', 'page_purchases'), async (c) => {
   const user = c.get('user');
   const body = await c.req.json<{
     name: string;
@@ -253,7 +254,7 @@ parties.post('/suppliers', requireRole('admin', 'accounts'), async (c) => {
   return c.json({ id: newId }, 201);
 });
 
-parties.patch('/suppliers/:id', requireRole('admin', 'accounts'), async (c) => {
+parties.patch('/suppliers/:id', requirePerm('tab_khata_suppliers'), async (c) => {
   const user = c.get('user');
   const id = Number(c.req.param('id'));
   const existing = await c.env.DB.prepare('SELECT id, name, opening_due FROM suppliers WHERE id = ?')
@@ -310,7 +311,7 @@ parties.patch('/suppliers/:id', requireRole('admin', 'accounts'), async (c) => {
 });
 
 // Admin-only Safe Delete for Customers / Suppliers (ONLY allowed when 0 memos, 0 payments, 0 returns & ৳0 opening due)
-parties.delete('/:type/:id', requireRole('admin'), async (c) => {
+parties.delete('/:type/:id', requirePerm('edit_delete_records'), async (c) => {
   const user = c.get('user');
   const rawType = c.req.param('type');
   const type = rawType === 'suppliers' || rawType === 'supplier' ? 'supplier' : rawType === 'customers' || rawType === 'customer' ? 'customer' : null;
@@ -364,11 +365,11 @@ parties.get('/:type/:id/payments', async (c) => {
   if (type !== 'supplier' && type !== 'customer') {
     return c.json({ error: 'Invalid party type' }, 400);
   }
-  if (type === 'supplier' && user.role === 'sales') {
+  if (type === 'supplier' && !hasPerm(user, 'tab_khata_suppliers') && !hasPerm(user, 'page_purchases') && !hasPerm(user, 'tab_capital_sources')) {
     return c.json({ error: 'Forbidden' }, 403);
   }
   const memoType = type === 'supplier' ? 'purchase' : 'sale';
-  const hideProfit = user.role === 'sales';
+  const hideProfit = !hasPerm(user, 'view_profit');
   const partyTable = type === 'supplier' ? 'suppliers' : 'customers';
   const retType = type === 'supplier' ? 'purchase_return' : 'sale_return';
 
@@ -510,7 +511,7 @@ parties.get('/:type/:id/payments', async (c) => {
   });
 });
 
-parties.post('/:type/:id/payments', requireRole('admin', 'accounts', 'sales'), async (c) => {
+parties.post('/:type/:id/payments', requireAnyPerm('tab_khata_customers', 'tab_khata_suppliers', 'page_sales'), async (c) => {
   await ensurePartyPaymentIdemCol(c.env.DB);
   const user = c.get('user');
   const type = c.req.param('type');
@@ -518,7 +519,7 @@ parties.post('/:type/:id/payments', requireRole('admin', 'accounts', 'sales'), a
   if (type !== 'supplier' && type !== 'customer') {
     return c.json({ error: 'Invalid party type' }, 400);
   }
-  if (type === 'supplier' && user.role === 'sales') {
+  if (type === 'supplier' && !hasPerm(user, 'tab_khata_suppliers')) {
     return c.json({ error: 'Forbidden' }, 403);
   }
 
@@ -559,6 +560,9 @@ parties.post('/:type/:id/payments', requireRole('admin', 'accounts', 'sales'), a
   if (!partyRow) return c.json({ error: `${type === 'supplier' ? 'Supplier' : 'Customer'} not found` }, 404);
 
   const accountId = Number(body.account_id || 1);
+  if (!isAccountAllowed(user, accountId)) {
+    return c.json({ error: 'Forbidden: you do not have access to the selected payment account' }, 403);
+  }
   const accRow = await c.env.DB.prepare('SELECT id FROM accounts WHERE id = ?').bind(accountId).first<{ id: number }>();
   if (!accRow) return c.json({ error: 'Selected account not found' }, 400);
 
@@ -671,7 +675,7 @@ parties.post('/:type/:id/payments', requireRole('admin', 'accounts', 'sales'), a
 });
 
 // Admin-only Safe Reverse / Delete a Standalone Khata Payment (replays Party Ledger + Cash Book cleanly!)
-parties.delete('/:type/:id/payments/:payId', requireRole('admin'), async (c) => {
+parties.delete('/:type/:id/payments/:payId', requirePerm('edit_delete_records'), async (c) => {
   const user = c.get('user');
   const type = c.req.param('type');
   const id = Number(c.req.param('id'));
@@ -742,7 +746,7 @@ parties.delete('/:type/:id/payments/:payId', requireRole('admin'), async (c) => 
 });
 
 // Retroactively assign or update memo allocations on an existing standalone payment (ZERO impact on Cash Book or total due!)
-parties.post('/:type/:id/payments/:payId/allocate', requireRole('admin', 'accounts'), async (c) => {
+parties.post('/:type/:id/payments/:payId/allocate', requireAnyPerm('tab_khata_customers', 'tab_khata_suppliers'), async (c) => {
   const user = c.get('user');
   const type = c.req.param('type');
   const id = Number(c.req.param('id'));
@@ -803,7 +807,7 @@ parties.post('/:type/:id/payments/:payId/allocate', requireRole('admin', 'accoun
 });
 
 // --- Isolated Cloudflare Customer Share Portal Controls ---
-parties.get('/customer/:id/share', requireRole('admin', 'accounts'), async (c) => {
+parties.get('/customer/:id/share', requirePerm('share_links'), async (c) => {
   const id = Number(c.req.param('id'));
   if (!id) return c.json({ error: 'Invalid customer id' }, 400);
   const exists = await c.env.DB.prepare('SELECT id FROM customers WHERE id = ?').bind(id).first();
@@ -812,7 +816,7 @@ parties.get('/customer/:id/share', requireRole('admin', 'accounts'), async (c) =
   return c.json(status);
 });
 
-parties.post('/customer/:id/share', requireRole('admin', 'accounts'), async (c) => {
+parties.post('/customer/:id/share', requirePerm('share_links'), async (c) => {
   const user = c.get('user');
   const id = Number(c.req.param('id'));
   if (!id) return c.json({ error: 'Invalid customer id' }, 400);
@@ -825,7 +829,7 @@ parties.post('/customer/:id/share', requireRole('admin', 'accounts'), async (c) 
   return c.json(res);
 });
 
-parties.post('/customer/:id/share/regenerate', requireRole('admin', 'accounts'), async (c) => {
+parties.post('/customer/:id/share/regenerate', requirePerm('share_links'), async (c) => {
   const user = c.get('user');
   const id = Number(c.req.param('id'));
   if (!id) return c.json({ error: 'Invalid customer id' }, 400);
@@ -838,7 +842,7 @@ parties.post('/customer/:id/share/regenerate', requireRole('admin', 'accounts'),
   return c.json(res);
 });
 
-parties.delete('/customer/:id/share', requireRole('admin', 'accounts'), async (c) => {
+parties.delete('/customer/:id/share', requirePerm('share_links'), async (c) => {
   const user = c.get('user');
   const id = Number(c.req.param('id'));
   if (!id) return c.json({ error: 'Invalid customer id' }, 400);

@@ -1,5 +1,6 @@
 import { Hono } from 'hono';
-import { authMiddleware, requireRole } from '../middleware/auth';
+import { authMiddleware, requireAnyPerm, requirePerm } from '../middleware/auth';
+import { hasPerm, isAccountAllowed } from '../lib/permissions';
 import { recalculateAllInventory } from '../lib/inventory';
 import { syncAccountBalances } from '../lib/cashflow';
 import { logAudit } from '../lib/audit';
@@ -26,7 +27,7 @@ settings.get('/', async (c) => {
   return c.json({ settings: map });
 });
 
-settings.put('/', requireRole('admin'), async (c) => {
+settings.put('/', requireAnyPerm('tab_settings_shop', 'tab_settings_pricing'), async (c) => {
   const body = await c.req.json<Record<string, string>>();
   const user = c.get('user');
 
@@ -58,14 +59,35 @@ settings.put('/', requireRole('admin'), async (c) => {
 });
 
 settings.get('/accounts', async (c) => {
+  const user = c.get('user');
+  const includeAll = c.req.query('all') === '1' && (hasPerm(user, 'tab_settings_users') || hasPerm(user, 'tab_settings_accounts'));
   await syncAccountBalances(c.env.DB);
   const { results } = await c.env.DB.prepare(
     'SELECT id, name, type, opening_balance, opening_date, is_active FROM accounts ORDER BY id ASC'
-  ).all();
-  return c.json({ accounts: results });
+  ).all<{
+    id: number;
+    name: string;
+    type: string;
+    opening_balance: number;
+    opening_date: string | null;
+    is_active: number;
+  }>();
+
+  const hideCash = !hasPerm(user, 'view_cash_balance');
+  const filtered = includeAll
+    ? results
+    : results.filter((a) => isAccountAllowed(user, a.id));
+
+  const accounts = filtered.map((a) => ({
+    ...a,
+    opening_balance: hideCash && !includeAll ? 0 : a.opening_balance,
+    balance_hidden: hideCash && !includeAll ? true : undefined,
+  }));
+
+  return c.json({ accounts });
 });
 
-settings.post('/accounts', requireRole('admin'), async (c) => {
+settings.post('/accounts', requirePerm('tab_settings_accounts'), async (c) => {
   const { name, type } = await c.req.json<{
     name: string;
     type: 'cash' | 'bank' | 'mfs' | 'sim' | 'flexiload';
@@ -85,7 +107,7 @@ settings.post('/accounts', requireRole('admin'), async (c) => {
   return c.json({ id: res.meta.last_row_id }, 201);
 });
 
-settings.patch('/accounts/:id', requireRole('admin'), async (c) => {
+settings.patch('/accounts/:id', requirePerm('tab_settings_accounts'), async (c) => {
   const id = Number(c.req.param('id'));
   const { name, is_active } = await c.req.json<{ name?: string; is_active?: number }>();
   if (name !== undefined && !name.trim()) return c.json({ error: 'Name required' }, 400);
@@ -106,7 +128,7 @@ settings.patch('/accounts/:id', requireRole('admin'), async (c) => {
   return c.json({ ok: true });
 });
 
-settings.get('/audit-log', requireRole('admin'), async (c) => {
+settings.get('/audit-log', requirePerm('tab_settings_controls'), async (c) => {
   const { results } = await c.env.DB.prepare(
     `SELECT a.*, u.name as user_name
      FROM audit_log a
@@ -177,7 +199,7 @@ async function ensureAllExtensionTables(db: D1Database): Promise<void> {
     .run();
 }
 
-settings.get('/backup', requireRole('admin'), async (c) => {
+settings.get('/backup', requirePerm('tab_settings_controls'), async (c) => {
   await ensureAllExtensionTables(c.env.DB);
   const excluded = new Set(['users', 'audit_log', 'audit_logs', 'd1_migrations']);
   const ordered = [...BACKUP_TABLES_INSERT_ORDER];
@@ -220,7 +242,7 @@ settings.get('/backup', requireRole('admin'), async (c) => {
 });
 
 // Full Raw SQLite (.sql) Dump Export — includes schemas, indexes, users, and every single row in strict FK order
-settings.get('/backup-sql', requireRole('admin'), async (c) => {
+settings.get('/backup-sql', requirePerm('tab_settings_controls'), async (c) => {
   await ensureAllExtensionTables(c.env.DB);
   const skipInternal = new Set(['d1_migrations']);
   const preferredOrder = ['users', ...BACKUP_TABLES_INSERT_ORDER, 'audit_log', 'audit_logs'];
@@ -283,7 +305,7 @@ settings.get('/backup-sql', requireRole('admin'), async (c) => {
   });
 });
 
-settings.post('/restore', requireRole('admin'), async (c) => {
+settings.post('/restore', requirePerm('tab_settings_controls'), async (c) => {
   const currentUser = c.get('user');
   const body = await c.req
     .json<{
@@ -502,7 +524,7 @@ settings.post('/restore', requireRole('admin'), async (c) => {
 });
 
 // Admin Inventory & Historical COGS Reconciliation (Bulk Chronological FIFO Replay)
-settings.post('/recalculate-inventory', requireRole('admin'), async (c) => {
+settings.post('/recalculate-inventory', requirePerm('tab_settings_controls'), async (c) => {
   const user = c.get('user');
   const dryRun = c.req.query('dry_run') === '1' || c.req.query('dry_run') === 'true';
 

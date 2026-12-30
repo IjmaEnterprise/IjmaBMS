@@ -25,13 +25,14 @@ import {
   EyeOff,
 } from 'lucide-react';
 import { useAuth } from '../AuthContext';
+import type { BoolPermKey } from '../lib/permissions';
 
 interface NavItem {
   to: string;
   label: string;
   keywords: string;
   icon: typeof LayoutDashboard;
-  roles: Array<'admin' | 'sales' | 'accounts'>;
+  perm: BoolPermKey;
   badge?: string;
 }
 
@@ -42,7 +43,7 @@ interface NavGroup {
 
 export default function Layout() {
   const { t, i18n } = useTranslation();
-  const { user, logout, toggleLang } = useAuth();
+  const { user, can, logout, toggleLang } = useAuth();
   const location = useLocation();
   const navigate = useNavigate();
   const [open, setOpen] = useState(false);
@@ -73,33 +74,33 @@ export default function Layout() {
       {
         label: 'General',
         items: [
-          { to: '/', label: t('dashboard'), keywords: 'home dashboard overview kpi', icon: LayoutDashboard, roles: ['admin', 'sales', 'accounts'] },
-          { to: '/sales', label: t('sales'), keywords: 'sale memo invoice cash counter nogod draft quote', icon: ShoppingCart, roles: ['admin', 'sales', 'accounts'], badge: 'Counter' },
-          { to: '/purchases', label: t('purchases'), keywords: 'purchase buy stock supplier memo', icon: Truck, roles: ['admin', 'accounts'] },
-          { to: '/returns', label: 'Returns', keywords: 'return refund exchange credit note', icon: RotateCcw, roles: ['admin', 'sales', 'accounts'] },
-          { to: '/mobile-services', label: 'Flexiload & MFS', keywords: 'mobile recharge bkash nagad rocket gp bl sim card', icon: Smartphone, roles: ['admin', 'sales', 'accounts'] },
+          { to: '/', label: t('dashboard'), keywords: 'home dashboard overview kpi', icon: LayoutDashboard, perm: 'page_dashboard' },
+          { to: '/sales', label: t('sales'), keywords: 'sale memo invoice cash counter nogod draft quote', icon: ShoppingCart, perm: 'page_sales', badge: can('tab_sales_counter') ? 'Counter' : undefined },
+          { to: '/purchases', label: t('purchases'), keywords: 'purchase buy stock supplier memo', icon: Truck, perm: 'page_purchases' },
+          { to: '/returns', label: 'Returns', keywords: 'return refund exchange credit note', icon: RotateCcw, perm: 'page_returns' },
+          { to: '/mobile-services', label: 'Flexiload & MFS', keywords: 'mobile recharge bkash nagad rocket gp bl sim card', icon: Smartphone, perm: 'page_mobile' },
         ],
       },
       {
         label: 'Inventory & Khata',
         items: [
-          { to: '/products', label: t('products'), keywords: 'product stock item variant wire coil goj low stock', icon: Package, roles: ['admin', 'sales', 'accounts'] },
-          { to: '/customers', label: t('customers'), keywords: 'customer supplier khata due payment collect electrician technician mistri referrer motorcycle', icon: Users, roles: ['admin', 'sales', 'accounts'] },
+          { to: '/products', label: t('products'), keywords: 'product stock item variant wire coil goj low stock', icon: Package, perm: 'page_products' },
+          { to: '/customers', label: t('customers'), keywords: 'customer supplier khata due payment collect electrician technician mistri referrer motorcycle', icon: Users, perm: 'page_customers' },
         ],
       },
       {
         label: 'Accounts',
         items: [
-          { to: '/cash', label: t('cashBook'), keywords: 'cash book credit daybook profit loss pnl ledger', icon: BookOpen, roles: ['admin', 'accounts'], badge: 'P&L' },
-          { to: '/expenses', label: 'Expenses & Assets', keywords: 'expense cost rent salary staff bill fixed asset', icon: Receipt, roles: ['admin', 'accounts'] },
-          { to: '/balance-sheet', label: 'Capital & Balance', keywords: 'capital balance sheet liability member deposit loan', icon: Landmark, roles: ['admin', 'accounts'] },
-          { to: '/reports', label: t('reports'), keywords: 'report analytics monthly yearly product ledger', icon: BarChart3, roles: ['admin', 'accounts'] },
+          { to: '/cash', label: t('cashBook'), keywords: 'cash book credit daybook profit loss pnl ledger', icon: BookOpen, perm: 'page_cash', badge: can('view_profit') ? 'P&L' : undefined },
+          { to: '/expenses', label: 'Expenses & Assets', keywords: 'expense cost rent salary staff bill fixed asset', icon: Receipt, perm: 'page_expenses' },
+          { to: '/balance-sheet', label: 'Capital & Balance', keywords: 'capital balance sheet liability member deposit loan', icon: Landmark, perm: 'page_capital' },
+          { to: '/reports', label: t('reports'), keywords: 'report analytics monthly yearly product ledger', icon: BarChart3, perm: 'page_reports' },
         ],
       },
       {
         label: 'System',
         items: [
-          { to: '/settings', label: t('settings'), keywords: 'settings backup restore sql users accounts lock', icon: Settings, roles: ['admin'] },
+          { to: '/settings', label: t('settings'), keywords: 'settings backup restore sql users accounts lock', icon: Settings, perm: 'page_settings' },
         ],
       },
     ];
@@ -107,10 +108,10 @@ export default function Layout() {
     return groups
       .map((g) => ({
         ...g,
-        items: g.items.filter((it) => user && it.roles.includes(user.role)),
+        items: g.items.filter((it) => user && can(it.perm)),
       }))
       .filter((g) => g.items.length > 0);
-  }, [t, user]);
+  }, [t, user, can]);
 
   const flatItems = useMemo(() => navGroups.flatMap((g) => g.items), [navGroups]);
 
@@ -287,22 +288,26 @@ export default function Layout() {
 
           {/* Right Quick Actions & Profile */}
           <div className="flex items-center gap-2 shrink-0">
-            <Link
-              to="/sales"
-              className="inline-flex items-center gap-1 px-3 py-2 rounded-xl bg-indigo-500 hover:bg-indigo-600 text-white text-xs font-semibold shadow-sm shadow-indigo-500/20 transition-colors"
-            >
-              <Plus className="w-3.5 h-3.5" />
-              <span>Sale</span>
-            </Link>
-            <Link
-              to="/sales?tab=counter"
-              className="hidden md:inline-flex items-center gap-1 px-3 py-2 rounded-xl bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200/70 text-xs font-semibold transition-colors"
-              title="Quick Walk-in Cash Counter (নগদ)"
-            >
-              <Zap className="w-3.5 h-3.5" />
-              <span>নগদ</span>
-            </Link>
-            {canAccounts && (
+            {can('page_sales') && can('tab_sales_memo') && (
+              <Link
+                to="/sales"
+                className="inline-flex items-center gap-1 px-3 py-2 rounded-xl bg-indigo-500 hover:bg-indigo-600 text-white text-xs font-semibold shadow-sm shadow-indigo-500/20 transition-colors"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>Sale</span>
+              </Link>
+            )}
+            {can('page_sales') && can('tab_sales_counter') && (
+              <Link
+                to="/sales?tab=counter"
+                className="hidden md:inline-flex items-center gap-1 px-3 py-2 rounded-xl bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200/70 text-xs font-semibold transition-colors"
+                title="Quick Walk-in Cash Counter (নগদ)"
+              >
+                <Zap className="w-3.5 h-3.5" />
+                <span>নগদ</span>
+              </Link>
+            )}
+            {can('page_expenses') && (
               <Link
                 to="/expenses"
                 className="hidden md:inline-flex items-center gap-1 px-3 py-2 rounded-xl bg-[#f4f5fb] hover:bg-indigo-50 text-slate-600 hover:text-indigo-700 border border-[#eceef5] text-xs font-semibold transition-colors"

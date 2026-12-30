@@ -1,6 +1,12 @@
 import { createMiddleware } from 'hono/factory';
 import { verify } from 'hono/jwt';
-import type { AppVariables, Env, JwtUser, Role } from '../types';
+import {
+  hasPerm,
+  resolvePermissions,
+  type BoolPermKey,
+  type Role,
+} from '../lib/permissions';
+import type { AppVariables, Env, JwtUser, Lang } from '../types';
 
 export const authMiddleware = createMiddleware<{
   Bindings: Env;
@@ -13,24 +19,39 @@ export const authMiddleware = createMiddleware<{
 
   const token = authHeader.slice(7);
   try {
-    const payload = (await verify(token, c.env.JWT_SECRET, 'HS256')) as unknown as JwtUser;
+    const payload = (await verify(token, c.env.JWT_SECRET, 'HS256')) as unknown as { id: number };
     const dbUser = await c.env.DB.prepare(
-      'SELECT id, username, name, role, lang, is_active FROM users WHERE id = ?'
+      'SELECT id, username, name, role, COALESCE(role_label, \'\') as role_label, lang, is_active, permissions FROM users WHERE id = ?'
     )
       .bind(payload.id)
-      .first<JwtUser & { is_active: number }>();
+      .first<{
+        id: number;
+        username: string;
+        name: string;
+        role: 'admin' | 'sales' | 'accounts';
+        role_label: string;
+        lang: Lang;
+        is_active: number;
+        permissions: string | null;
+      }>();
 
     if (!dbUser || !dbUser.is_active) {
       return c.json({ error: 'Account inactive or not found' }, 401);
     }
 
-    c.set('user', {
+    const effectiveRole: Role =
+      dbUser.role_label === 'manager' && dbUser.role !== 'admin' ? 'manager' : dbUser.role;
+
+    const resolved: JwtUser = {
       id: dbUser.id,
       username: dbUser.username,
       name: dbUser.name,
-      role: dbUser.role,
+      role: effectiveRole,
       lang: dbUser.lang,
-    });
+      permissions: resolvePermissions(effectiveRole, dbUser.permissions),
+    };
+
+    c.set('user', resolved);
     await next();
   } catch {
     return c.json({ error: 'Invalid or expired token' }, 401);
@@ -45,6 +66,32 @@ export function requireRole(...roles: Role[]) {
     const user = c.get('user');
     if (!user || !roles.includes(user.role)) {
       return c.json({ error: 'Forbidden' }, 403);
+    }
+    await next();
+  });
+}
+
+export function requirePerm(perm: BoolPermKey) {
+  return createMiddleware<{
+    Bindings: Env;
+    Variables: AppVariables;
+  }>(async (c, next) => {
+    const user = c.get('user');
+    if (!user || !hasPerm(user, perm)) {
+      return c.json({ error: 'Forbidden: you do not have permission for this section' }, 403);
+    }
+    await next();
+  });
+}
+
+export function requireAnyPerm(...perms: BoolPermKey[]) {
+  return createMiddleware<{
+    Bindings: Env;
+    Variables: AppVariables;
+  }>(async (c, next) => {
+    const user = c.get('user');
+    if (!user || !perms.some((p) => hasPerm(user, p))) {
+      return c.json({ error: 'Forbidden: you do not have permission for this action' }, 403);
     }
     await next();
   });

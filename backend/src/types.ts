@@ -1,4 +1,6 @@
-export type Role = 'admin' | 'sales' | 'accounts';
+import type { Role, UserPermissions } from './lib/permissions';
+
+export type { Role, UserPermissions };
 export type Lang = 'en' | 'bn';
 
 export interface Env {
@@ -14,6 +16,7 @@ export interface JwtUser {
   name: string;
   role: Role;
   lang: Lang;
+  permissions: UserPermissions;
 }
 
 export interface AppVariables {

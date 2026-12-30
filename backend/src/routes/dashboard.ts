@@ -1,5 +1,6 @@
 import { Hono } from 'hono';
-import { authMiddleware, requireRole } from '../middleware/auth';
+import { authMiddleware, requirePerm } from '../middleware/auth';
+import { hasPerm, isAccountAllowed } from '../lib/permissions';
 import { getGojPerCoil, toDisplaySaleItem } from '../lib/units';
 import { computeForwardCashLedger, computeForwardCashLedgerSplit, syncAccountBalances } from '../lib/cashflow';
 import type { AppVariables, Env } from '../types';
@@ -19,7 +20,9 @@ dashboard.get('/', async (c) => {
   const monthStart = today.slice(0, 7) + '-01';
   const currentMonth = today.slice(0, 7);
   const user = c.get('user');
-  const hideCost = user.role === 'sales';
+  const hideCost = !hasPerm(user, 'view_profit');
+  const hideCash = !hasPerm(user, 'view_cash_balance');
+  const hideSuppliers = !hasPerm(user, 'tab_khata_suppliers');
 
   const [
     stockStats,
@@ -417,12 +420,12 @@ dashboard.get('/', async (c) => {
     total_stock_value: +Number(stockStats?.total_stock_value ?? 0).toFixed(2),
     low_stock_count: stockStats?.low_stock_count ?? 0,
     customer_due: customerDueTotal,
-    supplier_due: supplierDueTotal,
-    member_deposits_payable: +Number(fundLiabRow?.total ?? 0).toFixed(2),
-    current_cash: +currentCash.toFixed(2),
-    mfs_balance: cashLedger.mfs_total,
-    cash_breakdown: cashLedger.cash_breakdown,
-    supplier_dues: supplierDuesTop8,
+    supplier_due: hideSuppliers ? 0 : supplierDueTotal,
+    member_deposits_payable: hideCash ? 0 : +Number(fundLiabRow?.total ?? 0).toFixed(2),
+    current_cash: hideCash ? 0 : +currentCash.toFixed(2),
+    mfs_balance: hideCash ? 0 : cashLedger.mfs_total,
+    cash_breakdown: hideCash ? null : cashLedger.cash_breakdown,
+    supplier_dues: hideSuppliers ? [] : supplierDuesTop8,
     customer_dues: customerDuesTop8,
     today_sales: {
       date: today,
@@ -477,23 +480,36 @@ dashboard.get('/', async (c) => {
       fixed_assets: +Number(monthFixedAssetRow?.total || 0).toFixed(2),
       by_category: monthExpCatRes.results,
     },
-    today_cash_snapshot: {
-      date: today,
-      opening_cash: +openCashToday.toFixed(2),
-      cash_in: Math.max(0, todayCashIn),
-      cash_out: Math.max(0, todayCashOut),
-      closing_cash: +currentCash.toFixed(2),
-    },
-    month_profit: {
-      from: monthStart,
-      to: today,
-      sales_count: Number(monthSalesRow?.cnt || 0),
-      net_sales: mNetSales,
-      gross_profit: mGrossProfit,
-      operating_expenses: mOpex,
-      net_profit: mNetProfit,
-      net_margin_pct: mNetMarginPct,
-    },
+    today_cash_snapshot: hideCash
+      ? null
+      : {
+          date: today,
+          opening_cash: +openCashToday.toFixed(2),
+          cash_in: Math.max(0, todayCashIn),
+          cash_out: Math.max(0, todayCashOut),
+          closing_cash: +currentCash.toFixed(2),
+        },
+    month_profit: hideCost
+      ? {
+          from: monthStart,
+          to: today,
+          sales_count: Number(monthSalesRow?.cnt || 0),
+          net_sales: mNetSales,
+          gross_profit: 0,
+          operating_expenses: 0,
+          net_profit: 0,
+          net_margin_pct: 0,
+        }
+      : {
+          from: monthStart,
+          to: today,
+          sales_count: Number(monthSalesRow?.cnt || 0),
+          net_sales: mNetSales,
+          gross_profit: mGrossProfit,
+          operating_expenses: mOpex,
+          net_profit: mNetProfit,
+          net_margin_pct: mNetMarginPct,
+        },
     alerts: {
       open_cash_counter_count: Number(openCounterRow?.cnt || 0),
       open_cash_counter_total: +Number(openCounterRow?.total || 0).toFixed(2),
@@ -501,7 +517,9 @@ dashboard.get('/', async (c) => {
       unpaid_bills_count: unpaidBillsRes.results.length,
       unpaid_bills: unpaidBillsRes.results,
     },
-    accounts: activeAccounts,
+    accounts: activeAccounts
+      .filter((a) => isAccountAllowed(user, a.id))
+      .map((a) => (hideCash ? { ...a, balance: 0 } : a)),
     cards_by_operator: cardsByOperator,
     chart_days: Array.from(chartDayMap.values()).sort((a, b) => a.date.localeCompare(b.date)),
     today_sold_items: todaySoldItems,
@@ -509,7 +527,9 @@ dashboard.get('/', async (c) => {
 });
 
 // Ultra-fast lightweight chart range endpoint (3 indexed GROUP BY queries, < 5ms, zero writes!)
-dashboard.get('/chart', requireRole('admin', 'accounts'), async (c) => {
+dashboard.get('/chart', requirePerm('page_dashboard'), async (c) => {
+  const user = c.get('user');
+  const hideProfit = !hasPerm(user, 'view_profit');
   const today = new Date().toISOString().slice(0, 10);
   const d7 = new Date();
   d7.setDate(d7.getDate() - 6);
@@ -548,15 +568,15 @@ dashboard.get('/chart', requireRole('admin', 'accounts'), async (c) => {
   for (const r of salesRes.results) {
     const d = ensure(r.date);
     d.sales_total = Number(r.sales_total || 0);
-    d.sales_profit = Number(r.sales_profit || 0);
+    d.sales_profit = hideProfit ? 0 : Number(r.sales_profit || 0);
   }
   for (const r of purRes.results) ensure(r.date).purchases_total = Number(r.purchases_total || 0);
-  for (const r of mfsRes.results) ensure(r.date).mfs_profit = Number(r.mfs_profit || 0);
+  for (const r of mfsRes.results) ensure(r.date).mfs_profit = hideProfit ? 0 : Number(r.mfs_profit || 0);
 
   return c.json({ from, to, days: Array.from(map.values()).sort((a, b) => a.date.localeCompare(b.date)) });
 });
 
-dashboard.get('/daybook', requireRole('admin', 'accounts'), async (c) => {
+dashboard.get('/daybook', requirePerm('page_cash'), async (c) => {
   try {
   const from = c.req.query('from') || new Date().toISOString().slice(0, 10);
   const to = c.req.query('to') || new Date().toISOString().slice(0, 10);
@@ -822,7 +842,9 @@ dashboard.get('/daybook', requireRole('admin', 'accounts'), async (c) => {
 dashboard.get('/daily-board', async (c) => {
   try {
     const user = c.get('user');
-    const hideCost = user.role === 'sales';
+    const hideCost = !hasPerm(user, 'view_profit');
+  const hideCash = !hasPerm(user, 'view_cash_balance');
+  const hideSuppliers = !hasPerm(user, 'tab_khata_suppliers');
     const today = new Date().toISOString().slice(0, 10);
     const d7 = new Date();
     d7.setDate(d7.getDate() - 6);

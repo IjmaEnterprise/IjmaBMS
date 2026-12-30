@@ -149,27 +149,36 @@ const makePayReqId = () => `pay-${Date.now()}-${Math.random().toString(36).slice
 
 export default function CustomersPage() {
   const { t } = useTranslation();
-  const { user } = useAuth();
+  const { can } = useAuth();
   const outletCtx = useOutletContext<{ privacyMode?: boolean } | null>();
   const privacyMode = Boolean(outletCtx?.privacyMode);
-  const isAdmin = user?.role === 'admin';
-  const canEditParty = user?.role === 'admin' || user?.role === 'accounts';
-  const canSeeSuppliers = user?.role !== 'sales';
+  const isAdmin = can('edit_delete_records');
+  const canEditParty = can('tab_khata_customers') || can('tab_khata_suppliers');
+  const canSeeCustomers = can('tab_khata_customers');
+  const canSeeSuppliers = can('tab_khata_suppliers');
+  const canSeeTechnicians = can('tab_khata_technicians');
+  const canShareLinks = can('share_links');
 
   const [searchParams, setSearchParams] = useSearchParams();
   const initialTab = searchParams.get('tab');
+  const firstKhataTab: 'customers' | 'suppliers' | 'referrers' = canSeeCustomers
+    ? 'customers'
+    : canSeeSuppliers
+    ? 'suppliers'
+    : 'referrers';
   const [tab, setTab] = useState<'customers' | 'suppliers' | 'referrers'>(
     initialTab === 'suppliers' && canSeeSuppliers
       ? 'suppliers'
-      : initialTab === 'referrers'
+      : initialTab === 'referrers' && canSeeTechnicians
       ? 'referrers'
-      : 'customers'
+      : firstKhataTab
   );
   useEffect(() => {
     const qTab = searchParams.get('tab');
-    if (qTab === 'customers' || qTab === 'referrers') setTab(qTab);
+    if (qTab === 'customers' && canSeeCustomers) setTab('customers');
+    else if (qTab === 'referrers' && canSeeTechnicians) setTab('referrers');
     else if (qTab === 'suppliers' && canSeeSuppliers) setTab('suppliers');
-  }, [searchParams, canSeeSuppliers]);
+  }, [searchParams, canSeeCustomers, canSeeSuppliers, canSeeTechnicians]);
 
   const [items, setItems] = useState<Party[]>([]);
   const [loading, setLoading] = useState(true);
@@ -617,15 +626,17 @@ export default function CustomersPage() {
 
         <div className="flex flex-wrap items-center gap-2">
           <div className="inline-flex flex-wrap rounded-xl bg-white border border-[#eceef5] p-1 gap-0.5">
-            <button
-              type="button"
-              onClick={() => { setTab('customers'); setSearchParams({}); }}
-              className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
-                tab === 'customers' ? 'bg-indigo-500 text-white shadow-xs' : 'text-slate-500 hover:text-slate-900'
-              }`}
-            >
-              Customers
-            </button>
+            {canSeeCustomers && (
+              <button
+                type="button"
+                onClick={() => { setTab('customers'); setSearchParams({}); }}
+                className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
+                  tab === 'customers' ? 'bg-indigo-500 text-white shadow-xs' : 'text-slate-500 hover:text-slate-900'
+                }`}
+              >
+                Customers
+              </button>
+            )}
             {canSeeSuppliers && (
               <button
                 type="button"
@@ -637,16 +648,18 @@ export default function CustomersPage() {
                 Suppliers
               </button>
             )}
-            <button
-              type="button"
-              onClick={() => { setTab('referrers'); setSearchParams({ tab: 'referrers' }); }}
-              className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
-                tab === 'referrers' ? 'bg-indigo-500 text-white shadow-xs' : 'text-slate-500 hover:text-slate-900'
-              }`}
-            >
-              <Wrench className="w-3.5 h-3.5" />
-              <span>Technicians / Referrers</span>
-            </button>
+            {canSeeTechnicians && (
+              <button
+                type="button"
+                onClick={() => { setTab('referrers'); setSearchParams({ tab: 'referrers' }); }}
+                className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
+                  tab === 'referrers' ? 'bg-indigo-500 text-white shadow-xs' : 'text-slate-500 hover:text-slate-900'
+                }`}
+              >
+                <Wrench className="w-3.5 h-3.5" />
+                <span>Technicians / Referrers</span>
+              </button>
+            )}
           </div>
           {tab !== 'referrers' && (
             <button
@@ -1009,7 +1022,7 @@ export default function CustomersPage() {
                       >
                         <Wallet className="w-3 h-3" /> Pay
                       </button>
-                      {canEditParty && (
+                      {canShareLinks && (
                         <button
                           type="button"
                           onClick={() =>
@@ -1427,7 +1440,7 @@ export default function CustomersPage() {
                     {showPayDrawer ? <X className="w-3.5 h-3.5" /> : <Wallet className="w-3.5 h-3.5" />}
                     {showPayDrawer ? 'Cancel' : isSup ? '+ Pay Supplier' : '+ Receive Payment'}
                   </button>
-                  {canEditParty && (
+                  {canShareLinks && (
                     <button
                       type="button"
                       onClick={() =>

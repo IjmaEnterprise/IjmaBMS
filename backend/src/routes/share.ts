@@ -1,5 +1,6 @@
 import { Hono } from 'hono';
-import { authMiddleware, requireRole } from '../middleware/auth';
+import { authMiddleware, requirePerm } from '../middleware/auth';
+import { hasPerm, type BoolPermKey } from '../lib/permissions';
 import { logAudit } from '../lib/audit';
 import {
   buildUniversalShareUrl,
@@ -35,16 +36,20 @@ function parseTarget(typeRaw: string | undefined, keyRaw: string | undefined): {
   return { type, key };
 }
 
-function allowedRolesFor(type: PortalEntityType): string[] {
-  if (type === 'customer' || type === 'sale_memo') return ['admin', 'accounts', 'sales'];
-  return ['admin', 'accounts'];
+function requiredPermFor(type: PortalEntityType): BoolPermKey {
+  if (type === 'customer') return 'tab_khata_customers';
+  if (type === 'supplier') return 'tab_khata_suppliers';
+  if (type === 'sale_memo') return 'page_sales';
+  if (type === 'purchase_memo') return 'page_purchases';
+  if (type === 'capital_source') return 'tab_capital_sources';
+  return 'tab_capital_funds';
 }
 
 const share = new Hono<{ Bindings: Env; Variables: AppVariables }>();
-share.use('*', authMiddleware, requireRole('admin', 'accounts', 'sales'));
+share.use('*', authMiddleware);
 
-// Admin overview of ALL active shared portal links across Customers, Suppliers, Memos, Capital & Funds
-share.get('/active-links', requireRole('admin', 'accounts'), async (c) => {
+// Admin / Authorized overview of ALL active shared portal links
+share.get('/active-links', requirePerm('tab_settings_shared'), async (c) => {
   await Promise.all([ensureCustomerShareTable(c.env.DB), ensurePortalShareTable(c.env.DB)]);
   const { portalUrl } = resolvePortalConfig(c.env);
 
@@ -115,7 +120,7 @@ share.get('/status', async (c) => {
   const target = parseTarget(c.req.query('type'), c.req.query('key'));
   if (!target) return c.json({ error: 'Valid type and key are required' }, 400);
   const user = c.get('user');
-  if (!allowedRolesFor(target.type).includes(user.role)) {
+  if (!hasPerm(user, 'share_links') || !hasPerm(user, requiredPermFor(target.type))) {
     return c.json({ error: 'Forbidden for this share type' }, 403);
   }
   const status = await getPortalShareStatus(c.env.DB, c.env, target.type, target.key);
@@ -127,7 +132,7 @@ share.post('/enable', async (c) => {
   const target = parseTarget(body.type, body.key !== undefined ? String(body.key) : undefined);
   if (!target) return c.json({ error: 'Valid type and key are required' }, 400);
   const user = c.get('user');
-  if (!allowedRolesFor(target.type).includes(user.role)) {
+  if (!hasPerm(user, 'share_links') || !hasPerm(user, requiredPermFor(target.type))) {
     return c.json({ error: 'Forbidden for this share type' }, 403);
   }
   const result = await enableOrSyncPortalShare(c.env.DB, c.env, target.type, target.key);
@@ -140,7 +145,7 @@ share.post('/regenerate', async (c) => {
   const target = parseTarget(body.type, body.key !== undefined ? String(body.key) : undefined);
   if (!target) return c.json({ error: 'Valid type and key are required' }, 400);
   const user = c.get('user');
-  if (!allowedRolesFor(target.type).includes(user.role)) {
+  if (!hasPerm(user, 'share_links') || !hasPerm(user, requiredPermFor(target.type))) {
     return c.json({ error: 'Forbidden for this share type' }, 403);
   }
   const result = await regeneratePortalShare(c.env.DB, c.env, target.type, target.key);
@@ -152,7 +157,7 @@ share.delete('/revoke', async (c) => {
   const target = parseTarget(c.req.query('type'), c.req.query('key'));
   if (!target) return c.json({ error: 'Valid type and key are required' }, 400);
   const user = c.get('user');
-  if (!allowedRolesFor(target.type).includes(user.role)) {
+  if (!hasPerm(user, 'share_links') || !hasPerm(user, requiredPermFor(target.type))) {
     return c.json({ error: 'Forbidden for this share type' }, 403);
   }
   const result = await revokePortalShare(c.env.DB, c.env, target.type, target.key);

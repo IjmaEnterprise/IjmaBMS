@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import { useOutletContext, useSearchParams } from 'react-router-dom';
-import { RefreshCw, Plus, Trash2, Printer, Save, XCircle, UserPlus, Edit2, Eye, EyeOff, ChevronDown, ChevronRight, FileText, Banknote, CheckCircle2, AlertTriangle, Wallet, WifiOff, Share2 } from 'lucide-react';
+import { RefreshCw, Plus, Trash2, Printer, Save, XCircle, UserPlus, Edit2, Eye, EyeOff, ChevronDown, ChevronRight, FileText, Banknote, CheckCircle2, AlertTriangle, Wallet, WifiOff, Share2, Lock } from 'lucide-react';
 import UniversalShareModal, { type ShareTarget } from '../components/UniversalShareModal';
 import { api, isNetworkError } from '../api';
 import { useAuth } from '../AuthContext';
@@ -142,12 +142,17 @@ interface LocalUnsavedSale {
 }
 
 export default function SalesPage() {
-  const { user } = useAuth();
+  const { user, can } = useAuth();
   const outletCtx = useOutletContext<{ privacyMode?: boolean } | null>();
   const privacyMode = Boolean(outletCtx?.privacyMode);
   const [searchParams] = useSearchParams();
   const [hideProfitLocal, setHideProfitLocal] = useState(false);
-  const canSeeProfit = user?.role !== 'sales';
+  const canSeeProfit = can('view_profit');
+  const canSeeCost = can('view_cost') && !privacyMode;
+  const canEditPrice = can('edit_price_margin');
+  const canDiscount = can('manage_discount');
+  const canEditDelete = can('edit_delete_records');
+  const canShareLinks = can('share_links');
   const showProfit = canSeeProfit && !hideProfitLocal && !privacyMode;
 
   const [variants, setVariants] = useState<VariantOption[]>([]);
@@ -955,53 +960,59 @@ export default function SalesPage() {
           <p className="text-xs text-slate-400 mt-0.5">Invoices, Daily Walk-in Cash Counter &amp; Draft Quotes</p>
         </div>
         <div className="inline-flex flex-wrap rounded-xl border border-[#eceef5] bg-white p-1 text-xs gap-0.5">
-          <button
-            type="button"
-            onClick={() => setSalesTab('memo')}
-            className={`px-3.5 py-1.5 rounded-lg font-semibold transition-colors ${
-              salesTab === 'memo' ? 'bg-indigo-500 text-white shadow-xs' : 'text-slate-500 hover:text-slate-900'
-            }`}
-          >
-            Sale Memo
-          </button>
-          <button
-            type="button"
-            onClick={() => setSalesTab('counter')}
-            className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg font-semibold transition-colors ${
-              salesTab === 'counter' ? 'bg-emerald-600 text-white shadow-xs' : 'text-slate-500 hover:text-slate-900'
-            }`}
-          >
-            <Banknote className="w-3.5 h-3.5" />
-            <span>Cash Counter (নগদ)</span>
-            {(counterData?.open_count ?? 0) > 0 && (
-              <span
-                className={`px-1.5 py-0.2 rounded-full text-[10px] font-bold tabular-nums ${
-                  salesTab === 'counter' ? 'bg-emerald-500 text-white' : 'bg-emerald-50 text-emerald-700'
-                }`}
-              >
-                {counterData!.open_count} · ৳{Math.round(counterData!.open_total)}
-              </span>
-            )}
-          </button>
-          <button
-            type="button"
-            onClick={() => setSalesTab('drafts')}
-            className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg font-semibold transition-colors ${
-              salesTab === 'drafts' ? 'bg-amber-500 text-white shadow-xs' : 'text-slate-500 hover:text-slate-900'
-            }`}
-          >
-            <FileText className="w-3.5 h-3.5" />
-            <span>Drafts</span>
-            {drafts.length > 0 && (
-              <span
-                className={`px-1.5 py-0.2 rounded-full text-[10px] font-bold ${
-                  salesTab === 'drafts' ? 'bg-amber-400 text-slate-950' : 'bg-amber-50 text-amber-700'
-                }`}
-              >
-                {drafts.length}
-              </span>
-            )}
-          </button>
+          {can('tab_sales_memo') && (
+            <button
+              type="button"
+              onClick={() => setSalesTab('memo')}
+              className={`px-3.5 py-1.5 rounded-lg font-semibold transition-colors ${
+                salesTab === 'memo' ? 'bg-indigo-500 text-white shadow-xs' : 'text-slate-500 hover:text-slate-900'
+              }`}
+            >
+              Sale Memo
+            </button>
+          )}
+          {can('tab_sales_counter') && (
+            <button
+              type="button"
+              onClick={() => setSalesTab('counter')}
+              className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg font-semibold transition-colors ${
+                salesTab === 'counter' ? 'bg-emerald-600 text-white shadow-xs' : 'text-slate-500 hover:text-slate-900'
+              }`}
+            >
+              <Banknote className="w-3.5 h-3.5" />
+              <span>Cash Counter (নগদ)</span>
+              {(counterData?.open_count ?? 0) > 0 && (
+                <span
+                  className={`px-1.5 py-0.2 rounded-full text-[10px] font-bold tabular-nums ${
+                    salesTab === 'counter' ? 'bg-emerald-500 text-white' : 'bg-emerald-50 text-emerald-700'
+                  }`}
+                >
+                  {counterData!.open_count} · ৳{Math.round(counterData!.open_total)}
+                </span>
+              )}
+            </button>
+          )}
+          {can('tab_sales_drafts') && (
+            <button
+              type="button"
+              onClick={() => setSalesTab('drafts')}
+              className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg font-semibold transition-colors ${
+                salesTab === 'drafts' ? 'bg-amber-500 text-white shadow-xs' : 'text-slate-500 hover:text-slate-900'
+              }`}
+            >
+              <FileText className="w-3.5 h-3.5" />
+              <span>Drafts</span>
+              {drafts.length > 0 && (
+                <span
+                  className={`px-1.5 py-0.2 rounded-full text-[10px] font-bold ${
+                    salesTab === 'drafts' ? 'bg-amber-400 text-slate-950' : 'bg-amber-50 text-amber-700'
+                  }`}
+                >
+                  {drafts.length}
+                </span>
+              )}
+            </button>
+          )}
         </div>
       </div>
 
@@ -1801,8 +1812,14 @@ export default function SalesPage() {
                           blockOutOfStock={preventNegativeStock && !editingDraftId}
                           extraCreditByVariant={editingId ? editOrigQtyByVariant : undefined}
                         />
+                        {/* Live Cost Price badge for Admin & Managers granted view_cost (hidden on print) */}
+                        {canSeeCost && !showProfit && v && cost > 0 && (
+                          <div className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-indigo-50 text-indigo-700 border border-indigo-200/80 text-[11px] font-semibold mt-1 print:hidden tabular-nums">
+                            <span>Cost: ৳{cost.toFixed(2)}/{isCoilUnit(v.unit) ? (l.sell_unit || 'Coil') : (v.unit || 'Pcs')}</span>
+                          </div>
+                        )}
                         {showProfit && v && netUnit > 0 && (
-                          <div className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[11px] font-medium mt-1 ${
+                          <div className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[11px] font-medium mt-1 print:hidden ${
                             marginPct < 0
                               ? 'bg-rose-50 text-rose-700 border-rose-200'
                               : isLowMargin
@@ -1813,7 +1830,7 @@ export default function SalesPage() {
                               ? `Loss: -৳${Math.abs(netUnit - cost).toFixed(2)}/unit · Cost: ৳${cost.toFixed(2)}`
                               : isLowMargin
                               ? `Low Margin: ${marginPct.toFixed(1)}% (+৳${(netUnit - cost).toFixed(2)}/unit · Cost: ৳${cost.toFixed(2)})`
-                              : `Margin: ${marginPct.toFixed(1)}% (+৳${(netUnit - cost).toFixed(2)}/unit)`}    </div>
+                              : `Margin: ${marginPct.toFixed(1)}% (+৳${(netUnit - cost).toFixed(2)}/unit · Cost: ৳${cost.toFixed(2)})`}    </div>
                         )}
                         {showProfit && v?.batches && v.batches.length > 1 && (
                           <div className="text-[11px] text-blue-600 mt-0.5">
@@ -1854,12 +1871,22 @@ export default function SalesPage() {
                           )}    </div>
                       </td>
                       <td className="py-2 pr-2">
-                        <NumInput
-                          min={0}
-                          value={l.unit_price}
-                          onChange={(val) => updateLine(idx, { unit_price: val })}
-                          className="w-full px-2 py-1.5 rounded-lg border border-slate-300 text-sm"
-                        />
+                        {!canEditPrice && v && Number(v.sale_price || 0) > 0 ? (
+                          <div
+                            title="Fixed catalog price (only Admin or permitted user can change)"
+                            className="w-full px-2 py-1.5 rounded-lg border border-slate-200 bg-slate-100 text-slate-600 text-sm font-semibold tabular-nums flex items-center justify-between gap-1 select-none"
+                          >
+                            <span>{Number(l.unit_price || 0).toFixed(2)}</span>
+                            <Lock className="w-3 h-3 text-slate-400 shrink-0 print:hidden" />
+                          </div>
+                        ) : (
+                          <NumInput
+                            min={0}
+                            value={l.unit_price}
+                            onChange={(val) => updateLine(idx, { unit_price: val })}
+                            className="w-full px-2 py-1.5 rounded-lg border border-slate-300 text-sm"
+                          />
+                        )}
                       </td>
                       <td className="py-2 text-right font-semibold">{lineTotal.toFixed(2)}</td>
                       <td className="py-2 text-center text-xs">
@@ -1984,21 +2011,23 @@ export default function SalesPage() {
                   )}
                 </div>
 
-                <div className="px-3.5 py-2 space-y-1">
-                  <div className="flex justify-between items-center gap-2 text-slate-600">
-                    <span className="text-xs">− Less / Commission</span>
-                    <NumInput
-                      value={lessCommission}
-                      onChange={(val) => setLessCommission(String(val))}
-                      className="w-24 px-2.5 py-1 rounded-lg border border-[#e6e9f2] bg-white text-right text-xs font-semibold text-rose-600 focus:border-indigo-400 focus:outline-none"
-                    />
-                  </div>
-                  {lessHighWarn && (
-                    <div className="text-[10.5px] text-amber-700 flex items-center gap-1 font-medium">
-                      <AlertTriangle className="w-3 h-3 shrink-0" /> High discount — did you mean Cash Received?
+                {canDiscount && (
+                  <div className="px-3.5 py-2 space-y-1">
+                    <div className="flex justify-between items-center gap-2 text-slate-600">
+                      <span className="text-xs">− Less / Commission</span>
+                      <NumInput
+                        value={lessCommission}
+                        onChange={(val) => setLessCommission(String(val))}
+                        className="w-24 px-2.5 py-1 rounded-lg border border-[#e6e9f2] bg-white text-right text-xs font-semibold text-rose-600 focus:border-indigo-400 focus:outline-none"
+                      />
                     </div>
-                  )}
-                </div>
+                    {lessHighWarn && (
+                      <div className="text-[10.5px] text-amber-700 flex items-center gap-1 font-medium">
+                        <AlertTriangle className="w-3 h-3 shrink-0" /> High discount — did you mean Cash Received?
+                      </div>
+                    )}
+                  </div>
+                )}
 
                 <div className="flex justify-between items-center px-3.5 py-2.5 bg-white">
                   <span className="font-semibold text-slate-700">This Bill Total</span>
@@ -2601,29 +2630,33 @@ export default function SalesPage() {
                           >
                             <Eye className="w-4 h-4" />
                           </button>
-                          <button
-                            type="button"
-                            onClick={() => startEdit(s.id)}
-                            title="Edit Memo"
-                            className="p-1.5 rounded-lg text-amber-600 hover:bg-amber-50"
-                          >
-                            <Edit2 className="w-4 h-4" />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setShareTarget({
-                                type: 'sale_memo',
-                                key: s.id,
-                                label: `Sales Memo #${s.memo_no}`,
-                                sublabel: `${s.date} · ${s.customer_display_name || s.customer_name || 'Walk-in'}`,
-                              })
-                            }
-                            title="Share Memo Link (WhatsApp / Messenger / SMS / Email)"
-                            className="p-1.5 rounded-lg text-emerald-600 hover:bg-emerald-50"
-                          >
-                            <Share2 className="w-4 h-4" />
-                          </button>
+                          {canEditDelete && (
+                            <button
+                              type="button"
+                              onClick={() => startEdit(s.id)}
+                              title="Edit Memo"
+                              className="p-1.5 rounded-lg text-amber-600 hover:bg-amber-50"
+                            >
+                              <Edit2 className="w-4 h-4" />
+                            </button>
+                          )}
+                          {canShareLinks && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setShareTarget({
+                                  type: 'sale_memo',
+                                  key: s.id,
+                                  label: `Sales Memo #${s.memo_no}`,
+                                  sublabel: `${s.date} · ${s.customer_display_name || s.customer_name || 'Walk-in'}`,
+                                })
+                              }
+                              title="Share Memo Link (WhatsApp / Messenger / SMS / Email)"
+                              className="p-1.5 rounded-lg text-emerald-600 hover:bg-emerald-50"
+                            >
+                              <Share2 className="w-4 h-4" />
+                            </button>
+                          )}
                           <button
                             type="button"
                             onClick={async () => {

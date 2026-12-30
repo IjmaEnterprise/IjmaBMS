@@ -1,5 +1,6 @@
 import { Hono } from 'hono';
-import { authMiddleware, requireRole } from '../middleware/auth';
+import { authMiddleware, requirePerm } from '../middleware/auth';
+import { hasPerm } from '../lib/permissions';
 import { ensureReferrerTables, importAndLinkPastReferences } from '../lib/referrers';
 import { logAudit } from '../lib/audit';
 import type { AppVariables, Env } from '../types';
@@ -12,7 +13,7 @@ const MAX_PHOTO_CHARS = 350_000; // ~250 KB base64 safety cap
 referrers.get('/', async (c) => {
   await ensureReferrerTables(c.env.DB);
   const user = c.get('user');
-  const hideProfit = user.role === 'sales';
+  const hideProfit = !hasPerm(user, 'view_profit');
 
   const from = (c.req.query('from') || '').trim().slice(0, 10);
   const to = (c.req.query('to') || '').trim().slice(0, 10);
@@ -155,7 +156,7 @@ referrers.get('/:id', async (c) => {
   await ensureReferrerTables(c.env.DB);
   const id = Number(c.req.param('id'));
   const user = c.get('user');
-  const hideProfit = user.role === 'sales';
+  const hideProfit = !hasPerm(user, 'view_profit');
 
   const from = (c.req.query('from') || '').trim().slice(0, 10);
   const to = (c.req.query('to') || '').trim().slice(0, 10);
@@ -235,7 +236,7 @@ referrers.get('/:id', async (c) => {
   });
 });
 
-referrers.post('/', requireRole('admin', 'sales', 'accounts'), async (c) => {
+referrers.post('/', requirePerm('tab_khata_technicians'), async (c) => {
   await ensureReferrerTables(c.env.DB);
   const user = c.get('user');
   const body = await c.req.json<{
@@ -290,7 +291,7 @@ referrers.post('/', requireRole('admin', 'sales', 'accounts'), async (c) => {
   return c.json({ id: newId }, 201);
 });
 
-referrers.patch('/:id', requireRole('admin', 'sales', 'accounts'), async (c) => {
+referrers.patch('/:id', requirePerm('tab_khata_technicians'), async (c) => {
   await ensureReferrerTables(c.env.DB);
   const id = Number(c.req.param('id'));
   const user = c.get('user');
@@ -356,7 +357,7 @@ referrers.patch('/:id', requireRole('admin', 'sales', 'accounts'), async (c) => 
   return c.json({ ok: true });
 });
 
-referrers.delete('/:id', requireRole('admin'), async (c) => {
+referrers.delete('/:id', requirePerm('edit_delete_records'), async (c) => {
   await ensureReferrerTables(c.env.DB);
   const id = Number(c.req.param('id'));
   const user = c.get('user');
@@ -367,7 +368,7 @@ referrers.delete('/:id', requireRole('admin'), async (c) => {
   return c.json({ ok: true });
 });
 
-referrers.post('/import-past', requireRole('admin', 'accounts'), async (c) => {
+referrers.post('/import-past', requirePerm('tab_khata_technicians'), async (c) => {
   const result = await importAndLinkPastReferences(c.env.DB);
   return c.json(result);
 });

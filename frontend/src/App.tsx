@@ -1,5 +1,6 @@
 import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
 import { AuthProvider, useAuth } from './AuthContext';
+import { firstAllowedRoute } from './lib/permissions';
 import Layout from './components/Layout';
 import LoginPage from './pages/LoginPage';
 import DashboardPage from './pages/DashboardPage';
@@ -16,7 +17,7 @@ import SalesPage from './pages/SalesPage';
 import CashBookPage from './pages/CashBookPage';
 
 function AppRoutes() {
-  const { user, loading } = useAuth();
+  const { user, loading, can } = useAuth();
 
   if (loading) {
     return (
@@ -30,29 +31,25 @@ function AppRoutes() {
     return <LoginPage />;
   }
 
-  const canAccounts = user.role === 'admin' || user.role === 'accounts';
+  const fallback = firstAllowedRoute(user);
 
   return (
     <Routes>
       <Route element={<Layout />}>
-        <Route path="/" element={<DashboardPage />} />
-        <Route path="/products" element={<ProductsPage />} />
-        <Route path="/sales" element={<SalesPage />} />
-        <Route path="/purchases" element={canAccounts ? <PurchasesPage /> : <Navigate to="/" replace />} />
-        <Route path="/customers" element={<CustomersPage />} />
-        <Route path="/expenses" element={canAccounts ? <ExpensesPage /> : <Navigate to="/" replace />} />
-        <Route path="/mobile-services" element={<MobileServicesPage />} />
-        {/* Duplicate Day-Book redirected cleanly to the unified Cash & Credit Book */}
-        <Route path="/daybook" element={<Navigate to="/cash" replace />} />
-        <Route path="/returns" element={<ReturnsPage />} />
-        <Route path="/balance-sheet" element={canAccounts ? <BalanceSheetPage /> : <Navigate to="/" replace />} />
-        <Route path="/cash" element={canAccounts ? <CashBookPage /> : <Navigate to="/" replace />} />
-        <Route path="/reports" element={canAccounts ? <ReportsPage /> : <Navigate to="/" replace />} />
-        <Route
-          path="/settings"
-          element={user.role === 'admin' ? <SettingsPage /> : <Navigate to="/" replace />}
-        />
-        <Route path="*" element={<Navigate to="/" replace />} />
+        <Route path="/" element={can('page_dashboard') ? <DashboardPage /> : <Navigate to={fallback} replace />} />
+        <Route path="/products" element={can('page_products') ? <ProductsPage /> : <Navigate to={fallback} replace />} />
+        <Route path="/sales" element={can('page_sales') ? <SalesPage /> : <Navigate to={fallback} replace />} />
+        <Route path="/purchases" element={can('page_purchases') ? <PurchasesPage /> : <Navigate to={fallback} replace />} />
+        <Route path="/customers" element={can('page_customers') ? <CustomersPage /> : <Navigate to={fallback} replace />} />
+        <Route path="/expenses" element={can('page_expenses') ? <ExpensesPage /> : <Navigate to={fallback} replace />} />
+        <Route path="/mobile-services" element={can('page_mobile') ? <MobileServicesPage /> : <Navigate to={fallback} replace />} />
+        <Route path="/daybook" element={<Navigate to={can('page_cash') ? '/cash' : fallback} replace />} />
+        <Route path="/returns" element={can('page_returns') ? <ReturnsPage /> : <Navigate to={fallback} replace />} />
+        <Route path="/balance-sheet" element={can('page_capital') ? <BalanceSheetPage /> : <Navigate to={fallback} replace />} />
+        <Route path="/cash" element={can('page_cash') ? <CashBookPage /> : <Navigate to={fallback} replace />} />
+        <Route path="/reports" element={can('page_reports') ? <ReportsPage /> : <Navigate to={fallback} replace />} />
+        <Route path="/settings" element={can('page_settings') ? <SettingsPage /> : <Navigate to={fallback} replace />} />
+        <Route path="*" element={<Navigate to={fallback} replace />} />
       </Route>
     </Routes>
   );

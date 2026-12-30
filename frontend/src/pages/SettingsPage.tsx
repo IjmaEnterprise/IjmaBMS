@@ -31,6 +31,14 @@ import {
 } from 'lucide-react';
 import { api } from '../api';
 import { useAuth } from '../AuthContext';
+import UserPermissionsModal from '../components/UserPermissionsModal';
+import {
+  ROLE_LABELS,
+  summarizePermissions,
+  type BoolPermKey,
+  type Role,
+  type UserPermissions,
+} from '../lib/permissions';
 
 interface Account {
   id: number;
@@ -45,8 +53,9 @@ interface UserRow {
   id: number;
   name: string;
   username: string;
-  role: 'admin' | 'sales' | 'accounts';
+  role: Role;
   is_active: number;
+  permissions: UserPermissions;
 }
 
 interface DiscountGroup {
@@ -120,7 +129,7 @@ const SHARE_TYPE_LABEL: Record<ActiveShareLink['type'], string> = {
 
 export default function SettingsPage() {
   const { t } = useTranslation();
-  const { user: currentUser } = useAuth();
+  const { user: currentUser, can } = useAuth();
   const outletCtx = useOutletContext<{ privacyMode?: boolean } | null>();
   const privacyMode = Boolean(outletCtx?.privacyMode);
   const m = (n: number) => (privacyMode ? '৳ •••' : `৳ ${fmt2(n)}`);
@@ -157,8 +166,10 @@ export default function SettingsPage() {
     name: '',
     username: '',
     password: '',
-    role: 'sales' as 'admin' | 'sales' | 'accounts',
+    role: 'sales' as Role,
   });
+  const [permUser, setPermUser] = useState<UserRow | null>(null);
+  const [permSaving, setPermSaving] = useState(false);
   const [pwdUser, setPwdUser] = useState<UserRow | null>(null);
   const [pwdValue, setPwdValue] = useState('');
   const [pwdShow, setPwdShow] = useState(false);
@@ -193,7 +204,7 @@ export default function SettingsPage() {
       setSettings(s);
       setSavedSettingsSnapshot(JSON.stringify(s));
     });
-    api<{ accounts: Account[] }>('/api/settings/accounts').then((r) => setAccounts(r.accounts || []));
+    api<{ accounts: Account[] }>('/api/settings/accounts?all=1').then((r) => setAccounts(r.accounts || []));
     api<{ users: UserRow[] }>('/api/users').then((r) => setUsers(r.users || [])).catch(() => {});
     api<{ items: DiscountGroup[] }>('/api/catalog/discount-groups').then((r) => setGroups(r.items || []));
     api<{ items: Brand[] }>('/api/catalog/brands').then((r) => setBrands(r.items || []));
@@ -282,13 +293,31 @@ export default function SettingsPage() {
     }
   };
 
-  const updateUser = async (u: UserRow, patch: { role?: UserRow['role']; is_active?: number }) => {
+  const updateUser = async (u: UserRow, patch: { role?: Role; is_active?: number; permissions?: UserPermissions }) => {
     try {
       await api(`/api/users/${u.id}`, { method: 'PATCH', body: JSON.stringify(patch) });
       flash('ok', `Updated @${u.username}.`);
       loadAll();
     } catch (err) {
       flash('error', err instanceof Error ? err.message : 'Failed to update user');
+    }
+  };
+
+  const saveUserPermissions = async (nextRole: Role, nextPerms: UserPermissions) => {
+    if (!permUser || permSaving) return;
+    setPermSaving(true);
+    try {
+      await api(`/api/users/${permUser.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ role: nextRole, permissions: nextPerms }),
+      });
+      flash('ok', `Permissions updated for @${permUser.username} (${ROLE_LABELS[nextRole]}).`);
+      setPermUser(null);
+      loadAll();
+    } catch (err) {
+      flash('error', err instanceof Error ? err.message : 'Failed to save permissions');
+    } finally {
+      setPermSaving(false);
     }
   };
 
@@ -527,15 +556,17 @@ export default function SettingsPage() {
   const safeAuditPage = Math.min(auditPage, auditTotalPages);
   const pagedAudit = filteredAudit.slice((safeAuditPage - 1) * perPage, safeAuditPage * perPage);
 
-  const navItems: Array<{ id: Tab; label: string; desc: string; icon: typeof Store; badge?: number }> = [
-    { id: 'shop', label: 'Shop & Print', desc: 'Store info & memo header', icon: Store },
-    { id: 'pricing', label: 'Pricing & Rules', desc: 'Margins, Goj & stock guard', icon: Percent },
-    { id: 'accounts', label: 'Accounts', desc: 'Cash, Bank, MFS & SIMs', icon: Wallet, badge: accounts.length },
-    { id: 'catalog', label: 'Groups & Brands', desc: 'Discount tiers & companies', icon: Tag },
-    { id: 'users', label: 'Team & Passwords', desc: 'Roles, access & passwords', icon: Users, badge: users.length },
-    { id: 'shared', label: 'Shared Links', desc: 'Live Cloudflare portal links', icon: Share2, badge: activeLinks.length },
-    { id: 'controls', label: 'Backup & Audit', desc: 'SQL/JSON, locks & activity', icon: ShieldCheck },
+  const allNavItems: Array<{ id: Tab; perm: BoolPermKey; label: string; desc: string; icon: typeof Store; badge?: number }> = [
+    { id: 'shop', perm: 'tab_settings_shop', label: 'Shop & Print', desc: 'Store info & memo header', icon: Store },
+    { id: 'pricing', perm: 'tab_settings_pricing', label: 'Pricing & Rules', desc: 'Margins, Goj & stock guard', icon: Percent },
+    { id: 'accounts', perm: 'tab_settings_accounts', label: 'Accounts', desc: 'Cash, Bank, MFS & SIMs', icon: Wallet, badge: accounts.length },
+    { id: 'catalog', perm: 'tab_settings_catalog', label: 'Groups & Brands', desc: 'Discount tiers & companies', icon: Tag },
+    { id: 'users', perm: 'tab_settings_users', label: 'Team & Passwords', desc: 'Roles, permissions & logins', icon: Users, badge: users.length },
+    { id: 'shared', perm: 'tab_settings_shared', label: 'Shared Links', desc: 'Live Cloudflare portal links', icon: Share2, badge: activeLinks.length },
+    { id: 'controls', perm: 'tab_settings_controls', label: 'Backup & Audit', desc: 'SQL/JSON, locks & activity', icon: ShieldCheck },
   ];
+  const navItems = allNavItems.filter((it) => can(it.perm));
+  const activeTabId: Tab = navItems.some((it) => it.id === tab) ? tab : (navItems[0]?.id ?? 'shop');
 
   return (
     <div className="space-y-5 max-w-6xl">
@@ -618,7 +649,7 @@ export default function SettingsPage() {
           {/* =============================================================== */}
           {/* 1. SHOP & PRINT MEMO (with Live Letterhead Preview)             */}
           {/* =============================================================== */}
-          {tab === 'shop' && (
+          {activeTabId === 'shop' && (
             <form onSubmit={saveShopSettings} className={cardCls}>
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
@@ -744,7 +775,7 @@ export default function SettingsPage() {
           {/* =============================================================== */}
           {/* 2. PRICING, COMMISSIONS & INVENTORY PROTECTION                  */}
           {/* =============================================================== */}
-          {tab === 'pricing' && (
+          {activeTabId === 'pricing' && (
             <form onSubmit={saveShopSettings} className={cardCls}>
               <div>
                 <h2 className="text-base font-bold text-slate-900">Pricing, Commissions &amp; Stock Rules</h2>
@@ -898,7 +929,7 @@ export default function SettingsPage() {
           {/* =============================================================== */}
           {/* 3. PAYMENT ACCOUNTS                                             */}
           {/* =============================================================== */}
-          {tab === 'accounts' && (
+          {activeTabId === 'accounts' && (
             <div className={cardCls}>
               <div className="flex flex-wrap items-start justify-between gap-3">
                 <div>
@@ -1073,7 +1104,7 @@ export default function SettingsPage() {
           {/* =============================================================== */}
           {/* 4. DISCOUNT GROUPS & BRANDS                                     */}
           {/* =============================================================== */}
-          {tab === 'catalog' && (
+          {activeTabId === 'catalog' && (
             <div className="space-y-5">
               {/* Discount Groups */}
               <div className={cardCls}>
@@ -1288,12 +1319,12 @@ export default function SettingsPage() {
           {/* =============================================================== */}
           {/* 5. TEAM USERS, ROLES & PASSWORD RESET                           */}
           {/* =============================================================== */}
-          {tab === 'users' && (
+          {activeTabId === 'users' && (
             <div className={cardCls}>
               <div>
-                <h2 className="text-base font-bold text-slate-900">Team Users &amp; Passwords</h2>
+                <h2 className="text-base font-bold text-slate-900">Team Users, Roles &amp; Granular Permissions</h2>
                 <p className="text-xs text-slate-400">
-                  Admin (full access) · Accounts (cash, expenses, due, profit) · Sales (orders &amp; collections, cost/profit hidden)
+                  Create Admin, Manager, Accounts, or Salesman accounts — click <b>Permissions</b> on any user to choose exact menus, tabs, accounts, Cost/Profit &amp; Price locks
                 </p>
               </div>
 
@@ -1304,31 +1335,44 @@ export default function SettingsPage() {
                   return (
                     <div key={u.id} className="py-3.5 space-y-2.5">
                       <div className="flex flex-wrap items-center justify-between gap-3 text-sm">
-                        <div className="flex items-center gap-2.5">
-                          <div className="w-9 h-9 rounded-full bg-indigo-50 text-indigo-600 font-bold text-xs flex items-center justify-center">
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <div className="w-9 h-9 rounded-full bg-indigo-50 text-indigo-600 font-bold text-xs flex items-center justify-center shrink-0">
                             {(u.name || 'U').slice(0, 2).toUpperCase()}
                           </div>
-                          <div>
-                            <div className="font-semibold text-slate-800 flex items-center gap-1.5">
+                          <div className="min-w-0">
+                            <div className="font-semibold text-slate-800 flex flex-wrap items-center gap-1.5">
                               <span>{u.name}</span>
+                              <span className="text-xs text-slate-400 font-normal">@{u.username}</span>
                               {isSelf && (
                                 <span className="px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-600 text-[10px] font-bold">You</span>
                               )}
                             </div>
-                            <div className="text-xs text-slate-400">@{u.username}</div>
+                            <div className="text-[11px] text-slate-500 mt-0.5 truncate">
+                              {summarizePermissions(u.role, u.permissions)}
+                            </div>
                           </div>
                         </div>
                         <div className="flex flex-wrap items-center gap-2">
                           <select
                             value={u.role}
-                            disabled={isSelf}
-                            onChange={(e) => updateUser(u, { role: e.target.value as UserRow['role'] })}
+                            disabled={isSelf || (u.role === 'admin' && currentUser?.role !== 'admin')}
+                            onChange={(e) => updateUser(u, { role: e.target.value as Role })}
                             className="px-2.5 py-1 rounded-lg bg-[#f8f9fc] border border-[#eceef5] text-xs font-semibold text-slate-700 disabled:opacity-60"
                           >
-                            <option value="admin">Admin</option>
+                            {currentUser?.role === 'admin' && <option value="admin">Admin</option>}
+                            <option value="manager">Manager</option>
                             <option value="accounts">Accounts</option>
-                            <option value="sales">Sales</option>
+                            <option value="sales">Salesman</option>
                           </select>
+                          {u.role !== 'admin' && (
+                            <button
+                              type="button"
+                              onClick={() => setPermUser(u)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-indigo-50 hover:bg-indigo-500 text-indigo-700 hover:text-white text-xs font-bold transition"
+                            >
+                              <ShieldCheck className="w-3.5 h-3.5" /> Permissions
+                            </button>
+                          )}
                           <button
                             type="button"
                             onClick={() => {
@@ -1343,7 +1387,7 @@ export default function SettingsPage() {
                             }}
                             className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#f4f5fb] hover:bg-indigo-50 text-slate-700 hover:text-indigo-700 text-xs font-semibold transition"
                           >
-                            <KeyRound className="w-3 h-3" /> {isSelf ? 'Change Password' : 'Reset Password'}
+                            <KeyRound className="w-3 h-3" /> {isSelf ? 'Change Password' : 'Password'}
                           </button>
                           <button
                             type="button"
@@ -1418,12 +1462,13 @@ export default function SettingsPage() {
                   <label className="block text-[11px] font-semibold text-slate-500 mb-1">{t('role')} *</label>
                   <select
                     value={newUser.role}
-                    onChange={(e) => setNewUser({ ...newUser, role: e.target.value as 'admin' | 'sales' | 'accounts' })}
+                    onChange={(e) => setNewUser({ ...newUser, role: e.target.value as Role })}
                     className={inputCls}
                   >
-                    <option value="sales">Sales</option>
+                    <option value="sales">Salesman</option>
+                    <option value="manager">Manager</option>
                     <option value="accounts">Accounts</option>
-                    <option value="admin">Admin</option>
+                    {currentUser?.role === 'admin' && <option value="admin">Admin</option>}
                   </select>
                 </div>
                 <button
@@ -1439,7 +1484,7 @@ export default function SettingsPage() {
           {/* =============================================================== */}
           {/* 6. ACTIVE SHARED LINKS (ISOLATED CLOUDFLARE PORTAL MANAGER)     */}
           {/* =============================================================== */}
-          {tab === 'shared' && (
+          {activeTabId === 'shared' && (
             <div className={cardCls}>
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div>
@@ -1548,7 +1593,7 @@ export default function SettingsPage() {
           {/* =============================================================== */}
           {/* 7. BACKUP, PERIOD LOCKS, FIFO RECONCILIATION & AUDIT LOG        */}
           {/* =============================================================== */}
-          {tab === 'controls' && (
+          {activeTabId === 'controls' && (
             <div className="space-y-5">
               {/* Database Backup & Verified Restore */}
               <div className={cardCls}>
@@ -1896,6 +1941,16 @@ export default function SettingsPage() {
           )}
         </div>
       </div>
+
+      {permUser && (
+        <UserPermissionsModal
+          user={permUser}
+          accounts={accounts}
+          saving={permSaving}
+          onClose={() => !permSaving && setPermUser(null)}
+          onSave={saveUserPermissions}
+        />
+      )}
 
       {restoring && (
         <div className="fixed inset-0 bg-slate-900/50 backdrop-blur-[2px] z-50 flex items-center justify-center p-4">

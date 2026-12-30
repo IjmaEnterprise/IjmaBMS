@@ -1,6 +1,6 @@
 import { Hono } from 'hono';
 import type { AppVariables, Env } from '../types';
-import { authMiddleware, requireRole } from '../middleware/auth';
+import { authMiddleware, requirePerm } from '../middleware/auth';
 import { syncAccountBalances } from '../lib/cashflow';
 
 const mobile = new Hono<{ Bindings: Env; Variables: AppVariables }>();
@@ -397,7 +397,7 @@ mobile.put('/tx/:id', async (c) => {
 });
 
 // Reverse a completed transaction (audit-safe, requires reason, never hard-deletes)
-mobile.post('/tx/:id/reverse', requireRole('admin', 'accounts'), async (c) => {
+mobile.post('/tx/:id/reverse', requirePerm('edit_delete_records'), async (c) => {
   const user = c.get('user');
   const id = Number(c.req.param('id'));
   let reason = '';
@@ -457,7 +457,7 @@ mobile.post('/tx/:id/reverse', requireRole('admin', 'accounts'), async (c) => {
 });
 
 // Admin-only Restore (Undo Reversal) — restores original transaction, cleans up reversal audit row & re-syncs balances
-mobile.post('/tx/:id/restore', requireRole('admin'), async (c) => {
+mobile.post('/tx/:id/restore', requirePerm('edit_delete_records'), async (c) => {
   const user = c.get('user');
   const id = Number(c.req.param('id'));
   const tx = await c.env.DB.prepare('SELECT * FROM mobile_transactions WHERE id = ?')
@@ -593,7 +593,7 @@ mobile.post('/transfer', async (c) => {
 });
 
 // Account Reconciliation
-mobile.post('/reconcile', requireRole('admin', 'accounts'), async (c) => {
+mobile.post('/reconcile', requirePerm('page_mobile'), async (c) => {
   const user = c.get('user');
   const body = await c.req.json<{
     account_id: number;
@@ -974,7 +974,7 @@ mobile.delete('/cards/tx/:id', async (c) => {
 });
 
 // Admin: Add new MFS / Flexiload SIM Wallet (with optional logo image & group)
-mobile.post('/wallets', requireRole('admin'), async (c) => {
+mobile.post('/wallets', requirePerm('tab_settings_accounts'), async (c) => {
   await ensureAccountWalletColumns(c.env.DB);
   const user = c.get('user');
   const body = await c.req.json<{
@@ -1006,7 +1006,7 @@ mobile.post('/wallets', requireRole('admin'), async (c) => {
 });
 
 // Admin: Edit MFS / Flexiload Wallet (rename, change group, upload/remove logo, hide/show)
-mobile.patch('/wallets/:id', requireRole('admin'), async (c) => {
+mobile.patch('/wallets/:id', requirePerm('tab_settings_accounts'), async (c) => {
   await ensureAccountWalletColumns(c.env.DB);
   const id = Number(c.req.param('id'));
   const user = c.get('user');

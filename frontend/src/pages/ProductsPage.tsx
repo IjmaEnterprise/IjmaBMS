@@ -138,12 +138,15 @@ const inputCls =
 
 export default function ProductsPage() {
   const { t } = useTranslation();
-  const { user } = useAuth();
+  const { can } = useAuth();
   const outletCtx = useOutletContext<{ privacyMode?: boolean } | null>();
   const privacyMode = Boolean(outletCtx?.privacyMode);
-  const isAdmin = user?.role === 'admin';
-  const hideCost = user?.role === 'sales';
-  const showFinancials = isAdmin && !privacyMode;
+  const canEditPrice = can('edit_price_margin');
+  const canEditRecords = can('edit_delete_records');
+  const canViewCost = can('view_cost');
+  const isAdmin = canViewCost;
+  const hideCost = !canViewCost;
+  const showFinancials = canViewCost && !privacyMode;
   const fileRef = useRef<HTMLInputElement>(null);
 
   const [variants, setVariants] = useState<VariantRow[]>([]);
@@ -1566,7 +1569,7 @@ export default function ProductsPage() {
                       </td>
                     )}
                     <td className="px-3 py-3 text-right">
-                      {isAdmin && !isArchived ? (
+                      {canEditPrice && !isArchived ? (
                         <button
                           type="button"
                           onClick={() => {
@@ -1630,7 +1633,7 @@ export default function ProductsPage() {
                       >
                         <History className="w-3.5 h-3.5" />
                       </button>
-                      {isAdmin && (
+                      {canEditRecords && (
                         <>
                           {!isArchived && (
                             <>
