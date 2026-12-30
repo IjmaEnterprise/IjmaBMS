@@ -205,6 +205,50 @@ export default function CustomersPage() {
     }
   }, [tab]);
 
+  const openPartyLedger = async (p: Party, targetTab: 'customers' | 'suppliers' = tab === 'suppliers' ? 'suppliers' : 'customers') => {
+    setLedgerParty(p);
+    setLedgerLoading(true);
+    setLedgerTab('memos');
+    setMemoStatusFilter('all');
+    setDraftAllocs({});
+    setAllocMode('fifo');
+    setPayNotice('');
+    setPayNetErr('');
+    setPayReqId(makePayReqId());
+    setAssigningPay(null);
+    setPayForm({
+      payment_type: 'due_payment',
+      amount: '',
+      account_id: '1',
+      paid_at: new Date().toISOString().slice(0, 16),
+      note: '',
+    });
+    try {
+      const pType = targetTab === 'suppliers' ? 'supplier' : 'customer';
+      const [payRes, accRes] = await Promise.all([
+        api<{ items: PartyPaymentRow[]; memos: PartyMemoRow[] }>(`/api/parties/${pType}/${p.id}/payments`),
+        api<{ accounts: { id: number; name: string }[] }>('/api/settings/accounts'),
+      ]);
+      setPayments(payRes.items || []);
+      setMemos(payRes.memos || []);
+      setAccounts(accRes.accounts || []);
+    } finally {
+      setLedgerLoading(false);
+    }
+  };
+
+  // Deep-link support: /customers?tab=suppliers&open=12 opens that supplier's Khata automatically
+  useEffect(() => {
+    const openId = Number(searchParams.get('open') || 0);
+    if (!openId || tab === 'referrers' || loading || items.length === 0) return;
+    const match = items.find((x) => x.id === openId);
+    if (!match) return;
+    const nextParams = new URLSearchParams(searchParams);
+    nextParams.delete('open');
+    setSearchParams(nextParams, { replace: true });
+    openPartyLedger(match, tab);
+  }, [items, loading, tab, searchParams]);
+
   const refreshLedger = async (partyId: number) => {
     const pType = tab === 'suppliers' ? 'supplier' : 'customer';
     const [payRes, listRes] = await Promise.all([
@@ -858,37 +902,7 @@ export default function CustomersPage() {
                     <td className="px-5 py-3 text-right space-x-1 whitespace-nowrap">
                       <button
                         type="button"
-                        onClick={async () => {
-                          setLedgerParty(p);
-                          setLedgerLoading(true);
-                          setLedgerTab('memos');
-                          setMemoStatusFilter('all');
-                          setDraftAllocs({});
-                          setAllocMode('fifo');
-                          setPayNotice('');
-                          setPayNetErr('');
-                          setPayReqId(makePayReqId());
-                          setAssigningPay(null);
-                          setPayForm({
-                            payment_type: 'due_payment',
-                            amount: '',
-                            account_id: '1',
-                            paid_at: new Date().toISOString().slice(0, 16),
-                            note: '',
-                          });
-                          try {
-                            const pType = tab === 'suppliers' ? 'supplier' : 'customer';
-                            const [payRes, accRes] = await Promise.all([
-                              api<{ items: PartyPaymentRow[]; memos: PartyMemoRow[] }>(`/api/parties/${pType}/${p.id}/payments`),
-                              api<{ accounts: { id: number; name: string }[] }>('/api/settings/accounts'),
-                            ]);
-                            setPayments(payRes.items || []);
-                            setMemos(payRes.memos || []);
-                            setAccounts(accRes.accounts || []);
-                          } finally {
-                            setLedgerLoading(false);
-                          }
-                        }}
+                        onClick={() => openPartyLedger(p)}
                         className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-indigo-50 hover:bg-indigo-500 text-indigo-600 hover:text-white text-xs font-semibold transition"
                       >
                         <History className="w-3 h-3" /> Khata / Pay

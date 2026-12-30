@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { Fragment, useEffect, useMemo, useState } from 'react';
 import { Link, useOutletContext } from 'react-router-dom';
 import {
   Landmark,
@@ -81,6 +81,44 @@ interface SupplierPayRow {
   due_paid: number;
   total_paid: number;
   remaining_due: number;
+}
+
+interface SupLedgerMemo {
+  id: number;
+  memo_no: string;
+  date: string;
+  total_amount: number;
+  paid_amount: number;
+  paid_at_memo?: number;
+  later_paid?: number;
+  total_paid?: number;
+  bill_due?: number;
+  due_amount: number;
+  payment_status?: 'paid' | 'partial' | 'unpaid';
+}
+
+interface SupLedgerPayment {
+  id: number;
+  paid_at: string;
+  payment_type: string;
+  memo_type?: string | null;
+  memo_no: string | null;
+  account_name: string | null;
+  amount: number;
+  note: string;
+}
+
+interface SupLedgerEntry {
+  key: string;
+  date: string;
+  sortTs: string;
+  kind: 'opening' | 'memo' | 'payment' | 'return';
+  ref: string;
+  detail: string;
+  billed: number;
+  paid: number;
+  status?: string;
+  runningBalance: number;
 }
 
 interface CapitalRow {
@@ -216,6 +254,48 @@ export default function BalanceSheetPage() {
   const [supSearch, setSupSearch] = useState('');
   const [supPage, setSupPage] = useState(1);
   const [supPerPage, setSupPerPage] = useState(10);
+  const [expandedSupId, setExpandedSupId] = useState<number | null>(null);
+  const [supLedgerFilter, setSupLedgerFilter] = useState<'all' | 'memos' | 'payments'>('all');
+  const [supLedgerPage, setSupLedgerPage] = useState(1);
+  const [supLedgerCache, setSupLedgerCache] = useState<
+    Record<number, { loading: boolean; error?: string; memos: SupLedgerMemo[]; payments: SupLedgerPayment[] }>
+  >({});
+
+  const toggleSupplierQuickView = async (supId: number) => {
+    if (expandedSupId === supId) {
+      setExpandedSupId(null);
+      return;
+    }
+    setExpandedSupId(supId);
+    setSupLedgerFilter('all');
+    setSupLedgerPage(1);
+    const cached = supLedgerCache[supId];
+    if (cached && !cached.error && !cached.loading) return;
+
+    setSupLedgerCache((prev) => ({
+      ...prev,
+      [supId]: { loading: true, memos: prev[supId]?.memos || [], payments: prev[supId]?.payments || [] },
+    }));
+    try {
+      const res = await api<{ items: SupLedgerPayment[]; memos: SupLedgerMemo[] }>(
+        `/api/parties/supplier/${supId}/payments`
+      );
+      setSupLedgerCache((prev) => ({
+        ...prev,
+        [supId]: { loading: false, memos: res.memos || [], payments: res.items || [] },
+      }));
+    } catch (err) {
+      setSupLedgerCache((prev) => ({
+        ...prev,
+        [supId]: {
+          loading: false,
+          error: err instanceof Error ? err.message : 'Failed to load supplier transactions',
+          memos: [],
+          payments: [],
+        },
+      }));
+    }
+  };
 
   const [form, setForm] = useState({
     date: new Date().toISOString().slice(0, 10),
@@ -1304,7 +1384,7 @@ export default function BalanceSheetPage() {
                         Supplier Product Payments &amp; Remaining Due
                       </h2>
                       <p className="text-[11px] text-slate-400">
-                        Total product purchases billed, amount paid, and remaining payable across suppliers
+                        Click any supplier row to inspect purchase memos &amp; payment history inline
                       </p>
                     </div>
                     <div className="flex items-center gap-2 print:hidden">
@@ -1392,33 +1472,328 @@ export default function BalanceSheetPage() {
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-[#f5f6fa] tabular-nums">
-                      {pagedSups.map((s) => (
-                        <tr key={s.id} className="hover:bg-[#f8f9fc]">
-                          <td className="px-5 py-3">
-                            <div className="font-semibold text-slate-800">{s.name}</div>
-                            {s.shop && s.shop !== s.name && <div className="text-[11px] text-slate-400">{s.shop}</div>}
-                          </td>
-                          <td className="px-3 py-3 text-center text-xs text-slate-500">{s.memo_count}</td>
-                          <td className="px-3 py-3 text-right font-medium text-slate-700">{m(s.total_purchased)}</td>
-                          <td className="px-3 py-3 text-right font-semibold text-emerald-600">{m(s.total_paid)}</td>
-                          <td className={`px-3 py-3 text-right font-bold ${s.remaining_due > 0.005 ? 'text-rose-600' : s.remaining_due < -0.005 ? 'text-indigo-600' : 'text-emerald-600'}`}>
-                            {s.remaining_due < -0.005 ? `Adv ${m(Math.abs(s.remaining_due))}` : m(s.remaining_due)}
-                          </td>
-                          <td className="px-4 py-3 text-center">
-                            <span
-                              className={`inline-block px-2 py-0.5 rounded-lg text-[10.5px] font-semibold ${
-                                s.remaining_due <= 0.005
-                                  ? 'bg-emerald-50 text-emerald-600'
-                                  : s.total_paid > 0
-                                  ? 'bg-amber-50 text-amber-700'
-                                  : 'bg-rose-50 text-rose-600'
-                              }`}
+                      {pagedSups.map((s) => {
+                        const isSupOpen = expandedSupId === s.id;
+                        const cache = supLedgerCache[s.id];
+
+                        // Build unified chronological statement (identical math to backend supplier current_due)
+                        let statementRows: SupLedgerEntry[] = [];
+                        let standalonePayCount = 0;
+                        if (isSupOpen && cache && !cache.loading && !cache.error) {
+                          const raw: Omit<SupLedgerEntry, 'runningBalance'>[] = [];
+                          const openDue = Number(s.opening_due || 0);
+                          if (Math.abs(openDue) > 0.005) {
+                            raw.push({
+                              key: `open-${s.id}`,
+                              date: '—',
+                              sortTs: '0000-00-00 00:00:00',
+                              kind: 'opening',
+                              ref: 'Opening Due',
+                              detail: 'Brought forward balance',
+                              billed: openDue > 0 ? openDue : 0,
+                              paid: openDue < 0 ? Math.abs(openDue) : 0,
+                            });
+                          }
+                          for (const memo of cache.memos) {
+                            const billed = Number(memo.total_amount || 0);
+                            const day1Paid = Number(memo.paid_amount || 0);
+                            raw.push({
+                              key: `memo-${memo.id}`,
+                              date: memo.date || '',
+                              sortTs: `${memo.date || ''} 00:00:${String(memo.id).padStart(6, '0')}`,
+                              kind: 'memo',
+                              ref: memo.memo_no || `PUR-${memo.id}`,
+                              detail:
+                                day1Paid > 0
+                                  ? `Purchase bill · Paid ${m(day1Paid)} on memo`
+                                  : 'Purchase bill (credit)',
+                              billed,
+                              paid: day1Paid,
+                              status: memo.payment_status,
+                            });
+                          }
+                          for (const pay of cache.payments) {
+                            if (pay.payment_type === 'cash_paid') continue;
+                            standalonePayCount++;
+                            const isRet = pay.memo_type === 'return';
+                            const dStr = String(pay.paid_at || '').slice(0, 10);
+                            raw.push({
+                              key: `pay-${pay.id}`,
+                              date: dStr,
+                              sortTs: `${pay.paid_at || dStr} 99:${String(pay.id).padStart(6, '0')}`,
+                              kind: isRet ? 'return' : 'payment',
+                              ref: isRet
+                                ? `Return ${pay.memo_no || ''}`.trim()
+                                : pay.account_name || 'Cash',
+                              detail:
+                                [pay.memo_no && !isRet ? `For ${pay.memo_no}` : '', pay.note || '']
+                                  .filter(Boolean)
+                                  .join(' · ') || (isRet ? 'Purchase return due adjustment' : 'Supplier due payment'),
+                              billed: 0,
+                              paid: Number(pay.amount || 0),
+                            });
+                          }
+                          raw.sort((a, b) => a.sortTs.localeCompare(b.sortTs));
+                          let running = 0;
+                          const withBal = raw.map((r) => {
+                            running = Math.round((running + r.billed - r.paid) * 100) / 100;
+                            return { ...r, runningBalance: running };
+                          });
+                          statementRows = withBal.reverse();
+                        }
+
+                        const filteredLedger = statementRows.filter((r) => {
+                          if (supLedgerFilter === 'memos') return r.kind === 'memo';
+                          if (supLedgerFilter === 'payments') return r.kind === 'payment' || r.kind === 'return';
+                          return true;
+                        });
+                        const supLedPerPage = 10;
+                        const supLedTotalPages = Math.max(1, Math.ceil(filteredLedger.length / supLedPerPage));
+                        const safeSupLedPage = Math.min(supLedgerPage, supLedTotalPages);
+                        const pagedLedger = filteredLedger.slice(
+                          (safeSupLedPage - 1) * supLedPerPage,
+                          safeSupLedPage * supLedPerPage
+                        );
+
+                        return (
+                          <Fragment key={s.id}>
+                            <tr
+                              onClick={() => toggleSupplierQuickView(s.id)}
+                              className={`cursor-pointer transition-colors ${isSupOpen ? 'bg-[#fafbff]' : 'hover:bg-[#f8f9fc]'}`}
                             >
-                              {s.remaining_due < -0.005 ? 'Advance' : s.remaining_due <= 0.005 ? 'Paid' : s.total_paid > 0 ? 'Partial' : 'Unpaid'}
-                            </span>
-                          </td>
-                        </tr>
-                      ))}
+                              <td className="px-5 py-3">
+                                <div className="flex items-center gap-2.5">
+                                  <span
+                                    className={`w-6 h-6 rounded-full flex items-center justify-center shrink-0 transition ${
+                                      isSupOpen ? 'bg-indigo-500 text-white' : 'bg-[#f4f5fb] text-slate-400'
+                                    }`}
+                                  >
+                                    {isSupOpen ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
+                                  </span>
+                                  <div className="min-w-0">
+                                    <div className="font-semibold text-slate-800">{s.name}</div>
+                                    {s.shop && s.shop !== s.name && <div className="text-[11px] text-slate-400">{s.shop}</div>}
+                                  </div>
+                                </div>
+                              </td>
+                              <td className="px-3 py-3 text-center text-xs text-slate-500">{s.memo_count}</td>
+                              <td className="px-3 py-3 text-right font-medium text-slate-700">{m(s.total_purchased)}</td>
+                              <td className="px-3 py-3 text-right font-semibold text-emerald-600">{m(s.total_paid)}</td>
+                              <td className={`px-3 py-3 text-right font-bold ${s.remaining_due > 0.005 ? 'text-rose-600' : s.remaining_due < -0.005 ? 'text-indigo-600' : 'text-emerald-600'}`}>
+                                {s.remaining_due < -0.005 ? `Adv ${m(Math.abs(s.remaining_due))}` : m(s.remaining_due)}
+                              </td>
+                              <td className="px-4 py-3 text-center">
+                                <span
+                                  className={`inline-block px-2 py-0.5 rounded-lg text-[10.5px] font-semibold ${
+                                    s.remaining_due <= 0.005
+                                      ? 'bg-emerald-50 text-emerald-600'
+                                      : s.total_paid > 0
+                                      ? 'bg-amber-50 text-amber-700'
+                                      : 'bg-rose-50 text-rose-600'
+                                  }`}
+                                >
+                                  {s.remaining_due < -0.005 ? 'Advance' : s.remaining_due <= 0.005 ? 'Paid' : s.total_paid > 0 ? 'Partial' : 'Unpaid'}
+                                </span>
+                              </td>
+                            </tr>
+
+                            {isSupOpen && (
+                              <tr className="bg-[#fbfcff]">
+                                <td colSpan={6} className="px-5 py-4 border-t border-[#eef0f6]">
+                                  <div className="space-y-3">
+                                    <div className="flex flex-wrap items-center justify-between gap-2">
+                                      <div className="flex flex-wrap items-center gap-2">
+                                        <span className="text-xs font-bold text-slate-700">
+                                          Transaction History · {s.name}
+                                        </span>
+                                        {cache && !cache.loading && !cache.error && (
+                                          <div className="inline-flex rounded-lg bg-[#f1f3f9] p-0.5 text-[11px]">
+                                            {(
+                                              [
+                                                { k: 'all', label: `All (${statementRows.length})` },
+                                                { k: 'memos', label: `Memos (${cache.memos.length})` },
+                                                { k: 'payments', label: `Payments (${standalonePayCount})` },
+                                              ] as const
+                                            ).map((b) => (
+                                              <button
+                                                key={b.k}
+                                                type="button"
+                                                onClick={(e) => {
+                                                  e.stopPropagation();
+                                                  setSupLedgerFilter(b.k);
+                                                  setSupLedgerPage(1);
+                                                }}
+                                                className={`px-2.5 py-0.5 rounded-md font-semibold transition ${
+                                                  supLedgerFilter === b.k
+                                                    ? 'bg-white text-indigo-600 shadow-xs'
+                                                    : 'text-slate-500 hover:text-slate-900'
+                                                }`}
+                                              >
+                                                {b.label}
+                                              </button>
+                                            ))}
+                                          </div>
+                                        )}
+                                      </div>
+
+                                      <div className="flex items-center gap-2 print:hidden">
+                                        {s.phone && (
+                                          <span className="text-[11px] text-slate-400 hidden sm:inline">
+                                            {s.phone}
+                                          </span>
+                                        )}
+                                        <Link
+                                          to={`/customers?tab=suppliers&open=${s.id}`}
+                                          onClick={(e) => e.stopPropagation()}
+                                          className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-indigo-500 hover:bg-indigo-600 text-white text-[11px] font-semibold shadow-xs transition"
+                                        >
+                                          Pay / Open in Khata <ArrowRight className="w-3 h-3" />
+                                        </Link>
+                                      </div>
+                                    </div>
+
+                                    {!cache || cache.loading ? (
+                                      <div className="py-6 text-center text-xs text-slate-400">
+                                        Loading supplier transactions...
+                                      </div>
+                                    ) : cache.error ? (
+                                      <div className="py-4 px-3 rounded-xl bg-rose-50 border border-rose-200 text-xs text-rose-700">
+                                        {cache.error}
+                                      </div>
+                                    ) : (
+                                      <div className="rounded-xl border border-[#eef0f6] bg-white overflow-hidden">
+                                        <div className="overflow-x-auto">
+                                          <table className="w-full text-xs text-left">
+                                            <thead className="bg-[#f8f9fc] border-b border-[#f1f3f9] text-[10px] font-semibold text-slate-400 uppercase">
+                                              <tr>
+                                                <th className="px-3.5 py-2.5">Date</th>
+                                                <th className="px-3 py-2.5">Type</th>
+                                                <th className="px-3 py-2.5">Memo / Account</th>
+                                                <th className="px-3 py-2.5">Details</th>
+                                                <th className="px-3 py-2.5 text-right">Billed (+)</th>
+                                                <th className="px-3 py-2.5 text-right">Paid (−)</th>
+                                                <th className="px-3.5 py-2.5 text-right">Balance</th>
+                                              </tr>
+                                            </thead>
+                                            <tbody className="divide-y divide-[#f5f6fa] tabular-nums">
+                                              {pagedLedger.map((r) => (
+                                                <tr key={r.key} className="hover:bg-[#fafbff]">
+                                                  <td className="px-3.5 py-2 font-mono text-[11px] text-slate-600 whitespace-nowrap">{r.date}</td>
+                                                  <td className="px-3 py-2 whitespace-nowrap">
+                                                    <span
+                                                      className={`inline-block px-2 py-0.5 rounded-md text-[10px] font-semibold ${
+                                                        r.kind === 'memo'
+                                                          ? 'bg-indigo-50 text-indigo-600'
+                                                          : r.kind === 'payment'
+                                                          ? 'bg-emerald-50 text-emerald-700'
+                                                          : r.kind === 'return'
+                                                          ? 'bg-amber-50 text-amber-700'
+                                                          : 'bg-slate-100 text-slate-600'
+                                                      }`}
+                                                    >
+                                                      {r.kind === 'memo'
+                                                        ? 'Purchase'
+                                                        : r.kind === 'payment'
+                                                        ? 'Payment'
+                                                        : r.kind === 'return'
+                                                        ? 'Return'
+                                                        : 'Opening'}
+                                                    </span>
+                                                  </td>
+                                                  <td className="px-3 py-2 font-semibold text-slate-800 whitespace-nowrap">
+                                                    {r.ref}
+                                                    {r.status && (
+                                                      <span
+                                                        className={`ml-1.5 px-1.5 py-0.5 rounded text-[9.5px] font-semibold capitalize ${
+                                                          r.status === 'paid'
+                                                            ? 'bg-emerald-50 text-emerald-600'
+                                                            : r.status === 'partial'
+                                                            ? 'bg-amber-50 text-amber-700'
+                                                            : 'bg-rose-50 text-rose-600'
+                                                        }`}
+                                                      >
+                                                        {r.status}
+                                                      </span>
+                                                    )}
+                                                  </td>
+                                                  <td className="px-3 py-2 text-slate-500 max-w-[260px] truncate" title={r.detail}>
+                                                    {r.detail}
+                                                  </td>
+                                                  <td className="px-3 py-2 text-right font-medium text-slate-700 whitespace-nowrap">
+                                                    {r.billed > 0 ? m(r.billed) : '—'}
+                                                  </td>
+                                                  <td className="px-3 py-2 text-right font-semibold text-emerald-600 whitespace-nowrap">
+                                                    {r.paid > 0 ? m(r.paid) : '—'}
+                                                  </td>
+                                                  <td
+                                                    className={`px-3.5 py-2 text-right font-bold whitespace-nowrap ${
+                                                      r.runningBalance > 0.005
+                                                        ? 'text-rose-600'
+                                                        : r.runningBalance < -0.005
+                                                        ? 'text-indigo-600'
+                                                        : 'text-emerald-600'
+                                                    }`}
+                                                  >
+                                                    {r.runningBalance < -0.005
+                                                      ? `Adv ${m(Math.abs(r.runningBalance))}`
+                                                      : m(r.runningBalance)}
+                                                  </td>
+                                                </tr>
+                                              ))}
+                                              {pagedLedger.length === 0 && (
+                                                <tr>
+                                                  <td colSpan={7} className="px-4 py-5 text-center text-slate-400">
+                                                    No transactions found for this filter.
+                                                  </td>
+                                                </tr>
+                                              )}
+                                            </tbody>
+                                          </table>
+                                        </div>
+
+                                        {filteredLedger.length > supLedPerPage && (
+                                          <div className="px-3.5 py-2 border-t border-[#f1f3f9] bg-[#f8f9fc] flex items-center justify-between text-[11px] text-slate-500">
+                                            <span>
+                                              Showing {(safeSupLedPage - 1) * supLedPerPage + 1}–{Math.min(safeSupLedPage * supLedPerPage, filteredLedger.length)} of {filteredLedger.length}
+                                            </span>
+                                            <div className="flex items-center gap-1.5">
+                                              <button
+                                                type="button"
+                                                disabled={safeSupLedPage <= 1}
+                                                onClick={(e) => {
+                                                  e.stopPropagation();
+                                                  setSupLedgerPage(Math.max(1, safeSupLedPage - 1));
+                                                }}
+                                                className="px-2 py-0.5 rounded-md border border-[#e2e6f0] bg-white disabled:opacity-40 font-semibold"
+                                              >
+                                                Prev
+                                              </button>
+                                              <span className="font-semibold text-slate-700">
+                                                {safeSupLedPage} / {supLedTotalPages}
+                                              </span>
+                                              <button
+                                                type="button"
+                                                disabled={safeSupLedPage >= supLedTotalPages}
+                                                onClick={(e) => {
+                                                  e.stopPropagation();
+                                                  setSupLedgerPage(Math.min(supLedTotalPages, safeSupLedPage + 1));
+                                                }}
+                                                className="px-2 py-0.5 rounded-md border border-[#e2e6f0] bg-white disabled:opacity-40 font-semibold"
+                                              >
+                                                Next
+                                              </button>
+                                            </div>
+                                          </div>
+                                        )}
+                                      </div>
+                                    )}
+                                  </div>
+                                </td>
+                              </tr>
+                            )}
+                          </Fragment>
+                        );
+                      })}
                       {pagedSups.length === 0 && (
                         <tr><td colSpan={6} className="px-5 py-8 text-center text-xs text-slate-400">No matching suppliers.</td></tr>
                       )}
