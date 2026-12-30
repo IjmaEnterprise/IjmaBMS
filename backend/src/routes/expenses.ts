@@ -3,6 +3,7 @@ import type { AppVariables, Env } from '../types';
 import { authMiddleware, requireRole } from '../middleware/auth';
 import { syncAccountBalances } from '../lib/cashflow';
 import { assertPeriodOpen } from '../lib/journal';
+import { logAudit } from '../lib/audit';
 import {
   ensureLiabilityFundTables,
   summarizeFundHolders,
@@ -399,10 +400,20 @@ expenses.post('/capital', async (c) => {
   const user = c.get('user');
   const body = await c.req.json<{ date?: string; source: string; amount: number; account_id?: number; note?: string }>();
   const source = (body.source || '').trim();
-  const amount = Number(body.amount || 0);
-  if (!source || amount <= 0) return c.json({ error: 'Source and amount > 0 required' }, 400);
+  const amount = Math.round(Number(body.amount || 0) * 100) / 100;
+  if (!source || !Number.isFinite(amount) || amount <= 0) {
+    return c.json({ error: 'Source and amount > 0 required' }, 400);
+  }
   const accountId = Number(body.account_id || 1);
-  const date = body.date || new Date().toISOString().slice(0, 10);
+  const acc = await c.env.DB.prepare('SELECT id FROM accounts WHERE id = ?').bind(accountId).first<{ id: number }>();
+  if (!acc) return c.json({ error: 'Selected account not found' }, 400);
+
+  const date = (body.date || new Date().toISOString().slice(0, 10)).slice(0, 10);
+  try {
+    await assertPeriodOpen(c.env.DB, date);
+  } catch (err) {
+    return c.json({ error: err instanceof Error ? err.message : 'Accounting period is locked' }, 400);
+  }
   const note = (body.note || '').trim();
 
   const res = await c.env.DB.prepare(
@@ -411,58 +422,69 @@ expenses.post('/capital', async (c) => {
     .bind(date, source, amount, accountId, note, user.id)
     .run();
 
-  await c.env.DB.prepare('UPDATE accounts SET opening_balance = opening_balance + ? WHERE id = ?')
-    .bind(amount, accountId)
-    .run();
+  const capId = Number(res.meta.last_row_id);
+  await syncAccountBalances(c.env.DB);
+  await logAudit(c.env.DB, user.id, 'create', 'capital_entries', capId, JSON.stringify({ date, source, amount, account_id: accountId, note }));
 
-  return c.json({ id: res.meta.last_row_id }, 201);
+  return c.json({ id: capId }, 201);
 });
 
 expenses.delete('/capital/:id', async (c) => {
+  const user = c.get('user');
   const id = Number(c.req.param('id'));
-  const existing = await c.env.DB.prepare('SELECT amount, account_id FROM capital_entries WHERE id = ?')
+  const existing = await c.env.DB.prepare('SELECT id, date, source, amount, account_id, note FROM capital_entries WHERE id = ?')
     .bind(id)
-    .first<{ amount: number; account_id: number }>();
+    .first<{ id: number; date: string; source: string; amount: number; account_id: number; note: string }>();
   if (!existing) return c.json({ error: 'Capital entry not found' }, 404);
 
-  if (existing.account_id) {
-    await c.env.DB.prepare('UPDATE accounts SET opening_balance = opening_balance - ? WHERE id = ?')
-      .bind(existing.amount, existing.account_id)
-      .run();
+  try {
+    await assertPeriodOpen(c.env.DB, String(existing.date || '').slice(0, 10));
+  } catch (err) {
+    return c.json({ error: err instanceof Error ? err.message : 'Accounting period is locked' }, 400);
   }
+
   await c.env.DB.prepare('DELETE FROM capital_entries WHERE id = ?').bind(id).run();
+  await syncAccountBalances(c.env.DB);
+  await logAudit(c.env.DB, user.id, 'delete', 'capital_entries', id, JSON.stringify(existing));
+
   return c.json({ ok: true });
 });
 
 expenses.put('/capital/:id', async (c) => {
+  const user = c.get('user');
   const id = Number(c.req.param('id'));
-  const existing = await c.env.DB.prepare('SELECT amount, account_id FROM capital_entries WHERE id = ?')
+  const existing = await c.env.DB.prepare('SELECT id, date, source, amount, account_id, note FROM capital_entries WHERE id = ?')
     .bind(id)
-    .first<{ amount: number; account_id: number }>();
+    .first<{ id: number; date: string; source: string; amount: number; account_id: number; note: string }>();
   if (!existing) return c.json({ error: 'Capital entry not found' }, 404);
 
   const body = await c.req.json<{ date?: string; source: string; amount: number; account_id?: number; note?: string }>();
   const source = (body.source || '').trim();
-  const amount = Number(body.amount || 0);
-  if (!source || amount <= 0) return c.json({ error: 'Source and amount > 0 required' }, 400);
-  const accountId = Number(body.account_id || 1);
-  const date = body.date || new Date().toISOString().slice(0, 10);
-  const note = (body.note || '').trim();
-
-  if (existing.account_id) {
-    await c.env.DB.prepare('UPDATE accounts SET opening_balance = opening_balance - ? WHERE id = ?')
-      .bind(existing.amount, existing.account_id)
-      .run();
+  const amount = Math.round(Number(body.amount || 0) * 100) / 100;
+  if (!source || !Number.isFinite(amount) || amount <= 0) {
+    return c.json({ error: 'Source and amount > 0 required' }, 400);
   }
-  await c.env.DB.prepare('UPDATE accounts SET opening_balance = opening_balance + ? WHERE id = ?')
-    .bind(amount, accountId)
-    .run();
+  const accountId = Number(body.account_id || 1);
+  const acc = await c.env.DB.prepare('SELECT id FROM accounts WHERE id = ?').bind(accountId).first<{ id: number }>();
+  if (!acc) return c.json({ error: 'Selected account not found' }, 400);
+
+  const date = (body.date || new Date().toISOString().slice(0, 10)).slice(0, 10);
+  try {
+    await assertPeriodOpen(c.env.DB, String(existing.date || '').slice(0, 10));
+    await assertPeriodOpen(c.env.DB, date);
+  } catch (err) {
+    return c.json({ error: err instanceof Error ? err.message : 'Accounting period is locked' }, 400);
+  }
+  const note = (body.note || '').trim();
 
   await c.env.DB.prepare(
     'UPDATE capital_entries SET date = ?, source = ?, amount = ?, account_id = ?, note = ? WHERE id = ?'
   )
     .bind(date, source, amount, accountId, note, id)
     .run();
+
+  await syncAccountBalances(c.env.DB);
+  await logAudit(c.env.DB, user.id, 'edit', 'capital_entries', id, JSON.stringify({ old: existing, next: { date, source, amount, account_id: accountId, note } }));
 
   return c.json({ ok: true });
 });
@@ -509,6 +531,7 @@ expenses.post('/capital/:id/move-to-liability', async (c) => {
 
   await c.env.DB.prepare('DELETE FROM capital_entries WHERE id = ?').bind(id).run();
   await syncAccountBalances(c.env.DB);
+  await logAudit(c.env.DB, user.id, 'move_to_liability', 'capital_entries', id, JSON.stringify({ holder_id: holderId, holder_name: holderName, amount: existing.amount }));
 
   return c.json({ ok: true, holder_id: holderId, holder_name: holderName, amount: existing.amount });
 });
