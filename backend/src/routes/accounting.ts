@@ -527,58 +527,106 @@ accounting.get('/performance', async (c) => {
   return c.json({ mode, year, rows });
 });
 
-// Sales Analytics: Top Categories, Top Companies, Top 20 Best-Selling Products
+// Sales Analytics: Executive Summary, Top Categories, Top Companies, Top Customers & Best-Selling Products
 accounting.get('/analytics', async (c) => {
   const today = new Date().toISOString().slice(0, 10);
   const from = c.req.query('from') || today.slice(0, 4) + '-01-01';
   const to = c.req.query('to') || today;
 
-  const { results: topCategories } = await c.env.DB.prepare(
-    `SELECT COALESCE(sc.name_en, 'Uncategorized') as name,
-            COALESCE(SUM(si.qty), 0) as qty_sold,
-            ROUND(COALESCE(SUM(si.line_total), 0), 2) as revenue,
-            ROUND(COALESCE(SUM(si.line_profit), 0), 2) as profit
-     FROM sale_items si
-     JOIN sales s ON s.id = si.sale_id
-     JOIN variants v ON v.id = si.variant_id
-     JOIN products p ON p.id = v.product_id
-     LEFT JOIN sub_categories sc ON sc.id = p.sub_category_id
-     WHERE s.date >= ? AND s.date <= ?
-     GROUP BY sc.id, sc.name_en
-     ORDER BY revenue DESC LIMIT 15`
-  ).bind(from, to).all();
+  const [sumRow, catRes, brandRes, custRes, prodRes, gojPerCoil] = await Promise.all([
+    c.env.DB.prepare(
+      `SELECT COUNT(*) as memo_count,
+              COUNT(DISTINCT customer_id) as unique_customers,
+              ROUND(COALESCE(SUM(net_total), 0), 2) as total_sales,
+              ROUND(COALESCE(SUM(total_profit), 0), 2) as total_profit
+       FROM sales
+       WHERE date >= ? AND date <= ?`
+    )
+      .bind(from, to)
+      .first<{ memo_count: number; unique_customers: number; total_sales: number; total_profit: number }>(),
+    c.env.DB.prepare(
+      `SELECT COALESCE(sc.name_en, 'Uncategorized') as name,
+              COALESCE(SUM(si.qty), 0) as qty_sold,
+              ROUND(COALESCE(SUM(si.line_total), 0), 2) as revenue,
+              ROUND(COALESCE(SUM(si.line_profit), 0), 2) as profit
+       FROM sale_items si
+       JOIN sales s ON s.id = si.sale_id
+       JOIN variants v ON v.id = si.variant_id
+       JOIN products p ON p.id = v.product_id
+       LEFT JOIN sub_categories sc ON sc.id = p.sub_category_id
+       WHERE s.date >= ? AND s.date <= ?
+       GROUP BY sc.id, sc.name_en
+       ORDER BY revenue DESC LIMIT 15`
+    )
+      .bind(from, to)
+      .all(),
+    c.env.DB.prepare(
+      `SELECT COALESCE(b.name_en, 'No Company') as name,
+              COALESCE(SUM(si.qty), 0) as qty_sold,
+              ROUND(COALESCE(SUM(si.line_total), 0), 2) as revenue,
+              ROUND(COALESCE(SUM(si.line_profit), 0), 2) as profit
+       FROM sale_items si
+       JOIN sales s ON s.id = si.sale_id
+       JOIN variants v ON v.id = si.variant_id
+       JOIN products p ON p.id = v.product_id
+       LEFT JOIN brands b ON b.id = p.brand_id
+       WHERE s.date >= ? AND s.date <= ?
+       GROUP BY b.id, b.name_en
+       ORDER BY revenue DESC LIMIT 15`
+    )
+      .bind(from, to)
+      .all(),
+    c.env.DB.prepare(
+      `SELECT COALESCE(NULLIF(TRIM(s.customer_name), ''), 'Walk-in Customer') as name,
+              COUNT(*) as memo_count,
+              ROUND(COALESCE(SUM(s.net_total), 0), 2) as revenue,
+              ROUND(COALESCE(SUM(s.total_profit), 0), 2) as profit
+       FROM sales s
+       WHERE s.date >= ? AND s.date <= ?
+       GROUP BY COALESCE(s.customer_id, 0), COALESCE(NULLIF(TRIM(s.customer_name), ''), 'Walk-in Customer')
+       ORDER BY revenue DESC LIMIT 15`
+    )
+      .bind(from, to)
+      .all(),
+    c.env.DB.prepare(
+      `SELECT p.name_en as product_name, v.name_en as variant_name, COALESCE(v.unit, 'Pcs') as unit, v.stock_qty, v.reorder_qty,
+              COALESCE(SUM(si.qty), 0) as qty_sold,
+              ROUND(COALESCE(SUM(si.line_total), 0), 2) as revenue,
+              ROUND(COALESCE(SUM(si.line_profit), 0), 2) as profit
+       FROM sale_items si
+       JOIN sales s ON s.id = si.sale_id
+       JOIN variants v ON v.id = si.variant_id
+       JOIN products p ON p.id = v.product_id
+       WHERE s.date >= ? AND s.date <= ?
+       GROUP BY v.id
+       ORDER BY revenue DESC LIMIT 50`
+    )
+      .bind(from, to)
+      .all(),
+    getGojPerCoil(c.env.DB),
+  ]);
 
-  const { results: topBrands } = await c.env.DB.prepare(
-    `SELECT COALESCE(b.name_en, 'No Company') as name,
-            COALESCE(SUM(si.qty), 0) as qty_sold,
-            ROUND(COALESCE(SUM(si.line_total), 0), 2) as revenue,
-            ROUND(COALESCE(SUM(si.line_profit), 0), 2) as profit
-     FROM sale_items si
-     JOIN sales s ON s.id = si.sale_id
-     JOIN variants v ON v.id = si.variant_id
-     JOIN products p ON p.id = v.product_id
-     LEFT JOIN brands b ON b.id = p.brand_id
-     WHERE s.date >= ? AND s.date <= ?
-     GROUP BY b.id, b.name_en
-     ORDER BY revenue DESC LIMIT 15`
-  ).bind(from, to).all();
+  const totalSales = Number(sumRow?.total_sales || 0);
+  const totalProfit = Number(sumRow?.total_profit || 0);
+  const memoCount = Number(sumRow?.memo_count || 0);
 
-  const { results: topProducts } = await c.env.DB.prepare(
-    `SELECT p.name_en as product_name, v.name_en as variant_name, COALESCE(v.unit, 'Pcs') as unit, v.stock_qty,
-            COALESCE(SUM(si.qty), 0) as qty_sold,
-            ROUND(COALESCE(SUM(si.line_total), 0), 2) as revenue,
-            ROUND(COALESCE(SUM(si.line_profit), 0), 2) as profit
-     FROM sale_items si
-     JOIN sales s ON s.id = si.sale_id
-     JOIN variants v ON v.id = si.variant_id
-     JOIN products p ON p.id = v.product_id
-     WHERE s.date >= ? AND s.date <= ?
-     GROUP BY v.id
-     ORDER BY revenue DESC LIMIT 20`
-  ).bind(from, to).all();
-
-  const gojPerCoil = await getGojPerCoil(c.env.DB);
-  return c.json({ from, to, goj_per_coil: gojPerCoil, top_categories: topCategories, top_brands: topBrands, top_products: topProducts });
+  return c.json({
+    from,
+    to,
+    goj_per_coil: gojPerCoil,
+    summary: {
+      total_sales: totalSales,
+      total_profit: totalProfit,
+      margin_pct: totalSales > 0.005 ? +((totalProfit / totalSales) * 100).toFixed(1) : 0,
+      memo_count: memoCount,
+      avg_bill: memoCount > 0 ? +(totalSales / memoCount).toFixed(2) : 0,
+      unique_customers: Number(sumRow?.unique_customers || 0),
+    },
+    top_categories: catRes.results,
+    top_brands: brandRes.results,
+    top_customers: custRes.results,
+    top_products: prodRes.results,
+  });
 });
 
 // Product Ledger: all Purchases, Sales & Returns for a variant (with proper Goj/Meter/Coil display)

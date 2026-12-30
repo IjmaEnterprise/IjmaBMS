@@ -12,6 +12,8 @@ import {
   ShieldCheck,
   Download,
   Printer,
+  Search,
+  Award,
 } from 'lucide-react';
 import { api } from '../api';
 import ProductSearchSelect from '../components/ProductSearchSelect';
@@ -66,10 +68,23 @@ export default function ReportsPage() {
   const [perf, setPerf] = useState<{ rows: Array<{ period: string; net_sales: number; cogs: number; gross_profit: number; gross_margin: number; expenses: number; net_profit: number; net_margin: number; growth_pct: number | null }> } | null>(null);
   const [analytics, setAnalytics] = useState<{
     goj_per_coil?: number;
+    summary?: {
+      total_sales: number;
+      total_profit: number;
+      margin_pct: number;
+      memo_count: number;
+      avg_bill: number;
+      unique_customers: number;
+    };
     top_categories: Array<{ name: string; qty_sold: number; revenue: number; profit: number }>;
     top_brands: Array<{ name: string; qty_sold: number; revenue: number; profit: number }>;
-    top_products: Array<{ product_name: string; variant_name: string; unit?: string; stock_qty: number; qty_sold: number; revenue: number; profit: number }>;
+    top_customers?: Array<{ name: string; memo_count: number; revenue: number; profit: number }>;
+    top_products: Array<{ product_name: string; variant_name: string; unit?: string; stock_qty: number; reorder_qty?: number; qty_sold: number; revenue: number; profit: number }>;
   } | null>(null);
+  const [breakdownTab, setBreakdownTab] = useState<'brands' | 'categories' | 'customers'>('brands');
+  const [showAllBreakdown, setShowAllBreakdown] = useState(false);
+  const [prodSort, setProdSort] = useState<'revenue' | 'profit' | 'qty'>('revenue');
+  const [prodSearch, setProdSearch] = useState('');
   const [loading, setLoading] = useState(false);
   const [msg, setMsg] = useState('');
   const [err, setErr] = useState('');
@@ -225,9 +240,20 @@ export default function ReportsPage() {
   }, [perf]);
 
   const topProducts = analytics?.top_products || [];
-  const prodTotalPages = Math.max(1, Math.ceil(topProducts.length / prodPerPage));
+  const filteredTopProducts = useMemo(() => {
+    const q = prodSearch.trim().toLowerCase();
+    const list = q
+      ? topProducts.filter((p) => `${p.product_name} ${p.variant_name}`.toLowerCase().includes(q))
+      : [...topProducts];
+    return list.sort((a, b) => {
+      if (prodSort === 'profit') return Number(b.profit || 0) - Number(a.profit || 0);
+      if (prodSort === 'qty') return Number(b.qty_sold || 0) - Number(a.qty_sold || 0);
+      return Number(b.revenue || 0) - Number(a.revenue || 0);
+    });
+  }, [topProducts, prodSearch, prodSort]);
+  const prodTotalPages = Math.max(1, Math.ceil(filteredTopProducts.length / prodPerPage));
   const safeProdPage = Math.min(prodPage, prodTotalPages);
-  const pagedTopProducts = topProducts.slice((safeProdPage - 1) * prodPerPage, safeProdPage * prodPerPage);
+  const pagedTopProducts = filteredTopProducts.slice((safeProdPage - 1) * prodPerPage, safeProdPage * prodPerPage);
 
   const moveTotalPages = Math.max(1, Math.ceil(moves.length / movePerPage));
   const safeMovePage = Math.min(movePage, moveTotalPages);
@@ -517,102 +543,258 @@ export default function ReportsPage() {
             )}
           </div>
 
-          {analytics && (
-            <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
-              {[
-                { title: 'Top Categories', rows: analytics.top_categories, grad: 'from-indigo-500 to-violet-400' },
-                { title: 'Top Companies / Brands', rows: analytics.top_brands, grad: 'from-emerald-500 to-teal-400' },
-              ].map((sec) => {
-                const maxRev = Math.max(1, ...sec.rows.map((r) => r.revenue));
-                return (
-                  <div
-                    key={sec.title}
-                    className="bg-white rounded-2xl border border-[#eef0f6] shadow-[0_2px_10px_rgba(15,23,42,0.025)] p-5 space-y-3.5"
-                  >
-                    <div className="font-bold text-slate-900 text-sm">{sec.title}</div>
-                    <div className="space-y-3">
-                      {sec.rows.map((r) => (
-                        <div key={r.name} className="space-y-1.5">
-                          <div className="flex justify-between text-xs tabular-nums gap-2">
-                            <span className="font-semibold text-slate-800 truncate">
-                              {r.name} <span className="text-slate-400 font-normal">({+(Number(r.qty_sold || 0)).toFixed(2)} sold)</span>
-                            </span>
-                            <span className="font-bold text-slate-900 shrink-0">
-                              {m(r.revenue)} <span className="text-emerald-600 font-semibold">(+{m(r.profit)})</span>
-                            </span>
+          {analytics && (() => {
+            const sum = analytics.summary || {
+              total_sales: topProducts.reduce((s, p) => s + Number(p.revenue || 0), 0),
+              total_profit: topProducts.reduce((s, p) => s + Number(p.profit || 0), 0),
+              margin_pct: 0,
+              memo_count: 0,
+              avg_bill: 0,
+              unique_customers: 0,
+            };
+            const bestProd = topProducts[0];
+            const breakdownRows =
+              breakdownTab === 'brands'
+                ? analytics.top_brands.map((r) => ({ name: r.name, sub: `${+(Number(r.qty_sold || 0)).toFixed(2)} sold`, revenue: r.revenue, profit: r.profit }))
+                : breakdownTab === 'categories'
+                ? analytics.top_categories.map((r) => ({ name: r.name, sub: `${+(Number(r.qty_sold || 0)).toFixed(2)} sold`, revenue: r.revenue, profit: r.profit }))
+                : (analytics.top_customers || []).map((r) => ({ name: r.name, sub: `${r.memo_count} memo${r.memo_count === 1 ? '' : 's'}`, revenue: r.revenue, profit: r.profit }));
+            const totalBreakdownRev = Math.max(1, breakdownRows.reduce((s, r) => s + Number(r.revenue || 0), 0));
+            const maxBreakdownRev = Math.max(1, ...breakdownRows.map((r) => Number(r.revenue || 0)));
+            const visibleBreakdown = showAllBreakdown ? breakdownRows : breakdownRows.slice(0, 5);
+            const barGrad =
+              breakdownTab === 'brands'
+                ? 'from-indigo-500 to-violet-400'
+                : breakdownTab === 'categories'
+                ? 'from-emerald-500 to-teal-400'
+                : 'from-amber-500 to-orange-400';
+
+            return (
+              <div className="space-y-5">
+                {/* 4 Simple Executive KPI Cards */}
+                <div className="grid grid-cols-2 xl:grid-cols-4 gap-3.5 tabular-nums">
+                  <div className="bg-white rounded-2xl border border-[#eef0f6] shadow-[0_2px_10px_rgba(15,23,42,0.025)] p-4">
+                    <div className="text-[11px] font-semibold text-slate-400">Sales Revenue</div>
+                    <div className="text-xl font-extrabold text-slate-900 mt-1">{m(sum.total_sales)}</div>
+                    <div className="text-[11px] text-slate-400 mt-0.5">{sum.memo_count} memo{sum.memo_count === 1 ? '' : 's'}</div>
+                  </div>
+                  <div className="bg-white rounded-2xl border border-[#eef0f6] shadow-[0_2px_10px_rgba(15,23,42,0.025)] p-4">
+                    <div className="text-[11px] font-semibold text-slate-400">Gross Profit</div>
+                    <div className="text-xl font-extrabold text-emerald-600 mt-1">{m(sum.total_profit)}</div>
+                    <div className="text-[11px] text-emerald-600 font-semibold mt-0.5">{sum.margin_pct}% avg margin</div>
+                  </div>
+                  <div className="bg-white rounded-2xl border border-[#eef0f6] shadow-[0_2px_10px_rgba(15,23,42,0.025)] p-4">
+                    <div className="text-[11px] font-semibold text-slate-400">Avg. Memo Value</div>
+                    <div className="text-xl font-extrabold text-slate-900 mt-1">{m(sum.avg_bill)}</div>
+                    <div className="text-[11px] text-slate-400 mt-0.5">{sum.unique_customers} customer{sum.unique_customers === 1 ? '' : 's'}</div>
+                  </div>
+                  <div className="bg-white rounded-2xl border border-[#eef0f6] shadow-[0_2px_10px_rgba(15,23,42,0.025)] p-4">
+                    <div className="text-[11px] font-semibold text-slate-400 flex items-center gap-1">
+                      <Award className="w-3.5 h-3.5 text-amber-500" /> Best Seller
+                    </div>
+                    <div className="text-sm font-extrabold text-indigo-600 mt-1.5 truncate" title={bestProd ? `${bestProd.product_name} ${bestProd.variant_name}` : ''}>
+                      {bestProd ? bestProd.product_name : '—'}
+                    </div>
+                    <div className="text-[11px] text-slate-500 mt-0.5">
+                      {bestProd ? `${m(bestProd.revenue)} · +${m(bestProd.profit)}` : 'No sales in range'}
+                    </div>
+                  </div>
+                </div>
+
+                {/* Single Clean Breakdown Card: Companies | Categories | Top Customers (Top 5 by default) */}
+                <div className="bg-white rounded-2xl border border-[#eef0f6] shadow-[0_2px_10px_rgba(15,23,42,0.025)] p-5 space-y-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="inline-flex rounded-xl bg-[#f4f5fb] p-1 text-xs">
+                      {(
+                        [
+                          { id: 'brands', label: `Companies (${analytics.top_brands.length})` },
+                          { id: 'categories', label: `Categories (${analytics.top_categories.length})` },
+                          { id: 'customers', label: `Top Customers (${(analytics.top_customers || []).length})` },
+                        ] as const
+                      ).map((t) => (
+                        <button
+                          key={t.id}
+                          type="button"
+                          onClick={() => {
+                            setBreakdownTab(t.id);
+                            setShowAllBreakdown(false);
+                          }}
+                          className={`px-3 py-1 rounded-lg font-semibold transition ${
+                            breakdownTab === t.id ? 'bg-white text-indigo-600 shadow-xs' : 'text-slate-500 hover:text-slate-900'
+                          }`}
+                        >
+                          {t.label}
+                        </button>
+                      ))}
+                    </div>
+                    {breakdownRows.length > 5 && (
+                      <button
+                        type="button"
+                        onClick={() => setShowAllBreakdown((v) => !v)}
+                        className="text-xs font-semibold text-indigo-600 hover:underline"
+                      >
+                        {showAllBreakdown ? 'Show Top 5' : `Show All (${breakdownRows.length})`}
+                      </button>
+                    )}
+                  </div>
+
+                  <div className="space-y-3">
+                    {visibleBreakdown.map((r, idx) => {
+                      const sharePct = Math.round((Number(r.revenue || 0) / totalBreakdownRev) * 100);
+                      const margin = Number(r.revenue || 0) > 0.005 ? Math.round((Number(r.profit || 0) / Number(r.revenue || 0)) * 1000) / 10 : 0;
+                      return (
+                        <div key={`${r.name}-${idx}`} className="space-y-1.5">
+                          <div className="flex items-center justify-between text-xs tabular-nums gap-2">
+                            <div className="flex items-center gap-2 min-w-0">
+                              <span className="w-5 h-5 rounded-md bg-[#f4f5fb] text-slate-500 font-bold text-[10.5px] flex items-center justify-center shrink-0">
+                                {idx + 1}
+                              </span>
+                              <span className="font-semibold text-slate-800 truncate">{r.name}</span>
+                              <span className="text-[11px] text-slate-400 shrink-0">{r.sub}</span>
+                            </div>
+                            <div className="flex items-center gap-2 shrink-0">
+                              <span className="text-[11px] text-slate-400 hidden sm:inline">{sharePct}%</span>
+                              <span className="font-bold text-slate-900">{m(r.revenue)}</span>
+                              <span className="px-1.5 py-0.5 rounded-md bg-emerald-50 text-emerald-700 font-semibold text-[10.5px]">
+                                +{m(r.profit)} ({margin}%)
+                              </span>
+                            </div>
                           </div>
-                          <div className="w-full h-2 bg-[#f4f5fb] rounded-full overflow-hidden">
+                          <div className="w-full h-1.5 bg-[#f4f5fb] rounded-full overflow-hidden">
                             <div
-                              style={{ width: `${Math.max(4, (r.revenue / maxRev) * 100)}%` }}
-                              className={`h-full bg-gradient-to-r ${sec.grad} rounded-full`}
+                              style={{ width: `${Math.max(4, (Number(r.revenue || 0) / maxBreakdownRev) * 100)}%` }}
+                              className={`h-full bg-gradient-to-r ${barGrad} rounded-full`}
                             />
                           </div>
                         </div>
-                      ))}
-                      {sec.rows.length === 0 && (
-                        <div className="text-xs text-slate-400 py-4 text-center">No sales in this range.</div>
-                      )}
-                    </div>
+                      );
+                    })}
+                    {visibleBreakdown.length === 0 && (
+                      <div className="text-xs text-slate-400 py-6 text-center">No sales recorded in this date range.</div>
+                    )}
                   </div>
-                );
-              })}
+                </div>
 
-              <div className="bg-white rounded-2xl border border-[#eef0f6] shadow-[0_2px_10px_rgba(15,23,42,0.025)] overflow-hidden lg:col-span-2">
-                <div className="px-5 py-4 border-b border-[#f1f3f9] flex items-center justify-between">
-                  <span className="font-bold text-slate-900 text-sm">Best-Selling Products ({topProducts.length})</span>
-                  <span className="text-[11px] text-slate-400">{from} → {to}</span>
-                </div>
-                <div className="overflow-x-auto">
-                  <table className="w-full text-[13px] text-left">
-                    <thead className="bg-[#f8f9fc] border-b border-[#f1f3f9] text-[10.5px] font-semibold text-slate-400 uppercase tracking-wide">
-                      <tr>
-                        <th className="px-5 py-3">Product</th>
-                        <th className="px-3 py-3">Variant</th>
-                        <th className="px-3 py-3 text-right">Qty Sold</th>
-                        <th className="px-3 py-3 text-right">Revenue</th>
-                        <th className="px-3 py-3 text-right">Profit</th>
-                        <th className="px-5 py-3 text-right">Stock Left</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-[#f5f6fa] tabular-nums">
-                      {pagedTopProducts.map((p, i) => (
-                        <tr key={`${p.product_name}-${p.variant_name}-${i}`} className="hover:bg-[#f8f9fc]">
-                          <td className="px-5 py-3 font-semibold text-slate-800">{p.product_name}</td>
-                          <td className="px-3 py-3 text-slate-500 text-xs">{p.variant_name}</td>
-                          <td className="px-3 py-3 text-right">{formatStockQty(p.qty_sold, p.unit, analytics.goj_per_coil || gojPerCoil)}</td>
-                          <td className="px-3 py-3 text-right font-bold text-slate-900">{m(p.revenue)}</td>
-                          <td className="px-3 py-3 text-right text-emerald-600 font-semibold">+{m(p.profit)}</td>
-                          <td className="px-5 py-3 text-right text-slate-600">{formatStockQty(p.stock_qty, p.unit, analytics.goj_per_coil || gojPerCoil)}</td>
-                        </tr>
-                      ))}
-                      {pagedTopProducts.length === 0 && (
-                        <tr>
-                          <td colSpan={6} className="px-5 py-10 text-center text-xs text-slate-400">No product sales in this date range.</td>
-                        </tr>
-                      )}
-                    </tbody>
-                  </table>
-                </div>
-                {topProducts.length > 0 && (
-                  <div className="px-5 py-3 border-t border-[#f1f3f9] flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 print:hidden">
+                {/* Clean Best-Selling Products Table (Sort + Search + Low Stock Highlight + 10-Row Pagination) */}
+                <div className="bg-white rounded-2xl border border-[#eef0f6] shadow-[0_2px_10px_rgba(15,23,42,0.025)] overflow-hidden">
+                  <div className="px-5 py-4 border-b border-[#f1f3f9] flex flex-wrap items-center justify-between gap-2.5">
                     <div className="flex items-center gap-2">
-                      <span>Rows</span>
-                      <select value={prodPerPage} onChange={(e) => { setProdPerPage(Number(e.target.value)); setProdPage(1); }} className="px-2 py-1 rounded-lg bg-[#f8f9fc] border border-[#eceef5] text-xs">
-                        <option value={10}>10</option>
-                        <option value={25}>25</option>
-                      </select>
-                      <span>Showing {(safeProdPage - 1) * prodPerPage + 1}–{Math.min(safeProdPage * prodPerPage, topProducts.length)} of {topProducts.length}</span>
+                      <span className="font-bold text-slate-900 text-sm">Best-Selling Products ({filteredTopProducts.length})</span>
                     </div>
-                    <div className="flex items-center gap-1.5">
-                      <button type="button" disabled={safeProdPage <= 1} onClick={() => setProdPage(Math.max(1, safeProdPage - 1))} className="px-2.5 py-1 rounded-lg border border-[#eceef5] bg-white disabled:opacity-40 font-semibold">Prev</button>
-                      <span className="px-2 font-semibold text-slate-700">{safeProdPage} / {prodTotalPages}</span>
-                      <button type="button" disabled={safeProdPage >= prodTotalPages} onClick={() => setProdPage(Math.min(prodTotalPages, safeProdPage + 1))} className="px-2.5 py-1 rounded-lg border border-[#eceef5] bg-white disabled:opacity-40 font-semibold">Next</button>
+                    <div className="flex flex-wrap items-center gap-2 print:hidden">
+                      <div className="inline-flex rounded-xl bg-[#f4f5fb] p-0.5 text-[11px]">
+                        {(
+                          [
+                            { id: 'revenue', label: 'By Sales' },
+                            { id: 'profit', label: 'By Profit' },
+                            { id: 'qty', label: 'By Qty' },
+                          ] as const
+                        ).map((s) => (
+                          <button
+                            key={s.id}
+                            type="button"
+                            onClick={() => { setProdSort(s.id); setProdPage(1); }}
+                            className={`px-2.5 py-1 rounded-lg font-semibold transition ${
+                              prodSort === s.id ? 'bg-white text-indigo-600 shadow-xs' : 'text-slate-500 hover:text-slate-900'
+                            }`}
+                          >
+                            {s.label}
+                          </button>
+                        ))}
+                      </div>
+                      <div className="relative">
+                        <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+                        <input
+                          type="text"
+                          placeholder="Filter product..."
+                          value={prodSearch}
+                          onChange={(e) => { setProdSearch(e.target.value); setProdPage(1); }}
+                          className="pl-8 pr-3 py-1.5 rounded-xl bg-[#f8f9fc] border border-[#eceef5] text-xs w-44 focus:outline-none focus:bg-white focus:border-indigo-400"
+                        />
+                      </div>
                     </div>
                   </div>
-                )}
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-[13px] text-left">
+                      <thead className="bg-[#f8f9fc] border-b border-[#f1f3f9] text-[10.5px] font-semibold text-slate-400 uppercase tracking-wide">
+                        <tr>
+                          <th className="px-5 py-3 w-10">#</th>
+                          <th className="px-3 py-3">Product</th>
+                          <th className="px-3 py-3 text-right">Qty Sold</th>
+                          <th className="px-3 py-3 text-right">Sales</th>
+                          <th className="px-3 py-3 text-right">Profit</th>
+                          <th className="px-5 py-3 text-right">Stock Left</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-[#f5f6fa] tabular-nums">
+                        {pagedTopProducts.map((p, i) => {
+                          const rank = (safeProdPage - 1) * prodPerPage + i + 1;
+                          const margin = Number(p.revenue || 0) > 0.005 ? Math.round((Number(p.profit || 0) / Number(p.revenue || 0)) * 1000) / 10 : 0;
+                          const isLowStock = Number(p.stock_qty || 0) <= Math.max(0, Number(p.reorder_qty ?? 5));
+                          return (
+                            <tr key={`${p.product_name}-${p.variant_name}-${rank}`} className="hover:bg-[#f8f9fc]">
+                              <td className="px-5 py-3 text-xs text-slate-400 font-semibold">{rank}</td>
+                              <td className="px-3 py-3">
+                                <div className="font-semibold text-slate-800">{p.product_name}</div>
+                                {p.variant_name && p.variant_name !== 'Standard' && (
+                                  <div className="text-[11px] text-slate-400">{p.variant_name}</div>
+                                )}
+                              </td>
+                              <td className="px-3 py-3 text-right text-slate-700">
+                                {formatStockQty(p.qty_sold, p.unit, analytics.goj_per_coil || gojPerCoil)}
+                              </td>
+                              <td className="px-3 py-3 text-right font-bold text-slate-900">{m(p.revenue)}</td>
+                              <td className="px-3 py-3 text-right whitespace-nowrap">
+                                <span className="text-emerald-600 font-semibold">+{m(p.profit)}</span>
+                                <span className="ml-1.5 px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 text-[10px] font-bold">
+                                  {margin}%
+                                </span>
+                              </td>
+                              <td className="px-5 py-3 text-right whitespace-nowrap">
+                                <span
+                                  className={`px-2 py-0.5 rounded-lg text-xs font-semibold ${
+                                    Number(p.stock_qty || 0) <= 0
+                                      ? 'bg-rose-50 text-rose-600'
+                                      : isLowStock
+                                      ? 'bg-amber-50 text-amber-700'
+                                      : 'text-slate-600'
+                                  }`}
+                                >
+                                  {formatStockQty(p.stock_qty, p.unit, analytics.goj_per_coil || gojPerCoil)}
+                                </span>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                        {pagedTopProducts.length === 0 && (
+                          <tr>
+                            <td colSpan={6} className="px-5 py-10 text-center text-xs text-slate-400">No product sales match this filter.</td>
+                          </tr>
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+                  {filteredTopProducts.length > 0 && (
+                    <div className="px-5 py-3 border-t border-[#f1f3f9] flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 print:hidden">
+                      <div className="flex items-center gap-2">
+                        <span>Rows</span>
+                        <select value={prodPerPage} onChange={(e) => { setProdPerPage(Number(e.target.value)); setProdPage(1); }} className="px-2 py-1 rounded-lg bg-[#f8f9fc] border border-[#eceef5] text-xs">
+                          <option value={10}>10</option>
+                          <option value={25}>25</option>
+                        </select>
+                        <span>Showing {(safeProdPage - 1) * prodPerPage + 1}–{Math.min(safeProdPage * prodPerPage, filteredTopProducts.length)} of {filteredTopProducts.length}</span>
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        <button type="button" disabled={safeProdPage <= 1} onClick={() => setProdPage(Math.max(1, safeProdPage - 1))} className="px-2.5 py-1 rounded-lg border border-[#eceef5] bg-white disabled:opacity-40 font-semibold">Prev</button>
+                        <span className="px-2 font-semibold text-slate-700">{safeProdPage} / {prodTotalPages}</span>
+                        <button type="button" disabled={safeProdPage >= prodTotalPages} onClick={() => setProdPage(Math.min(prodTotalPages, safeProdPage + 1))} className="px-2.5 py-1 rounded-lg border border-[#eceef5] bg-white disabled:opacity-40 font-semibold">Next</button>
+                      </div>
+                    </div>
+                  )}
+                </div>
               </div>
-            </div>
-          )}
+            );
+          })()}
         </div>
       )}
 
