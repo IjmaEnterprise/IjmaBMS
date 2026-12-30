@@ -186,6 +186,7 @@ export default function CashBookPage() {
   const [catFilter, setCatFilter] = useState('');
   const [search, setSearch] = useState('');
   const [dayIdx, setDayIdx] = useState(0);
+  const [flipDir, setFlipDir] = useState<'next' | 'prev' | null>(null);
 
   useEffect(() => {
     const v = searchParams.get('view');
@@ -266,18 +267,28 @@ export default function CashBookPage() {
   const safeDayIdx = Math.min(Math.max(0, dayIdx), Math.max(0, visibleDays.length - 1));
   const currentDay = visibleDays[safeDayIdx] || null;
 
+  const turnPageTo = useCallback(
+    (nextIdx: number) => {
+      if (flipDir || nextIdx < 0 || nextIdx >= visibleDays.length || nextIdx === safeDayIdx) return;
+      setFlipDir(nextIdx > safeDayIdx ? 'next' : 'prev');
+      setTimeout(() => setDayIdx(nextIdx), 210);
+      setTimeout(() => setFlipDir(null), 460);
+    },
+    [flipDir, visibleDays.length, safeDayIdx]
+  );
+
   // Proper keyboard arrow navigation with complete dependency array
   useEffect(() => {
     if (viewMode !== 'daily' || visibleDays.length <= 1) return;
     const onKey = (e: KeyboardEvent) => {
       const tag = (document.activeElement?.tagName || '').toUpperCase();
       if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return;
-      if (e.key === 'ArrowRight') setDayIdx((i) => Math.min(visibleDays.length - 1, i + 1));
-      if (e.key === 'ArrowLeft') setDayIdx((i) => Math.max(0, i - 1));
+      if (e.key === 'ArrowRight') turnPageTo(safeDayIdx + 1);
+      if (e.key === 'ArrowLeft') turnPageTo(safeDayIdx - 1);
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [viewMode, visibleDays.length]);
+  }, [viewMode, visibleDays.length, safeDayIdx, turnPageTo]);
 
   const allCategories = useMemo(() => {
     if (!data) return [];
@@ -717,14 +728,158 @@ export default function CashBookPage() {
             (closeIsCr ? currentDay.closing_cash : 0)
           ).toFixed(2);
 
+          const leftLineCount = (!hasEntryFilter && openIsDr ? 1 : 0) + inRows.length + (!hasEntryFilter && !closeIsCr ? 1 : 0);
+          const rightLineCount = (!hasEntryFilter && !openIsDr ? 1 : 0) + outRows.length + (!hasEntryFilter && closeIsCr ? 1 : 0);
+          const maxLines = Math.max(leftLineCount, rightLineCount, 8);
+          const leftBlanks = Math.max(0, maxLines - leftLineCount);
+          const rightBlanks = Math.max(0, maxLines - rightLineCount);
+
           return (
             <div className="space-y-4">
+              <style>{`
+                .nb-stage { perspective: 2200px; }
+                .nb-cover {
+                  background: linear-gradient(135deg, #5a1d24 0%, #3a1217 55%, #2a0c10 100%);
+                  padding: 10px 12px 14px;
+                  border-radius: 16px;
+                  box-shadow: 0 18px 38px rgba(15, 23, 42, 0.16), 0 4px 10px rgba(15, 23, 42, 0.10);
+                }
+                .nb-stack {
+                  position: relative;
+                  background: #fdfaf2;
+                  border-radius: 8px;
+                  box-shadow:
+                    -4px 0 0 -1px #f3ecd9,
+                    -7px 0 0 -2px #e5dbc3,
+                    4px 0 0 -1px #f3ecd9,
+                    7px 0 0 -2px #e5dbc3,
+                    0 3px 12px rgba(0, 0, 0, 0.16);
+                  overflow: hidden;
+                }
+                .nb-spread {
+                  position: relative;
+                  background-color: #fdfaf2;
+                  background-image: radial-gradient(rgba(160, 130, 85, 0.04) 1px, transparent 0);
+                  background-size: 16px 16px;
+                }
+                @media (min-width: 1024px) {
+                  .nb-spread::before {
+                    content: '';
+                    position: absolute;
+                    top: 0; bottom: 0; left: 50%;
+                    width: 34px;
+                    transform: translateX(-50%);
+                    background: linear-gradient(
+                      90deg,
+                      rgba(45, 25, 10, 0) 0%,
+                      rgba(45, 25, 10, 0.04) 26%,
+                      rgba(45, 25, 10, 0.14) 47%,
+                      rgba(170, 50, 50, 0.45) 50%,
+                      rgba(45, 25, 10, 0.12) 53%,
+                      rgba(45, 25, 10, 0.04) 74%,
+                      rgba(45, 25, 10, 0) 100%
+                    );
+                    pointer-events: none;
+                    z-index: 12;
+                  }
+                }
+                .nb-turn-leaf {
+                  position: absolute;
+                  top: 0; bottom: 0;
+                  width: 50%;
+                  background: linear-gradient(90deg, #f5eedb 0%, #fdfaf2 18%, #fdfaf2 86%, #ede3ca 100%);
+                  z-index: 30;
+                  pointer-events: none;
+                  backface-visibility: hidden;
+                }
+                .nb-flip-next {
+                  right: 0;
+                  transform-origin: left center;
+                  animation: nbFlipNext 460ms cubic-bezier(0.32, 0.08, 0.24, 1) forwards;
+                }
+                .nb-flip-prev {
+                  left: 0;
+                  transform-origin: right center;
+                  animation: nbFlipPrev 460ms cubic-bezier(0.32, 0.08, 0.24, 1) forwards;
+                }
+                @keyframes nbFlipNext {
+                  0%   { transform: rotateY(0deg); opacity: 0.96; box-shadow: -8px 0 24px rgba(0,0,0,0.16); }
+                  45%  { transform: rotateY(-88deg); opacity: 1; box-shadow: -18px 0 34px rgba(0,0,0,0.24); }
+                  100% { transform: rotateY(-178deg); opacity: 0; }
+                }
+                @keyframes nbFlipPrev {
+                  0%   { transform: rotateY(0deg); opacity: 0.96; box-shadow: 8px 0 24px rgba(0,0,0,0.16); }
+                  45%  { transform: rotateY(88deg); opacity: 1; box-shadow: 18px 0 34px rgba(0,0,0,0.24); }
+                  100% { transform: rotateY(178deg); opacity: 0; }
+                }
+                .nb-corner {
+                  position: absolute;
+                  bottom: 0;
+                  width: 38px;
+                  height: 38px;
+                  z-index: 25;
+                  cursor: pointer;
+                  border: none;
+                  padding: 0;
+                  transition: width 160ms ease, height 160ms ease;
+                }
+                .nb-corner-right {
+                  right: 0;
+                  background: linear-gradient(315deg, #e4d8bd 0%, #f5eedb 46%, rgba(0,0,0,0.08) 50%, transparent 52%);
+                  border-top-left-radius: 6px;
+                }
+                .nb-corner-right:hover { width: 52px; height: 52px; }
+                .nb-corner-left {
+                  left: 0;
+                  background: linear-gradient(45deg, #e4d8bd 0%, #f5eedb 46%, rgba(0,0,0,0.08) 50%, transparent 52%);
+                  border-top-right-radius: 6px;
+                }
+                .nb-corner-left:hover { width: 52px; height: 52px; }
+                .nb-table { width: 100%; border-collapse: collapse; }
+                .nb-table th {
+                  border-top: 1.5px solid #be4f4f;
+                  border-bottom: 3px double #be4f4f;
+                  border-right: 1px solid #e7c6c6;
+                  font-size: 10.5px;
+                  font-weight: 700;
+                  letter-spacing: 0.05em;
+                  text-transform: uppercase;
+                  color: #6b5b4e;
+                  padding: 7px 10px;
+                  background: rgba(246, 238, 219, 0.65);
+                }
+                .nb-table td {
+                  border-bottom: 1px solid #d5e4f2;
+                  border-right: 1px solid #ebd0d0;
+                  padding: 6.5px 10px;
+                  font-size: 12.5px;
+                  height: 35px;
+                  vertical-align: middle;
+                }
+                .nb-table th:last-child, .nb-table td:last-child { border-right: none; }
+                .nb-row-open td { background: rgba(238, 242, 255, 0.65); color: #312e81; font-weight: 700; }
+                .nb-row-close td { background: rgba(236, 253, 245, 0.72); color: #065f46; font-weight: 700; }
+                .nb-row-od td { background: rgba(254, 242, 242, 0.8); color: #991b1b; font-weight: 700; }
+                .nb-row-total td {
+                  border-top: 1.5px solid #8a2c2c !important;
+                  border-bottom: 4px double #8a2c2c !important;
+                  background: rgba(245, 236, 214, 0.78);
+                  font-weight: 800;
+                  color: #0f172a;
+                  height: 39px;
+                }
+                @media print {
+                  .nb-cover { background: none !important; padding: 0 !important; box-shadow: none !important; }
+                  .nb-stack { box-shadow: none !important; }
+                }
+              `}</style>
+
               {/* Slim Single-Row Day Switcher Bar */}
               <div className="bg-white rounded-2xl border border-[#eef0f6] shadow-[0_2px_10px_rgba(15,23,42,0.025)] px-3.5 py-2.5 flex items-center gap-2 print:hidden">
                 <button
                   type="button"
-                  disabled={safeDayIdx <= 0}
-                  onClick={() => setDayIdx(Math.max(0, safeDayIdx - 1))}
+                  disabled={safeDayIdx <= 0 || !!flipDir}
+                  onClick={() => turnPageTo(safeDayIdx - 1)}
                   className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl border border-[#eceef5] text-xs font-semibold text-slate-600 hover:bg-slate-50 disabled:opacity-35 shrink-0"
                 >
                   <ChevronLeft className="w-3.5 h-3.5" /> Prev
@@ -737,10 +892,10 @@ export default function CashBookPage() {
                       <button
                         key={d.date}
                         type="button"
-                        onClick={() => setDayIdx(i)}
+                        onClick={() => turnPageTo(i)}
                         className={`px-3 py-1 rounded-xl text-xs whitespace-nowrap transition shrink-0 ${
                           i === safeDayIdx
-                            ? 'bg-indigo-500 text-white font-bold shadow-xs'
+                            ? 'bg-[#5a1d24] text-amber-50 font-bold shadow-xs'
                             : 'text-slate-600 hover:bg-[#f4f5fb] font-medium'
                         }`}
                       >
@@ -752,206 +907,236 @@ export default function CashBookPage() {
 
                 <button
                   type="button"
-                  disabled={safeDayIdx >= visibleDays.length - 1}
-                  onClick={() => setDayIdx(Math.min(visibleDays.length - 1, safeDayIdx + 1))}
+                  disabled={safeDayIdx >= visibleDays.length - 1 || !!flipDir}
+                  onClick={() => turnPageTo(safeDayIdx + 1)}
                   className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl border border-[#eceef5] text-xs font-semibold text-slate-600 hover:bg-slate-50 disabled:opacity-35 shrink-0"
                 >
                   Next <ChevronRight className="w-3.5 h-3.5" />
                 </button>
               </div>
 
-              {/* Active Day Header Banner */}
-              <div className="bg-white rounded-2xl border border-[#eef0f6] px-5 py-3 flex flex-wrap items-center justify-between gap-3">
-                <div>
-                  <div className="text-sm font-extrabold text-slate-900">
-                    {lbl.en}, {currentDay.date}{' '}
-                    <span className="text-xs font-normal text-slate-400">({lbl.bn})</span>
-                  </div>
-                  <div className="text-[11px] text-slate-400 mt-0.5">
-                    {currentDay.cash_in.length} receipt{currentDay.cash_in.length === 1 ? '' : 's'} · {currentDay.cash_out.length} payment{currentDay.cash_out.length === 1 ? '' : 's'}
-                    {currentDay.is_balanced && <span className="text-emerald-600 font-semibold ml-2">· Dr = Cr Balanced ✓</span>}
-                  </div>
-                </div>
-                <div className="flex flex-wrap items-center gap-4 text-xs tabular-nums">
-                  <div>
-                    <span className="text-slate-400">Open: </span>
-                    <b className="text-slate-800">{mSigned(currentDay.opening_cash)}</b>
-                  </div>
-                  <div>
-                    <span className="text-slate-400">In: </span>
-                    <b className="text-emerald-600">+{m(currentDay.total_in)}</b>
-                  </div>
-                  <div>
-                    <span className="text-slate-400">Out: </span>
-                    <b className="text-rose-600">−{m(currentDay.total_out)}</b>
-                  </div>
-                  <div className="px-3 py-1 rounded-xl bg-indigo-50 text-indigo-700 font-extrabold">
-                    Close: {mSigned(currentDay.closing_cash)}
-                  </div>
-                </div>
-              </div>
+              {/* REAL OPEN NOTEBOOK KHATA SPREAD (Dr. জমা | Cr. খরচ) */}
+              <div className="nb-stage">
+                <div className="nb-cover">
+                  <div className="nb-stack">
+                    <div className="nb-spread grid grid-cols-1 lg:grid-cols-2">
+                      {flipDir && (
+                        <div className={`nb-turn-leaf ${flipDir === 'next' ? 'nb-flip-next' : 'nb-flip-prev'}`} />
+                      )}
 
-              {/* Modern 2-Column Dr. (Cash In) | Cr. (Cash Out) */}
-              <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 items-start">
-                {/* LEFT CARD: CASH RECEIVED (Dr.) */}
-                <div className="bg-white rounded-2xl border border-[#eef0f6] shadow-[0_2px_10px_rgba(15,23,42,0.025)] overflow-hidden">
-                  <div className="px-5 py-3.5 border-b border-[#f1f3f9] flex items-center justify-between bg-emerald-50/40">
-                    <div className="flex items-center gap-2">
-                      <span className="w-2 h-2 rounded-full bg-emerald-500" />
-                      <span className="text-xs font-bold uppercase tracking-wide text-emerald-800">
-                        Dr. · Cash Received (জমা)
-                      </span>
+                      {/* LEFT NOTEBOOK PAGE: জমা (Dr. Cash Received) */}
+                      <div className="lg:pr-5 pb-5 flex flex-col justify-between">
+                        <div>
+                          <div className="px-5 pt-4 pb-3 flex flex-wrap items-baseline justify-between gap-2">
+                            <div>
+                              <div className="text-[11px] font-bold uppercase tracking-widest text-emerald-800 flex items-center gap-1.5">
+                                <span className="w-2 h-2 rounded-full bg-emerald-600" />
+                                Dr. · জমা (Cash Received)
+                              </div>
+                              <div className="text-base font-extrabold text-slate-900 mt-0.5">
+                                {lbl.en}, <span className="font-semibold text-slate-700">{currentDay.date}</span>
+                                <span className="text-xs font-normal text-slate-500 ml-1.5">({lbl.bn})</span>
+                              </div>
+                            </div>
+                            <div className="text-right text-xs text-slate-600 tabular-nums">
+                              Cash In: <b className="text-emerald-700">+{m(hasEntryFilter ? filteredInSum : currentDay.total_in)}</b>
+                            </div>
+                          </div>
+
+                          <div className="overflow-x-auto px-3">
+                            <table className="nb-table">
+                              <thead>
+                                <tr>
+                                  <th className="text-left w-32">Category</th>
+                                  <th className="text-left">Particulars (বিবরণ)</th>
+                                  <th className="text-right w-28">Amount (৳)</th>
+                                </tr>
+                              </thead>
+                              <tbody className="tabular-nums">
+                                {!hasEntryFilter && openIsDr && (
+                                  <tr className="nb-row-open">
+                                    <td className="text-[10.5px] uppercase tracking-wider">Opening</td>
+                                    <td>To Opening Cash b/d (জের)</td>
+                                    <td className="text-right">{m(currentDay.opening_cash)}</td>
+                                  </tr>
+                                )}
+                                {inRows.map((r) => (
+                                  <tr key={r.id} className="hover:bg-amber-100/45 transition-colors">
+                                    <td className="whitespace-nowrap">
+                                      <span className="inline-flex items-center gap-1.5 text-[11.5px] font-semibold text-slate-700">
+                                        <span className="w-1.5 h-1.5 rounded-full shrink-0" style={{ background: CAT_DOT[r.category] || '#64748b' }} />
+                                        {r.category}
+                                      </span>
+                                    </td>
+                                    <td className="text-slate-800">
+                                      <span>{r.particulars}</span>
+                                      <button
+                                        type="button"
+                                        onClick={() => navigate(r.route)}
+                                        title={`Open in ${r.route}`}
+                                        className="ml-1.5 text-[11px] font-mono text-slate-400 hover:text-indigo-700 hover:underline print:no-underline"
+                                      >
+                                        {r.ref}
+                                      </button>
+                                    </td>
+                                    <td className="text-right font-bold text-emerald-800 whitespace-nowrap">
+                                      {m(r.amount)}
+                                    </td>
+                                  </tr>
+                                ))}
+                                {Array.from({ length: leftBlanks }).map((_, i) => (
+                                  <tr key={`lb-${i}`}>
+                                    <td>&nbsp;</td>
+                                    <td>&nbsp;</td>
+                                    <td>&nbsp;</td>
+                                  </tr>
+                                ))}
+                                {!hasEntryFilter && !closeIsCr && (
+                                  <tr className="nb-row-od">
+                                    <td className="text-[10.5px] uppercase tracking-wider">Closing</td>
+                                    <td>To Closing Overdraft c/d</td>
+                                    <td className="text-right">{m(Math.abs(currentDay.closing_cash))}</td>
+                                  </tr>
+                                )}
+                                <tr className="nb-row-total">
+                                  <td colSpan={2} className="text-right text-[11px] uppercase tracking-wider text-slate-600">
+                                    {hasEntryFilter ? 'Filtered Receipts' : 'Total Dr. (মোট জমা)'}
+                                  </td>
+                                  <td className="text-right">{m(hasEntryFilter ? filteredInSum : totalDr)}</td>
+                                </tr>
+                              </tbody>
+                            </table>
+                          </div>
+                        </div>
+
+                        <div className="px-5 pt-3 flex items-center justify-between text-[11px] text-slate-500">
+                          <span>
+                            {currentDay.cash_in.length} receipt{currentDay.cash_in.length === 1 ? '' : 's'}
+                            {currentDay.is_balanced && <span className="text-emerald-700 font-semibold ml-2">· Dr = Cr Balanced ✓</span>}
+                          </span>
+                          <span className="font-mono text-[10.5px] text-slate-400">
+                            Page {String(safeDayIdx * 2 + 1).padStart(2, '0')}
+                          </span>
+                        </div>
+                      </div>
+
+                      {/* RIGHT NOTEBOOK PAGE: খরচ / প্রদান (Cr. Cash Out) */}
+                      <div className="lg:pl-5 pb-5 flex flex-col justify-between border-t-2 lg:border-t-0 border-amber-200/80">
+                        <div>
+                          <div className="px-5 pt-4 pb-3 flex flex-wrap items-baseline justify-between gap-2">
+                            <div>
+                              <div className="text-[11px] font-bold uppercase tracking-widest text-rose-800 flex items-center gap-1.5">
+                                <span className="w-2 h-2 rounded-full bg-rose-600" />
+                                Cr. · খরচ / প্রদান (Cash Out)
+                              </div>
+                              <div className="text-sm font-semibold text-slate-700 mt-1 tabular-nums">
+                                Ending Cash:{' '}
+                                <b className={currentDay.closing_cash < 0 ? 'text-rose-700' : 'text-emerald-800'}>
+                                  {mSigned(currentDay.closing_cash)}
+                                </b>
+                              </div>
+                            </div>
+                            <div className="text-right text-xs text-slate-600 tabular-nums">
+                              Cash Out: <b className="text-rose-700">−{m(hasEntryFilter ? filteredOutSum : currentDay.total_out)}</b>
+                            </div>
+                          </div>
+
+                          <div className="overflow-x-auto px-3">
+                            <table className="nb-table">
+                              <thead>
+                                <tr>
+                                  <th className="text-left w-32">Category</th>
+                                  <th className="text-left">Particulars (বিবরণ)</th>
+                                  <th className="text-right w-28">Amount (৳)</th>
+                                </tr>
+                              </thead>
+                              <tbody className="tabular-nums">
+                                {!hasEntryFilter && !openIsDr && (
+                                  <tr className="nb-row-od">
+                                    <td className="text-[10.5px] uppercase tracking-wider">Opening</td>
+                                    <td>By Opening Overdraft b/d</td>
+                                    <td className="text-right">{m(Math.abs(currentDay.opening_cash))}</td>
+                                  </tr>
+                                )}
+                                {outRows.map((r) => (
+                                  <tr key={r.id} className="hover:bg-amber-100/45 transition-colors">
+                                    <td className="whitespace-nowrap">
+                                      <span className="inline-flex items-center gap-1.5 text-[11.5px] font-semibold text-slate-700">
+                                        <span className="w-1.5 h-1.5 rounded-full shrink-0" style={{ background: CAT_DOT[r.category] || '#64748b' }} />
+                                        {r.category}
+                                      </span>
+                                    </td>
+                                    <td className="text-slate-800">
+                                      <span>{r.particulars}</span>
+                                      <button
+                                        type="button"
+                                        onClick={() => navigate(r.route)}
+                                        title={`Open in ${r.route}`}
+                                        className="ml-1.5 text-[11px] font-mono text-slate-400 hover:text-indigo-700 hover:underline print:no-underline"
+                                      >
+                                        {r.ref}
+                                      </button>
+                                    </td>
+                                    <td className="text-right font-bold text-rose-800 whitespace-nowrap">
+                                      {m(r.amount)}
+                                    </td>
+                                  </tr>
+                                ))}
+                                {Array.from({ length: rightBlanks }).map((_, i) => (
+                                  <tr key={`rb-${i}`}>
+                                    <td>&nbsp;</td>
+                                    <td>&nbsp;</td>
+                                    <td>&nbsp;</td>
+                                  </tr>
+                                ))}
+                                {!hasEntryFilter && closeIsCr && (
+                                  <tr className="nb-row-close">
+                                    <td className="text-[10.5px] uppercase tracking-wider">Ending</td>
+                                    <td>By Final Cash Balance c/d (নগদ হাতে)</td>
+                                    <td className="text-right">{m(currentDay.closing_cash)}</td>
+                                  </tr>
+                                )}
+                                <tr className="nb-row-total">
+                                  <td colSpan={2} className="text-right text-[11px] uppercase tracking-wider text-slate-600">
+                                    {hasEntryFilter ? 'Filtered Payments' : 'Total Cr. (মোট খরচ)'}
+                                  </td>
+                                  <td className="text-right">{m(hasEntryFilter ? filteredOutSum : totalCr)}</td>
+                                </tr>
+                              </tbody>
+                            </table>
+                          </div>
+                        </div>
+
+                        <div className="px-5 pt-3 flex items-center justify-between text-[11px] text-slate-500">
+                          <span>
+                            {currentDay.cash_out.length} payment{currentDay.cash_out.length === 1 ? '' : 's'}
+                          </span>
+                          <span className="font-mono text-[10.5px] text-slate-400">
+                            Page {String(safeDayIdx * 2 + 2).padStart(2, '0')}
+                          </span>
+                        </div>
+                      </div>
+
+                      {/* Curled Interactive Page Corners */}
+                      {safeDayIdx > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => turnPageTo(safeDayIdx - 1)}
+                          title={`Previous day (${visibleDays[safeDayIdx - 1].date})`}
+                          className="print:hidden nb-corner nb-corner-left"
+                          aria-label="Previous Page"
+                        />
+                      )}
+                      {safeDayIdx < visibleDays.length - 1 && (
+                        <button
+                          type="button"
+                          onClick={() => turnPageTo(safeDayIdx + 1)}
+                          title={`Next day (${visibleDays[safeDayIdx + 1].date})`}
+                          className="print:hidden nb-corner nb-corner-right"
+                          aria-label="Next Page"
+                        />
+                      )}
                     </div>
-                    <span className="text-xs font-extrabold text-emerald-700 tabular-nums">
-                      +{m(hasEntryFilter ? filteredInSum : currentDay.total_in)}
-                    </span>
-                  </div>
-
-                  <div className="overflow-x-auto">
-                    <table className="w-full text-[13px] text-left">
-                      <thead className="bg-white border-b border-[#f1f3f9] text-[10.5px] font-semibold text-slate-400 uppercase tracking-wide">
-                        <tr>
-                          <th className="px-4 py-2.5">Category</th>
-                          <th className="px-3 py-2.5">Particulars</th>
-                          <th className="px-4 py-2.5 text-right">Amount</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-[#f5f6fa] tabular-nums">
-                        {!hasEntryFilter && openIsDr && (
-                          <tr className="bg-indigo-50/35">
-                            <td className="px-4 py-2.5 text-[11px] font-bold uppercase text-indigo-600">Opening</td>
-                            <td className="px-3 py-2.5 font-semibold text-slate-700">Opening Cash b/d</td>
-                            <td className="px-4 py-2.5 text-right font-bold text-indigo-700">{m(currentDay.opening_cash)}</td>
-                          </tr>
-                        )}
-                        {inRows.map((r) => (
-                          <tr key={r.id} className="hover:bg-[#f8f9fc] transition-colors">
-                            <td className="px-4 py-2.5 whitespace-nowrap">
-                              <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-700">
-                                <span className="w-1.5 h-1.5 rounded-full shrink-0" style={{ background: CAT_DOT[r.category] || '#64748b' }} />
-                                {r.category}
-                              </span>
-                            </td>
-                            <td className="px-3 py-2.5 text-slate-700">
-                              <span>{r.particulars}</span>
-                              <button
-                                type="button"
-                                onClick={() => navigate(r.route)}
-                                className="ml-1.5 text-[11px] font-mono text-slate-400 hover:text-indigo-600 hover:underline print:no-underline"
-                              >
-                                {r.ref}
-                              </button>
-                            </td>
-                            <td className="px-4 py-2.5 text-right font-bold text-emerald-700 whitespace-nowrap">
-                              {m(r.amount)}
-                            </td>
-                          </tr>
-                        ))}
-                        {inRows.length === 0 && (
-                          <tr>
-                            <td colSpan={3} className="px-4 py-6 text-center text-xs text-slate-400">
-                              {hasEntryFilter ? 'No matching cash receipts.' : 'No cash receipts on this day.'}
-                            </td>
-                          </tr>
-                        )}
-                        {!hasEntryFilter && !closeIsCr && (
-                          <tr className="bg-rose-50/50">
-                            <td className="px-4 py-2.5 text-[11px] font-bold uppercase text-rose-600">Closing</td>
-                            <td className="px-3 py-2.5 font-semibold text-rose-700">Closing Overdraft c/d</td>
-                            <td className="px-4 py-2.5 text-right font-bold text-rose-700">{m(Math.abs(currentDay.closing_cash))}</td>
-                          </tr>
-                        )}
-                      </tbody>
-                      <tfoot className="bg-[#f8f9fc] border-t border-[#eef0f6] font-extrabold text-slate-900 tabular-nums">
-                        <tr>
-                          <td colSpan={2} className="px-4 py-2.5 text-right text-[11px] uppercase tracking-wide text-slate-500">
-                            {hasEntryFilter ? 'Filtered Receipts' : 'Total Dr.'}
-                          </td>
-                          <td className="px-4 py-2.5 text-right">{m(hasEntryFilter ? filteredInSum : totalDr)}</td>
-                        </tr>
-                      </tfoot>
-                    </table>
-                  </div>
-                </div>
-
-                {/* RIGHT CARD: CASH OUT (Cr.) */}
-                <div className="bg-white rounded-2xl border border-[#eef0f6] shadow-[0_2px_10px_rgba(15,23,42,0.025)] overflow-hidden">
-                  <div className="px-5 py-3.5 border-b border-[#f1f3f9] flex items-center justify-between bg-rose-50/40">
-                    <div className="flex items-center gap-2">
-                      <span className="w-2 h-2 rounded-full bg-rose-500" />
-                      <span className="text-xs font-bold uppercase tracking-wide text-rose-800">
-                        Cr. · Cash Out (খরচ / প্রদান)
-                      </span>
-                    </div>
-                    <span className="text-xs font-extrabold text-rose-700 tabular-nums">
-                      −{m(hasEntryFilter ? filteredOutSum : currentDay.total_out)}
-                    </span>
-                  </div>
-
-                  <div className="overflow-x-auto">
-                    <table className="w-full text-[13px] text-left">
-                      <thead className="bg-white border-b border-[#f1f3f9] text-[10.5px] font-semibold text-slate-400 uppercase tracking-wide">
-                        <tr>
-                          <th className="px-4 py-2.5">Category</th>
-                          <th className="px-3 py-2.5">Particulars</th>
-                          <th className="px-4 py-2.5 text-right">Amount</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-[#f5f6fa] tabular-nums">
-                        {!hasEntryFilter && !openIsDr && (
-                          <tr className="bg-rose-50/50">
-                            <td className="px-4 py-2.5 text-[11px] font-bold uppercase text-rose-600">Opening</td>
-                            <td className="px-3 py-2.5 font-semibold text-rose-700">Opening Overdraft b/d</td>
-                            <td className="px-4 py-2.5 text-right font-bold text-rose-700">{m(Math.abs(currentDay.opening_cash))}</td>
-                          </tr>
-                        )}
-                        {outRows.map((r) => (
-                          <tr key={r.id} className="hover:bg-[#f8f9fc] transition-colors">
-                            <td className="px-4 py-2.5 whitespace-nowrap">
-                              <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-700">
-                                <span className="w-1.5 h-1.5 rounded-full shrink-0" style={{ background: CAT_DOT[r.category] || '#64748b' }} />
-                                {r.category}
-                              </span>
-                            </td>
-                            <td className="px-3 py-2.5 text-slate-700">
-                              <span>{r.particulars}</span>
-                              <button
-                                type="button"
-                                onClick={() => navigate(r.route)}
-                                className="ml-1.5 text-[11px] font-mono text-slate-400 hover:text-indigo-600 hover:underline print:no-underline"
-                              >
-                                {r.ref}
-                              </button>
-                            </td>
-                            <td className="px-4 py-2.5 text-right font-bold text-rose-600 whitespace-nowrap">
-                              {m(r.amount)}
-                            </td>
-                          </tr>
-                        ))}
-                        {outRows.length === 0 && (
-                          <tr>
-                            <td colSpan={3} className="px-4 py-6 text-center text-xs text-slate-400">
-                              {hasEntryFilter ? 'No matching cash payments.' : 'No cash payments on this day.'}
-                            </td>
-                          </tr>
-                        )}
-                        {!hasEntryFilter && closeIsCr && (
-                          <tr className="bg-emerald-50/45">
-                            <td className="px-4 py-2.5 text-[11px] font-bold uppercase text-emerald-700">Closing</td>
-                            <td className="px-3 py-2.5 font-semibold text-emerald-800">Ending Cash Balance c/d</td>
-                            <td className="px-4 py-2.5 text-right font-extrabold text-emerald-700">{m(currentDay.closing_cash)}</td>
-                          </tr>
-                        )}
-                      </tbody>
-                      <tfoot className="bg-[#f8f9fc] border-t border-[#eef0f6] font-extrabold text-slate-900 tabular-nums">
-                        <tr>
-                          <td colSpan={2} className="px-4 py-2.5 text-right text-[11px] uppercase tracking-wide text-slate-500">
-                            {hasEntryFilter ? 'Filtered Payments' : 'Total Cr.'}
-                          </td>
-                          <td className="px-4 py-2.5 text-right">{m(hasEntryFilter ? filteredOutSum : totalCr)}</td>
-                        </tr>
-                      </tfoot>
-                    </table>
                   </div>
                 </div>
               </div>
