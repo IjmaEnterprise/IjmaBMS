@@ -893,4 +893,424 @@ accounting.get('/product-ledger/:variantId', async (c) => {
   });
 });
 
+// Corporate Monthly / Period Financial Statement (5 Reconciled Accounting Schedules: IAS 1 + IAS 7 + Position)
+accounting.get('/monthly-statement', async (c) => {
+  const today = new Date().toISOString().slice(0, 10);
+  const from = (c.req.query('from') || `${today.slice(0, 7)}-01`).slice(0, 10);
+  const to = (c.req.query('to') || today).slice(0, 10);
+  if (from > to) {
+    return c.json({ error: '"From" date cannot be after "To" date' }, 400);
+  }
+
+  const r2 = (n: number) => Math.round((Number(n || 0) + Number.EPSILON) * 100) / 100;
+
+  const [
+    shopRows,
+    openingLedger,
+    closingLedger,
+    purMemosRes,
+    saleMemosRes,
+    purRetRow,
+    saleRetRow,
+    supDuePaidPeriodRow,
+    custDueRecPeriodRow,
+    supOpeningRow,
+    supPurUpToRow,
+    supPayUpToRow,
+    custOpeningRow,
+    custSaleUpToRow,
+    custPayUpToRow,
+    opexCatRes,
+    nonOpexPeriodRes,
+    nonOpexUpToRes,
+    mfsProfitRow,
+    cardProfitRow,
+    capPeriodRow,
+    capUpToRow,
+    fundTxUpToRes,
+    stockRow,
+  ] = await Promise.all([
+    c.env.DB.prepare("SELECT key, value FROM settings WHERE key IN ('shop_name_en', 'shop_name_bn', 'shop_address', 'shop_phone')")
+      .all<{ key: string; value: string }>(),
+    computeForwardCashLedger(c.env.DB, { beforeDate: from }),
+    computeForwardCashLedger(c.env.DB, { upToDate: to }),
+    c.env.DB.prepare(
+      `SELECT pur.id, pur.memo_no, pur.date,
+              COALESCE(NULLIF(TRIM(sup.name), ''), NULLIF(TRIM(pur.supplier_name), ''), 'Supplier') as supplier_name,
+              ROUND(COALESCE(pur.final_payable, 0), 2) as final_payable,
+              ROUND(COALESCE(pur.paid_amount, 0), 2) as paid_amount,
+              ROUND(COALESCE(pur.final_payable, 0) - COALESCE(pur.paid_amount, 0), 2) as memo_due
+       FROM purchases pur
+       LEFT JOIN suppliers sup ON sup.id = pur.supplier_id
+       WHERE pur.date >= ? AND pur.date <= ?
+       ORDER BY pur.date DESC, pur.id DESC`
+    )
+      .bind(from, to)
+      .all<{ id: number; memo_no: string; date: string; supplier_name: string; final_payable: number; paid_amount: number; memo_due: number }>(),
+    c.env.DB.prepare(
+      `SELECT s.id, s.memo_no, s.date,
+              COALESCE(NULLIF(TRIM(cust.name), ''), NULLIF(TRIM(s.customer_name), ''), 'Walk-in') as customer_name,
+              ROUND(COALESCE(s.net_total, 0), 2) as net_total,
+              ROUND(COALESCE(s.paid_amount, 0), 2) as paid_amount,
+              ROUND(COALESCE(s.net_total, 0) - COALESCE(s.paid_amount, 0), 2) as memo_due,
+              ROUND(COALESCE(s.total_profit, 0), 2) as total_profit
+       FROM sales s
+       LEFT JOIN customers cust ON cust.id = s.customer_id
+       WHERE s.date >= ? AND s.date <= ?
+       ORDER BY s.date DESC, s.id DESC`
+    )
+      .bind(from, to)
+      .all<{ id: number; memo_no: string; date: string; customer_name: string; net_total: number; paid_amount: number; memo_due: number; total_profit: number }>(),
+    c.env.DB.prepare(
+      "SELECT COALESCE(SUM(total_amount), 0) as total, COUNT(*) as cnt FROM returns WHERE return_type = 'purchase_return' AND date >= ? AND date <= ?"
+    )
+      .bind(from, to)
+      .first<{ total: number; cnt: number }>()
+      .catch(() => ({ total: 0, cnt: 0 })),
+    c.env.DB.prepare(
+      `SELECT COALESCE(SUM(r.total_amount), 0) as total,
+              COALESCE(SUM(r.total_amount - r.qty * COALESCE(NULLIF(v.cost_wac, 0), v.last_purchase_cost, r.unit_price, 0)), 0) as ret_profit,
+              COUNT(*) as cnt
+       FROM returns r
+       LEFT JOIN variants v ON v.id = r.variant_id
+       WHERE r.return_type = 'sale_return' AND r.date >= ? AND r.date <= ?`
+    )
+      .bind(from, to)
+      .first<{ total: number; ret_profit: number; cnt: number }>()
+      .catch(() => ({ total: 0, ret_profit: 0, cnt: 0 })),
+    c.env.DB.prepare(
+      `SELECT COALESCE(SUM(amount), 0) as total
+       FROM party_payments
+       WHERE party_type = 'supplier' AND payment_type != 'cash_paid' AND COALESCE(memo_type, '') != 'return'
+         AND substr(paid_at, 1, 10) >= ? AND substr(paid_at, 1, 10) <= ?`
+    )
+      .bind(from, to)
+      .first<{ total: number }>(),
+    c.env.DB.prepare(
+      `SELECT COALESCE(SUM(amount), 0) as total
+       FROM party_payments
+       WHERE party_type = 'customer' AND payment_type != 'cash_paid' AND COALESCE(memo_type, '') != 'return'
+         AND substr(paid_at, 1, 10) >= ? AND substr(paid_at, 1, 10) <= ?`
+    )
+      .bind(from, to)
+      .first<{ total: number }>(),
+    c.env.DB.prepare('SELECT COALESCE(SUM(opening_due), 0) as total FROM suppliers').first<{ total: number }>(),
+    c.env.DB.prepare(
+      'SELECT COALESCE(SUM(final_payable - paid_amount), 0) as total FROM purchases WHERE supplier_id IS NOT NULL AND date <= ?'
+    )
+      .bind(to)
+      .first<{ total: number }>(),
+    c.env.DB.prepare(
+      "SELECT COALESCE(SUM(amount), 0) as total FROM party_payments WHERE party_type = 'supplier' AND payment_type != 'cash_paid' AND substr(paid_at, 1, 10) <= ?"
+    )
+      .bind(to)
+      .first<{ total: number }>(),
+    c.env.DB.prepare('SELECT COALESCE(SUM(opening_due), 0) as total FROM customers').first<{ total: number }>(),
+    c.env.DB.prepare(
+      'SELECT COALESCE(SUM(net_total - paid_amount), 0) as total FROM sales WHERE customer_id IS NOT NULL AND date <= ?'
+    )
+      .bind(to)
+      .first<{ total: number }>(),
+    c.env.DB.prepare(
+      "SELECT COALESCE(SUM(amount), 0) as total FROM party_payments WHERE party_type = 'customer' AND payment_type != 'cash_paid' AND substr(paid_at, 1, 10) <= ?"
+    )
+      .bind(to)
+      .first<{ total: number }>(),
+    c.env.DB.prepare(
+      `SELECT category, COUNT(*) as cnt, ROUND(COALESCE(SUM(amount), 0), 2) as total
+       FROM expenses
+       WHERE date >= ? AND date <= ?
+         AND COALESCE(accounting_type, 'operating_expense') = 'operating_expense'
+       GROUP BY category
+       ORDER BY total DESC`
+    )
+      .bind(from, to)
+      .all<{ category: string; cnt: number; total: number }>(),
+    c.env.DB.prepare(
+      `SELECT accounting_type, ROUND(COALESCE(SUM(amount), 0), 2) as total
+       FROM expenses
+       WHERE date >= ? AND date <= ?
+         AND accounting_type IN ('fixed_asset', 'security_deposit', 'owner_drawing', 'owner_capital')
+       GROUP BY accounting_type`
+    )
+      .bind(from, to)
+      .all<{ accounting_type: string; total: number }>(),
+    c.env.DB.prepare(
+      `SELECT accounting_type, ROUND(COALESCE(SUM(amount), 0), 2) as total
+       FROM expenses
+       WHERE date <= ?
+         AND accounting_type IN ('fixed_asset', 'security_deposit', 'owner_drawing', 'owner_capital')
+       GROUP BY accounting_type`
+    )
+      .bind(to)
+      .all<{ accounting_type: string; total: number }>(),
+    c.env.DB.prepare(
+      `SELECT COALESCE(SUM(profit_amount), 0) as profit
+       FROM mobile_transactions
+       WHERE date >= ? AND date <= ? AND status = 'completed' AND COALESCE(sub_type, '') != 'reversal'`
+    )
+      .bind(from, to)
+      .first<{ profit: number }>()
+      .catch(() => ({ profit: 0 })),
+    c.env.DB.prepare(
+      `SELECT COALESCE(SUM(profit_amount), 0) as profit
+       FROM card_transactions
+       WHERE date >= ? AND date <= ? AND tx_type = 'sell'`
+    )
+      .bind(from, to)
+      .first<{ profit: number }>()
+      .catch(() => ({ profit: 0 })),
+    c.env.DB.prepare('SELECT COALESCE(SUM(amount), 0) as total FROM capital_entries WHERE date >= ? AND date <= ?')
+      .bind(from, to)
+      .first<{ total: number }>(),
+    c.env.DB.prepare('SELECT COALESCE(SUM(amount), 0) as total FROM capital_entries WHERE date <= ?')
+      .bind(to)
+      .first<{ total: number }>(),
+    c.env.DB.prepare(
+      `SELECT ft.holder_id, COALESCE(fh.name, 'Member') as name, COALESCE(fh.holder_type, 'member_deposit') as holder_type,
+              ft.date, ft.direction, ft.amount
+       FROM fund_transactions ft
+       LEFT JOIN fund_holders fh ON fh.id = ft.holder_id
+       WHERE ft.date <= ?
+       ORDER BY ft.date ASC, ft.id ASC`
+    )
+      .bind(to)
+      .all<{ holder_id: number; name: string; holder_type: string; date: string; direction: 'in' | 'out'; amount: number }>()
+      .catch(() => ({ results: [] })),
+    c.env.DB.prepare(
+      'SELECT COALESCE(SUM(MAX(0, stock_qty) * COALESCE(NULLIF(cost_wac, 0), last_purchase_cost, 0)), 0) as total FROM variants WHERE is_active = 1'
+    ).first<{ total: number }>(),
+  ]);
+
+  const shopMap: Record<string, string> = {};
+  for (const s of shopRows.results) shopMap[s.key] = s.value;
+
+  const nonOpPeriod: Record<string, number> = {};
+  for (const r of nonOpexPeriodRes.results) nonOpPeriod[r.accounting_type] = Number(r.total || 0);
+  const nonOpUpTo: Record<string, number> = {};
+  for (const r of nonOpexUpToRes.results) nonOpUpTo[r.accounting_type] = Number(r.total || 0);
+
+  // Schedule 1: Purchases & Supplier Payables
+  const purMemos = purMemosRes.results;
+  const purBilled = r2(purMemos.reduce((s, p) => s + Number(p.final_payable || 0), 0));
+  const purMemoPaid = r2(purMemos.reduce((s, p) => s + Number(p.paid_amount || 0), 0));
+  const purReturns = r2(Number(purRetRow?.total || 0));
+  const purNet = r2(purBilled - purReturns);
+  const purDuePaid = r2(Number(supDuePaidPeriodRow?.total || 0));
+  const purTotalPaid = r2(purMemoPaid + purDuePaid);
+  const purPeriodCredit = r2(purBilled - purMemoPaid);
+  const supplierDueClosing = r2(
+    Number(supOpeningRow?.total || 0) + Number(supPurUpToRow?.total || 0) - Number(supPayUpToRow?.total || 0)
+  );
+
+  // Schedule 2: Sales & Collections
+  const saleMemos = saleMemosRes.results;
+  const salesGross = r2(saleMemos.reduce((s, x) => s + Number(x.net_total || 0), 0));
+  const salesMemoCash = r2(saleMemos.reduce((s, x) => s + Number(x.paid_amount || 0), 0));
+  const salesGrossProfitRaw = saleMemos.reduce((s, x) => s + Number(x.total_profit || 0), 0);
+  const salesReturns = r2(Number(saleRetRow?.total || 0));
+  const salesNet = r2(salesGross - salesReturns);
+  const custDueCollected = r2(Number(custDueRecPeriodRow?.total || 0));
+  const salesTotalCashReceived = r2(salesMemoCash + custDueCollected);
+  const salesPeriodDue = r2(salesGross - salesMemoCash);
+  const customerDueClosing = r2(
+    Number(custOpeningRow?.total || 0) + Number(custSaleUpToRow?.total || 0) - Number(custPayUpToRow?.total || 0)
+  );
+
+  // Schedule 3: Income, Expenses & Profit (IAS 1 P&L)
+  const productGrossProfit = r2(salesGrossProfitRaw - Number(saleRetRow?.ret_profit || 0));
+  const cogs = r2(salesNet - productGrossProfit);
+  const grossMarginPct = salesNet > 0.005 ? +((productGrossProfit / salesNet) * 100).toFixed(1) : 0;
+  const mfsCardProfit = r2(Number(mfsProfitRow?.profit || 0) + Number(cardProfitRow?.profit || 0));
+  const totalGrossIncome = r2(productGrossProfit + mfsCardProfit);
+  const expenseCategories = opexCatRes.results;
+  const totalOpex = r2(expenseCategories.reduce((s, e) => s + Number(e.total || 0), 0));
+  const netProfit = r2(totalGrossIncome - totalOpex);
+  const netMarginPct = salesNet > 0.005 ? +((netProfit / salesNet) * 100).toFixed(1) : 0;
+
+  // Schedule 4: Loans, Member Deposits & Total Liabilities (point-in-time as of `to`)
+  const holderMap = new Map<
+    number,
+    { holder_id: number; name: string; holder_type: string; period_in: number; period_out: number; closing_liability: number }
+  >();
+  let loansPeriodIn = 0;
+  let loansPeriodOut = 0;
+  let loansClosing = 0;
+  for (const ft of fundTxUpToRes.results) {
+    const amt = Number(ft.amount || 0);
+    const inPeriod = ft.date >= from && ft.date <= to;
+    const rec = holderMap.get(ft.holder_id) || {
+      holder_id: ft.holder_id,
+      name: ft.name,
+      holder_type: ft.holder_type,
+      period_in: 0,
+      period_out: 0,
+      closing_liability: 0,
+    };
+    if (ft.direction === 'in') {
+      rec.closing_liability = r2(rec.closing_liability + amt);
+      loansClosing = r2(loansClosing + amt);
+      if (inPeriod) {
+        rec.period_in = r2(rec.period_in + amt);
+        loansPeriodIn = r2(loansPeriodIn + amt);
+      }
+    } else {
+      rec.closing_liability = r2(rec.closing_liability - amt);
+      loansClosing = r2(loansClosing - amt);
+      if (inPeriod) {
+        rec.period_out = r2(rec.period_out + amt);
+        loansPeriodOut = r2(loansPeriodOut + amt);
+      }
+    }
+    holderMap.set(ft.holder_id, rec);
+  }
+  const loanHolders = Array.from(holderMap.values())
+    .filter((h) => Math.abs(h.closing_liability) > 0.005 || h.period_in > 0 || h.period_out > 0)
+    .sort((a, b) => b.closing_liability - a.closing_liability);
+
+  const totalLiabilitiesClosing = r2(supplierDueClosing + loansClosing);
+  const capitalPeriodIn = r2(Number(capPeriodRow?.total || 0) + (nonOpPeriod.owner_capital || 0));
+  const capitalClosing = r2(Number(capUpToRow?.total || 0) + (nonOpUpTo.owner_capital || 0));
+  const fixedAssetsPeriod = r2(nonOpPeriod.fixed_asset || 0);
+  const securityDepositsPeriod = r2(nonOpPeriod.security_deposit || 0);
+  const ownerDrawingsPeriod = r2(nonOpPeriod.owner_drawing || 0);
+  const capitalOutflowsPeriod = r2(fixedAssetsPeriod + securityDepositsPeriod + ownerDrawingsPeriod);
+
+  // Schedule 5: Direct Cash Flow Reconciliation & Final Closing Balance (exact Forward Cash Ledger math!)
+  const ob = openingLedger.cash_breakdown;
+  const cb = closingLedger.cash_breakdown;
+  const diffB = (k: keyof typeof cb) => r2(Number(cb[k] || 0) - Number(ob[k] || 0));
+
+  const openingCashBank = r2(openingLedger.cash_and_bank_total);
+  const periodCashIn = diffB('total_in');
+  const periodCashOut = diffB('total_out');
+  const periodReconcilAdj = diffB('reconciliation_adj');
+  const netCashChange = r2(periodCashIn - periodCashOut + periodReconcilAdj);
+  const closingCashBank = r2(closingLedger.cash_and_bank_total);
+
+  const cashInHandClosing = r2(
+    closingLedger.accounts.filter((a) => a.type === 'cash').reduce((s, a) => s + Number(a.balance || 0), 0)
+  );
+  const bankClosing = r2(
+    closingLedger.accounts.filter((a) => a.type === 'bank').reduce((s, a) => s + Number(a.balance || 0), 0)
+  );
+  const mfsClosing = r2(closingLedger.mfs_total);
+  const totalLiquidClosing = r2(closingLedger.all_liquid_total);
+
+  const stockValueCurrent = r2(Number(stockRow?.total || 0));
+  const fixedAssetsClosing = r2(nonOpUpTo.fixed_asset || 0);
+  const securityDepositsClosing = r2(nonOpUpTo.security_deposit || 0);
+  const totalAssetsSnapshot = r2(
+    totalLiquidClosing + stockValueCurrent + customerDueClosing + fixedAssetsClosing + securityDepositsClosing
+  );
+  const netBusinessWorth = r2(totalAssetsSnapshot - totalLiabilitiesClosing);
+
+  return c.json({
+    from,
+    to,
+    shop: {
+      name: shopMap.shop_name_en || 'Ijma Enterprise',
+      name_bn: shopMap.shop_name_bn || '',
+      address: shopMap.shop_address || '',
+      phone: shopMap.shop_phone || '',
+    },
+    purchases: {
+      memo_count: purMemos.length,
+      total_billed: purBilled,
+      returns: purReturns,
+      net_purchases: purNet,
+      memo_paid: purMemoPaid,
+      due_paid: purDuePaid,
+      total_paid: purTotalPaid,
+      period_credit: purPeriodCredit,
+      closing_supplier_due: supplierDueClosing,
+      memos: purMemos,
+    },
+    sales: {
+      memo_count: saleMemos.length,
+      gross_sales: salesGross,
+      returns: salesReturns,
+      net_sales: salesNet,
+      memo_cash_received: salesMemoCash,
+      due_collected: custDueCollected,
+      total_cash_received: salesTotalCashReceived,
+      period_due_sales: salesPeriodDue,
+      closing_customer_due: customerDueClosing,
+      memos: saleMemos,
+    },
+    profit_loss: {
+      net_sales: salesNet,
+      cogs,
+      product_gross_profit: productGrossProfit,
+      gross_margin_pct: grossMarginPct,
+      mfs_card_profit: mfsCardProfit,
+      total_gross_income: totalGrossIncome,
+      operating_expenses: totalOpex,
+      net_profit: netProfit,
+      net_margin_pct: netMarginPct,
+      expense_categories: expenseCategories,
+    },
+    liabilities_funding: {
+      supplier_due_closing: supplierDueClosing,
+      loans_period_in: loansPeriodIn,
+      loans_period_out: loansPeriodOut,
+      loans_closing: loansClosing,
+      total_liabilities_closing: totalLiabilitiesClosing,
+      loan_holders: loanHolders,
+      capital_period_in: capitalPeriodIn,
+      capital_closing: capitalClosing,
+      fixed_assets_period: fixedAssetsPeriod,
+      security_deposits_period: securityDepositsPeriod,
+      owner_drawings_period: ownerDrawingsPeriod,
+      capital_outflows_period: capitalOutflowsPeriod,
+    },
+    cash_flow: {
+      opening_cash_bank: openingCashBank,
+      opening_mfs: r2(openingLedger.mfs_total),
+      opening_total_liquid: r2(openingLedger.all_liquid_total),
+      total_in: periodCashIn,
+      total_out: periodCashOut,
+      reconciliation_adj: periodReconcilAdj,
+      net_cash_change: netCashChange,
+      closing_cash_bank: closingCashBank,
+      cash_in_hand: cashInHandClosing,
+      bank_balance: bankClosing,
+      mfs_wallets: mfsClosing,
+      total_liquid_closing: totalLiquidClosing,
+      reconciled: Math.abs(openingCashBank + netCashChange - closingCashBank) <= 0.02,
+      inflows: {
+        sales_cash: diffB('sales_cash_in'),
+        customer_due: diffB('customer_due_in'),
+        capital_in: diffB('capital_in'),
+        loans_deposits_in: diffB('fund_deposit_in'),
+        mobile_mfs_in: diffB('mobile_cash_in'),
+        card_sales_in: diffB('card_cash_in'),
+        purchase_return_in: diffB('purchase_return_in'),
+      },
+      outflows: {
+        purchases_paid: diffB('purchases_paid_out'),
+        supplier_due_paid: diffB('supplier_due_out'),
+        operating_expenses: diffB('operating_expenses_out'),
+        fixed_assets: diffB('fixed_assets_out'),
+        security_deposits: diffB('security_deposit_out'),
+        owner_drawings: diffB('owner_drawings_out'),
+        loans_deposits_out: diffB('fund_return_out'),
+        mobile_mfs_out: diffB('mobile_cash_out'),
+        card_purchase_out: diffB('card_cash_out'),
+        sale_return_out: diffB('sale_return_out'),
+      },
+    },
+    position: {
+      total_liquid: totalLiquidClosing,
+      stock_value: stockValueCurrent,
+      customer_due: customerDueClosing,
+      fixed_assets: fixedAssetsClosing,
+      security_deposits: securityDepositsClosing,
+      total_assets: totalAssetsSnapshot,
+      total_liabilities: totalLiabilitiesClosing,
+      net_worth: netBusinessWorth,
+    },
+  });
+});
+
 export default accounting;

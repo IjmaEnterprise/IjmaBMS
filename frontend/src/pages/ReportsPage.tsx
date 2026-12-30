@@ -17,9 +17,11 @@ import {
   ArrowUpRight,
   Flame,
   AlertCircle,
+  FileSpreadsheet,
 } from 'lucide-react';
 import { api } from '../api';
 import ProductSearchSelect from '../components/ProductSearchSelect';
+import MonthlyStatementPanel from '../components/MonthlyStatementPanel';
 import { formatStockQty, isCoilUnit } from '../lib/units';
 
 interface OpeningAuditData {
@@ -66,7 +68,7 @@ export default function ReportsPage() {
   const m = (n: number) => (privacyMode ? '৳ •••' : `৳ ${fmt(n)}`);
   const mSigned = (n: number) => (privacyMode ? '৳ •••' : n < 0 ? `−৳ ${fmt(Math.abs(n))}` : `৳ ${fmt(n)}`);
 
-  const [tab, setTab] = useState<'performance' | 'analytics' | 'product_ledger' | 'opening'>('performance');
+  const [tab, setTab] = useState<'monthly_statement' | 'performance' | 'analytics' | 'product_ledger' | 'opening'>('monthly_statement');
   const [variants, setVariants] = useState<
     Array<{ id: number; product_en: string; variant_en: string; unit: string; stock_qty: number; reorder_qty?: number }>
   >([]);
@@ -506,6 +508,7 @@ export default function ReportsPage() {
       {/* Friendly Plain-English Pill Tabs */}
       <div className="inline-flex flex-wrap rounded-xl bg-white border border-[#eceef5] p-1 print:hidden">
         {[
+          { id: 'monthly_statement', label: 'Monthly Statement', icon: FileSpreadsheet },
           { id: 'performance', label: 'Profit & Growth', icon: TrendingUp },
           { id: 'analytics', label: 'Sales Analytics', icon: BarChart3 },
           { id: 'product_ledger', label: 'Product History', icon: Package },
@@ -526,6 +529,11 @@ export default function ReportsPage() {
           );
         })}
       </div>
+
+      {/* ================================================================= */}
+      {/* TAB 0: CORPORATE MONTHLY / PERIOD FINANCIAL STATEMENT             */}
+      {/* ================================================================= */}
+      {tab === 'monthly_statement' && <MonthlyStatementPanel privacyMode={privacyMode} />}
 
       {/* ================================================================= */}
       {/* TAB 1: PROFIT & GROWTH (1-Click Pills + Visual Chart + Plain Table) */}
