@@ -2,12 +2,20 @@ import { Hono } from 'hono';
 import { authMiddleware, requireRole } from '../middleware/auth';
 import { logAudit } from '../lib/audit';
 import {
+  buildUniversalShareUrl,
   enableOrSyncPortalShare,
+  ensurePortalShareTable,
   getPortalShareStatus,
   regeneratePortalShare,
   revokePortalShare,
   type PortalEntityType,
+  type UniversalDocType,
 } from '../lib/portalShare';
+import {
+  buildPublicShareUrl,
+  ensureCustomerShareTable,
+  resolvePortalConfig,
+} from '../lib/customerShare';
 import type { AppVariables, Env } from '../types';
 
 const VALID_TYPES = new Set<PortalEntityType>([
@@ -34,6 +42,74 @@ function allowedRolesFor(type: PortalEntityType): string[] {
 
 const share = new Hono<{ Bindings: Env; Variables: AppVariables }>();
 share.use('*', authMiddleware, requireRole('admin', 'accounts', 'sales'));
+
+// Admin overview of ALL active shared portal links across Customers, Suppliers, Memos, Capital & Funds
+share.get('/active-links', requireRole('admin', 'accounts'), async (c) => {
+  await Promise.all([ensureCustomerShareTable(c.env.DB), ensurePortalShareTable(c.env.DB)]);
+  const { portalUrl } = resolvePortalConfig(c.env);
+
+  const [custLinks, uniLinks] = await Promise.all([
+    c.env.DB.prepare(
+      `SELECT l.customer_id, l.token, l.last_synced_at, l.last_sync_status,
+              COALESCE(cu.name, 'Customer #' || l.customer_id) as label,
+              COALESCE(cu.phone, '') as sublabel
+       FROM customer_share_links l
+       LEFT JOIN customers cu ON cu.id = l.customer_id
+       WHERE l.is_active = 1
+       ORDER BY l.updated_at DESC`
+    ).all<{
+      customer_id: number;
+      token: string;
+      last_synced_at: string | null;
+      last_sync_status: string;
+      label: string;
+      sublabel: string;
+    }>(),
+    c.env.DB.prepare(
+      `SELECT l.entity_type, l.entity_key, l.token, l.last_synced_at, l.last_sync_status,
+              CASE l.entity_type
+                WHEN 'supplier' THEN COALESCE((SELECT name FROM suppliers WHERE id = CAST(l.entity_key AS INTEGER)), 'Supplier #' || l.entity_key)
+                WHEN 'sale_memo' THEN COALESCE((SELECT 'Sales Memo #' || memo_no FROM sales WHERE id = CAST(l.entity_key AS INTEGER)), 'Sale #' || l.entity_key)
+                WHEN 'purchase_memo' THEN COALESCE((SELECT 'Purchase Memo #' || memo_no FROM purchases WHERE id = CAST(l.entity_key AS INTEGER)), 'Purchase #' || l.entity_key)
+                WHEN 'fund_holder' THEN COALESCE((SELECT name FROM fund_holders WHERE id = CAST(l.entity_key AS INTEGER)), 'Holder #' || l.entity_key)
+                ELSE l.entity_key
+              END as label
+       FROM portal_share_links l
+       WHERE l.is_active = 1
+       ORDER BY l.updated_at DESC`
+    ).all<{
+      entity_type: UniversalDocType;
+      entity_key: string;
+      token: string;
+      last_synced_at: string | null;
+      last_sync_status: string;
+      label: string;
+    }>(),
+  ]);
+
+  const items = [
+    ...custLinks.results.map((r) => ({
+      type: 'customer' as PortalEntityType,
+      key: String(r.customer_id),
+      label: r.label,
+      sublabel: r.sublabel,
+      url: buildPublicShareUrl(portalUrl, r.token),
+      last_synced_at: r.last_synced_at,
+      last_sync_status: r.last_sync_status,
+    })),
+    ...uniLinks.results.map((r) => ({
+      type: r.entity_type as PortalEntityType,
+      key: r.entity_key,
+      label: r.label,
+      sublabel: '',
+      url: buildUniversalShareUrl(portalUrl, r.entity_type, r.token),
+      last_synced_at: r.last_synced_at,
+      last_sync_status: r.last_sync_status,
+    })),
+  ];
+
+  return c.json({ items, portal_configured: Boolean(portalUrl) });
+});
 
 share.get('/status', async (c) => {
   const target = parseTarget(c.req.query('type'), c.req.query('key'));

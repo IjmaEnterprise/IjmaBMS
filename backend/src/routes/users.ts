@@ -42,7 +42,12 @@ users.post('/', async (c) => {
 users.patch('/:id', async (c) => {
   const current = c.get('user');
   const id = Number(c.req.param('id'));
-  const { role, is_active } = await c.req.json<{ role?: Role; is_active?: number }>();
+  const { name, role, is_active, password } = await c.req.json<{
+    name?: string;
+    role?: Role;
+    is_active?: number;
+    password?: string;
+  }>();
 
   if (role && !['admin', 'sales', 'accounts'].includes(role)) {
     return c.json({ error: 'Invalid role' }, 400);
@@ -50,11 +55,24 @@ users.patch('/:id', async (c) => {
   if (id === current.id && (is_active === 0 || (role && role !== 'admin'))) {
     return c.json({ error: 'Cannot deactivate or demote your own admin account' }, 400);
   }
+  if (password !== undefined && password.length < 4) {
+    return c.json({ error: 'New password must be at least 4 characters' }, 400);
+  }
+
+  let passwordHash: string | null = null;
+  if (password !== undefined) {
+    passwordHash = await bcrypt.hash(password, 10);
+  }
 
   await c.env.DB.prepare(
-    'UPDATE users SET role = COALESCE(?, role), is_active = COALESCE(?, is_active) WHERE id = ?'
+    `UPDATE users
+     SET name = COALESCE(?, name),
+         role = COALESCE(?, role),
+         is_active = COALESCE(?, is_active),
+         password_hash = COALESCE(?, password_hash)
+     WHERE id = ?`
   )
-    .bind(role ?? null, is_active ?? null, id)
+    .bind(name?.trim() || null, role ?? null, is_active ?? null, passwordHash, id)
     .run();
 
   return c.json({ ok: true });

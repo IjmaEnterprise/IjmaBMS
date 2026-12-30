@@ -30,7 +30,16 @@ settings.put('/', requireRole('admin'), async (c) => {
   const body = await c.req.json<Record<string, string>>();
   const user = c.get('user');
 
-  const stmts = Object.entries(body).map(([key, value]) =>
+  // Keep portal-facing aliases in sync when shop profile fields are saved
+  const payload: Record<string, string> = { ...body };
+  if (payload.shop_name_en !== undefined && payload.shop_name === undefined) {
+    payload.shop_name = payload.shop_name_en;
+  }
+  if (payload.print_header_note !== undefined && payload.shop_tagline === undefined) {
+    payload.shop_tagline = payload.print_header_note;
+  }
+
+  const stmts = Object.entries(payload).map(([key, value]) =>
     c.env.DB.prepare(
       "INSERT INTO settings (key, value, updated_at) VALUES (?, ?, datetime('now')) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')"
     ).bind(key, String(value ?? ''))
@@ -78,11 +87,19 @@ settings.post('/accounts', requireRole('admin'), async (c) => {
 
 settings.patch('/accounts/:id', requireRole('admin'), async (c) => {
   const id = Number(c.req.param('id'));
-  const { name } = await c.req.json<{ name?: string }>();
+  const { name, is_active } = await c.req.json<{ name?: string; is_active?: number }>();
   if (name !== undefined && !name.trim()) return c.json({ error: 'Name required' }, 400);
+  if (id === 1 && is_active === 0) {
+    return c.json({ error: 'Main Cash account cannot be deactivated' }, 400);
+  }
   if (name !== undefined) {
     await c.env.DB.prepare('UPDATE accounts SET name = ? WHERE id = ?')
       .bind(name.trim(), id)
+      .run();
+  }
+  if (is_active === 0 || is_active === 1) {
+    await c.env.DB.prepare('UPDATE accounts SET is_active = ? WHERE id = ?')
+      .bind(is_active, id)
       .run();
   }
   await syncAccountBalances(c.env.DB);
