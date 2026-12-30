@@ -3,7 +3,6 @@ import { useOutletContext, useSearchParams } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import {
   Plus,
-  History,
   Edit2,
   Link2,
   Zap,
@@ -22,6 +21,11 @@ import {
   WifiOff,
   Phone,
   MapPin,
+  Eye,
+  TrendingUp,
+  ShoppingBag,
+  Receipt,
+  Sparkles,
 } from 'lucide-react';
 import { api, isNetworkError } from '../api';
 import { useAuth } from '../AuthContext';
@@ -75,7 +79,40 @@ interface PartyMemoRow {
   total_paid?: number;
   bill_due?: number;
   due_amount: number;
+  total_profit?: number;
   payment_status?: 'paid' | 'partial' | 'unpaid';
+}
+
+interface PartyLedgerSummary {
+  opening_due: number;
+  total_billed: number;
+  memo_paid: number;
+  due_paid: number;
+  total_paid: number;
+  returns_total: number;
+  returns_count: number;
+  current_due: number;
+  advance_amount: number;
+  memo_count: number;
+  unpaid_memo_count: number;
+  payment_count: number;
+  total_profit: number | null;
+  profit_margin_pct: number | null;
+}
+
+interface UnifiedTxRow {
+  key: string;
+  date: string;
+  sortTs: string;
+  kind: 'opening' | 'memo' | 'payment' | 'return';
+  ref: string;
+  detail: string;
+  billed: number;
+  paid: number;
+  profit?: number;
+  status?: string;
+  runningBalance: number;
+  rawPay?: PartyPaymentRow;
 }
 
 const statusBadgeCls = (status?: string) =>
@@ -135,8 +172,13 @@ export default function CustomersPage() {
 
   // Khata & Payment Allocation Modal state
   const [ledgerParty, setLedgerParty] = useState<Party | null>(null);
+  const [ledgerSummary, setLedgerSummary] = useState<PartyLedgerSummary | null>(null);
   const [ledgerLoading, setLedgerLoading] = useState(false);
-  const [ledgerTab, setLedgerTab] = useState<'memos' | 'history'>('memos');
+  const [showPayDrawer, setShowPayDrawer] = useState(false);
+  const [ledgerTab, setLedgerTab] = useState<'all' | 'memos' | 'history'>('all');
+  const [ledgerSearch, setLedgerSearch] = useState('');
+  const [ledgerPage, setLedgerPage] = useState(1);
+  const [ledgerPerPage, setLedgerPerPage] = useState(10);
   const [memoStatusFilter, setMemoStatusFilter] = useState<'all' | 'open' | 'paid'>('all');
   const [payments, setPayments] = useState<PartyPaymentRow[]>([]);
   const [memos, setMemos] = useState<PartyMemoRow[]>([]);
@@ -205,10 +247,18 @@ export default function CustomersPage() {
     }
   }, [tab]);
 
-  const openPartyLedger = async (p: Party, targetTab: 'customers' | 'suppliers' = tab === 'suppliers' ? 'suppliers' : 'customers') => {
+  const openPartyLedger = async (
+    p: Party,
+    targetTab: 'customers' | 'suppliers' = tab === 'suppliers' ? 'suppliers' : 'customers',
+    openPaymentForm = false
+  ) => {
     setLedgerParty(p);
+    setLedgerSummary(null);
     setLedgerLoading(true);
-    setLedgerTab('memos');
+    setShowPayDrawer(openPaymentForm);
+    setLedgerTab('all');
+    setLedgerSearch('');
+    setLedgerPage(1);
     setMemoStatusFilter('all');
     setDraftAllocs({});
     setAllocMode('fifo');
@@ -226,11 +276,14 @@ export default function CustomersPage() {
     try {
       const pType = targetTab === 'suppliers' ? 'supplier' : 'customer';
       const [payRes, accRes] = await Promise.all([
-        api<{ items: PartyPaymentRow[]; memos: PartyMemoRow[] }>(`/api/parties/${pType}/${p.id}/payments`),
+        api<{ items: PartyPaymentRow[]; memos: PartyMemoRow[]; summary?: PartyLedgerSummary }>(
+          `/api/parties/${pType}/${p.id}/payments`
+        ),
         api<{ accounts: { id: number; name: string }[] }>('/api/settings/accounts'),
       ]);
       setPayments(payRes.items || []);
       setMemos(payRes.memos || []);
+      setLedgerSummary(payRes.summary || null);
       setAccounts(accRes.accounts || []);
     } finally {
       setLedgerLoading(false);
@@ -246,17 +299,20 @@ export default function CustomersPage() {
     const nextParams = new URLSearchParams(searchParams);
     nextParams.delete('open');
     setSearchParams(nextParams, { replace: true });
-    openPartyLedger(match, tab);
+    openPartyLedger(match, tab, false);
   }, [items, loading, tab, searchParams]);
 
   const refreshLedger = async (partyId: number) => {
     const pType = tab === 'suppliers' ? 'supplier' : 'customer';
     const [payRes, listRes] = await Promise.all([
-      api<{ items: PartyPaymentRow[]; memos: PartyMemoRow[] }>(`/api/parties/${pType}/${partyId}/payments`),
+      api<{ items: PartyPaymentRow[]; memos: PartyMemoRow[]; summary?: PartyLedgerSummary }>(
+        `/api/parties/${pType}/${partyId}/payments`
+      ),
       api<{ items: Party[] }>(`/api/parties/${tab}`),
     ]);
     setPayments(payRes.items || []);
     setMemos(payRes.memos || []);
+    if (payRes.summary) setLedgerSummary(payRes.summary);
     setItems(listRes.items || []);
     const updated = listRes.items.find((x) => x.id === partyId);
     if (updated) setLedgerParty(updated);
@@ -843,8 +899,16 @@ export default function CustomersPage() {
                   <tr key={p.id} className="hover:bg-[#f8f9fc] transition-colors">
                     <td className="px-5 py-3 text-slate-400 text-xs">{(safePage - 1) * perPage + idx + 1}</td>
                     <td className="px-3 py-3">
-                      <div className="font-semibold text-slate-800">{p.name}</div>
-                      {p.shop && <div className="text-[11px] text-slate-400">{p.shop}</div>}
+                      <button
+                        type="button"
+                        onClick={() => openPartyLedger(p, tab === 'suppliers' ? 'suppliers' : 'customers', false)}
+                        className="text-left group"
+                      >
+                        <div className="font-semibold text-slate-800 group-hover:text-indigo-600 transition-colors">
+                          {p.name}
+                        </div>
+                        {p.shop && <div className="text-[11px] text-slate-400">{p.shop}</div>}
+                      </button>
                     </td>
                     <td className="px-3 py-3 text-xs">
                       <div className="text-slate-600 flex items-center gap-1">
@@ -902,10 +966,17 @@ export default function CustomersPage() {
                     <td className="px-5 py-3 text-right space-x-1 whitespace-nowrap">
                       <button
                         type="button"
-                        onClick={() => openPartyLedger(p)}
-                        className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-indigo-50 hover:bg-indigo-500 text-indigo-600 hover:text-white text-xs font-semibold transition"
+                        onClick={() => openPartyLedger(p, tab === 'suppliers' ? 'suppliers' : 'customers', false)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-indigo-50 hover:bg-indigo-500 text-indigo-600 hover:text-white text-xs font-semibold transition"
                       >
-                        <History className="w-3 h-3" /> Khata / Pay
+                        <Eye className="w-3.5 h-3.5" /> View
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => openPartyLedger(p, tab === 'suppliers' ? 'suppliers' : 'customers', true)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-emerald-50 hover:bg-emerald-600 text-emerald-700 hover:text-white text-xs font-semibold transition"
+                      >
+                        <Wallet className="w-3 h-3" /> Pay
                       </button>
                       {canEditParty && (
                         <button
@@ -1082,20 +1153,122 @@ export default function CustomersPage() {
         </div>
       )}
 
-      {/* Khata & Payment Allocation Modal */}
+      {/* Executive Customer / Supplier Khata View & Payment Modal */}
       {ledgerParty && (() => {
+        const isSup = tab === 'suppliers';
         const openMemos = memos
           .filter((m) => Number(m.bill_due ?? m.due_amount ?? 0) > 0.005)
           .sort((a, b) => {
             const dc = String(a.date || '').localeCompare(String(b.date || ''));
             return dc !== 0 ? dc : a.id - b.id;
           });
+
+        // Summary metrics (authoritative backend summary with instant fallback while loading)
+        const openingDue = Number(ledgerSummary?.opening_due ?? ledgerParty.opening_due ?? 0);
+        const totalBilled = Number(ledgerSummary?.total_billed ?? ledgerParty.total_billed ?? 0);
+        const totalPaid = Number(ledgerSummary?.total_paid ?? Math.max(0, totalBilled + openingDue - Number(ledgerParty.current_due || 0)));
+        const currentDue = Number(ledgerSummary?.current_due ?? ledgerParty.current_due ?? 0);
+        const advanceAmt = Number(ledgerSummary?.advance_amount ?? (currentDue < -0.005 ? Math.abs(currentDue) : 0));
+        const returnsTotal = Number(ledgerSummary?.returns_total ?? 0);
+        const totalProfit = ledgerSummary?.total_profit ?? null;
+        const profitMarginPct = ledgerSummary?.profit_margin_pct ?? null;
+        const showProfitCard = !isSup && totalProfit !== null;
+        const paidPct = totalBilled + Math.max(0, openingDue) > 0.005
+          ? Math.min(100, Math.round((totalPaid / (totalBilled + Math.max(0, openingDue))) * 100))
+          : currentDue <= 0.005
+          ? 100
+          : 0;
+
+        // Build unified chronological statement with exact running balance
+        const rawTx: Omit<UnifiedTxRow, 'runningBalance'>[] = [];
+        if (Math.abs(openingDue) > 0.005) {
+          rawTx.push({
+            key: `open-${ledgerParty.id}`,
+            date: '—',
+            sortTs: '0000-00-00 00:00:00',
+            kind: 'opening',
+            ref: 'Opening Balance',
+            detail: openingDue > 0 ? 'Previous due brought forward' : 'Previous advance brought forward',
+            billed: openingDue > 0 ? openingDue : 0,
+            paid: openingDue < 0 ? Math.abs(openingDue) : 0,
+          });
+        }
+        for (const memo of memos) {
+          const billed = Number(memo.total_amount || 0);
+          const day1Paid = Number(memo.paid_amount || 0);
+          rawTx.push({
+            key: `memo-${memo.id}`,
+            date: memo.date || '',
+            sortTs: `${memo.date || ''} 00:00:${String(memo.id).padStart(6, '0')}`,
+            kind: 'memo',
+            ref: memo.memo_no || `#${memo.id}`,
+            detail: day1Paid > 0 ? `Paid ${money(day1Paid)} at memo` : isSup ? 'Credit purchase memo' : 'Credit sales memo',
+            billed,
+            paid: day1Paid,
+            profit: typeof memo.total_profit === 'number' ? memo.total_profit : undefined,
+            status: memo.payment_status,
+          });
+        }
+        for (const pay of payments) {
+          if (pay.payment_type === 'cash_paid') continue;
+          const isRet = pay.memo_type === 'return';
+          const dStr = String(pay.paid_at || '').slice(0, 10);
+          const linkedLabel =
+            pay.allocations && pay.allocations.length > 0
+              ? pay.allocations.map((a) => `${a.memo_no} (${money(a.amount)})`).join(', ')
+              : pay.memo_no && !isRet
+              ? `For ${pay.memo_no}`
+              : '';
+          rawTx.push({
+            key: `pay-${pay.id}`,
+            date: dStr,
+            sortTs: `${pay.paid_at || dStr} 99:${String(pay.id).padStart(6, '0')}`,
+            kind: isRet ? 'return' : 'payment',
+            ref: isRet ? `Return ${pay.memo_no || ''}`.trim() : pay.account_name || 'Cash',
+            detail:
+              [linkedLabel, pay.note || ''].filter(Boolean).join(' · ') ||
+              (isRet ? 'Return due adjustment' : pay.payment_type === 'advance' ? 'Advance deposit' : isSup ? 'Supplier payment' : 'Customer due collection'),
+            billed: 0,
+            paid: Number(pay.amount || 0),
+            rawPay: pay,
+          });
+        }
+        rawTx.sort((a, b) => a.sortTs.localeCompare(b.sortTs));
+        let runBal = 0;
+        const unifiedAll = rawTx
+          .map((r) => {
+            runBal = Math.round((runBal + r.billed - r.paid) * 100) / 100;
+            return { ...r, runningBalance: runBal };
+          })
+          .reverse();
+
+        const qTx = ledgerSearch.trim().toLowerCase();
+        const filteredUnified = qTx
+          ? unifiedAll.filter((r) => `${r.date} ${r.ref} ${r.detail} ${r.kind}`.toLowerCase().includes(qTx))
+          : unifiedAll;
+
         const visibleMemos = memos.filter((m) => {
           const billDue = Number(m.bill_due ?? m.due_amount ?? 0);
-          if (memoStatusFilter === 'open') return billDue > 0.005;
-          if (memoStatusFilter === 'paid') return billDue <= 0.005;
+          if (memoStatusFilter === 'open' && billDue <= 0.005) return false;
+          if (memoStatusFilter === 'paid' && billDue > 0.005) return false;
+          if (qTx && !`${m.memo_no} ${m.date} ${m.payment_status || ''}`.toLowerCase().includes(qTx)) return false;
           return true;
         });
+
+        const filteredPayments = qTx
+          ? payments.filter((p) =>
+              `${p.paid_at} ${p.note || ''} ${p.memo_no || ''} ${p.account_name || ''}`.toLowerCase().includes(qTx)
+            )
+          : payments;
+
+        const activeListLen =
+          ledgerTab === 'all' ? filteredUnified.length : ledgerTab === 'memos' ? visibleMemos.length : filteredPayments.length;
+        const ledgerTotalPages = Math.max(1, Math.ceil(activeListLen / ledgerPerPage));
+        const safeLedgerPage = Math.min(ledgerPage, ledgerTotalPages);
+        const pagedUnified = filteredUnified.slice((safeLedgerPage - 1) * ledgerPerPage, safeLedgerPage * ledgerPerPage);
+        const pagedMemos = visibleMemos.slice((safeLedgerPage - 1) * ledgerPerPage, safeLedgerPage * ledgerPerPage);
+        const pagedPayments = filteredPayments.slice((safeLedgerPage - 1) * ledgerPerPage, safeLedgerPage * ledgerPerPage);
+
         const payAmtNum = Math.max(0, Number(payForm.amount || 0));
         const fifoPreview = allocMode === 'fifo' && payAmtNum > 0 ? computeFifoDraft(payAmtNum, memos) : {};
         const activeDraft = allocMode === 'fifo' ? fifoPreview : allocMode === 'against' ? draftAllocs : {};
@@ -1115,51 +1288,219 @@ export default function CustomersPage() {
           (p) => p.payment_type !== 'cash_paid' && p.memo_type !== 'return' && (p.allocations?.length ?? 0) === 0
         ).length;
 
+        const initials = (ledgerParty.name || '?')
+          .trim()
+          .split(/\s+/)
+          .slice(0, 2)
+          .map((w) => w[0])
+          .join('')
+          .toUpperCase();
+
         return (
-          <div className="fixed inset-0 bg-slate-900/35 backdrop-blur-[2px] z-50 flex items-center justify-center p-4">
-            <div className="bg-white rounded-2xl border border-[#eef0f6] shadow-2xl w-full max-w-3xl max-h-[90vh] flex flex-col overflow-hidden">
-              <div className="px-6 py-4 border-b border-[#f1f3f9] flex items-center justify-between gap-4">
-                <div>
-                  <h3 className="font-bold text-slate-900 text-base">{ledgerParty.name}</h3>
-                  <div className="text-xs text-slate-500 mt-0.5 flex flex-wrap items-center gap-2 tabular-nums">
-                    {ledgerParty.current_due < -0.01 ? (
-                      <span className="text-emerald-600 font-bold">
-                        Advance ৳ {Math.abs(ledgerParty.current_due).toFixed(2)}
-                      </span>
-                    ) : (
-                      <span className="text-rose-600 font-bold">
-                        Total Due ৳ {Number(ledgerParty.current_due).toFixed(2)}
-                      </span>
-                    )}
-                    <span className="text-slate-300">·</span>
-                    <span>{openMemos.length} unpaid memo{openMemos.length !== 1 ? 's' : ''}</span>
-                    {ledgerParty.phone && (
-                      <>
-                        <span className="text-slate-300">·</span>
-                        <span>{ledgerParty.phone}</span>
-                      </>
-                    )}
+          <div
+            className="fixed inset-0 bg-slate-900/40 backdrop-blur-[2px] z-50 flex items-center justify-center p-3 sm:p-5"
+            onClick={() => {
+              if (!paySaving && !assignSaving) {
+                setLedgerParty(null);
+                setAssigningPay(null);
+              }
+            }}
+          >
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="bg-white rounded-2xl border border-[#eef0f6] shadow-2xl w-full max-w-4xl max-h-[92vh] flex flex-col overflow-hidden"
+            >
+              {/* Profile Header */}
+              <div className="px-6 py-4 border-b border-[#f1f3f9] bg-gradient-to-r from-white via-[#fafbff] to-white flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-center gap-3.5 min-w-0">
+                  <div
+                    className={`w-11 h-11 rounded-2xl flex items-center justify-center font-extrabold text-sm shrink-0 ${
+                      isSup
+                        ? 'bg-amber-50 text-amber-700 border border-amber-200/70'
+                        : 'bg-indigo-50 text-indigo-600 border border-indigo-200/70'
+                    }`}
+                  >
+                    {initials}
+                  </div>
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h3 className="font-extrabold text-slate-900 text-base truncate">{ledgerParty.name}</h3>
+                      {advanceAmt > 0.005 ? (
+                        <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-emerald-50 border border-emerald-200 text-emerald-700 text-[11px] font-bold tabular-nums">
+                          <Sparkles className="w-3 h-3" /> Advance {money(advanceAmt)}
+                        </span>
+                      ) : currentDue > 0.005 ? (
+                        <span className="inline-flex items-center px-2.5 py-0.5 rounded-full bg-rose-50 border border-rose-200 text-rose-600 text-[11px] font-bold tabular-nums">
+                          Due {money(currentDue)}
+                        </span>
+                      ) : (
+                        <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-emerald-50 text-emerald-600 text-[11px] font-bold">
+                          <CheckCircle2 className="w-3 h-3" /> Settled
+                        </span>
+                      )}
+                    </div>
+                    <div className="text-xs text-slate-500 mt-0.5 flex flex-wrap items-center gap-x-2.5 gap-y-0.5">
+                      {ledgerParty.shop && <span className="font-medium text-slate-600">{ledgerParty.shop}</span>}
+                      {ledgerParty.phone && (
+                        <span className="inline-flex items-center gap-1">
+                          <Phone className="w-3 h-3 text-slate-400" /> {ledgerParty.phone}
+                        </span>
+                      )}
+                      {(ledgerParty.route || ledgerParty.point) && (
+                        <span className="inline-flex items-center gap-1 text-indigo-600 font-medium">
+                          <MapPin className="w-3 h-3" /> {[ledgerParty.route, ledgerParty.point].filter(Boolean).join(' · ')}
+                        </span>
+                      )}
+                      {ledgerParty.address && <span className="text-slate-400 truncate max-w-[240px]">{ledgerParty.address}</span>}
+                    </div>
                   </div>
                 </div>
-                <div className="flex items-center gap-2">
+
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => setShowPayDrawer((v) => !v)}
+                    className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-bold transition shadow-xs ${
+                      showPayDrawer
+                        ? 'bg-slate-800 text-white hover:bg-slate-900'
+                        : 'bg-indigo-500 hover:bg-indigo-600 text-white shadow-indigo-500/20'
+                    }`}
+                  >
+                    <Wallet className="w-3.5 h-3.5" />
+                    {showPayDrawer ? 'Hide Payment' : isSup ? '+ Pay Supplier' : '+ Receive Payment'}
+                  </button>
                   <button
                     type="button"
                     onClick={printPartyStatement}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#f4f5fb] hover:bg-indigo-50 text-slate-700 hover:text-indigo-600 text-xs font-semibold transition"
+                    className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-[#f4f5fb] hover:bg-indigo-50 text-slate-700 hover:text-indigo-600 text-xs font-semibold transition"
                   >
                     <Printer className="w-3.5 h-3.5" /> Statement
                   </button>
                   <button
                     type="button"
                     onClick={() => { setLedgerParty(null); setAssigningPay(null); }}
-                    className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100"
+                    className="p-2 rounded-xl text-slate-400 hover:text-slate-700 hover:bg-slate-100 transition"
                   >
                     <X className="w-4 h-4" />
                   </button>
                 </div>
               </div>
 
-              <div className="p-6 overflow-y-auto space-y-5">
+              <div className="p-5 sm:p-6 overflow-y-auto space-y-5">
+                {/* Top Executive Summary KPI Strip (4 Clean Cards) */}
+                <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 tabular-nums">
+                  {/* Card 1: Total Sales / Total Purchased */}
+                  <div className="rounded-2xl bg-[#f8f9fc] border border-[#eef0f6] p-4">
+                    <div className="flex items-center justify-between text-[11px] font-semibold text-slate-500">
+                      <span>{isSup ? 'Total Purchased' : 'Total Sales'}</span>
+                      <ShoppingBag className="w-3.5 h-3.5 text-indigo-400" />
+                    </div>
+                    <div className="text-lg font-extrabold text-slate-900 mt-1.5">{money(totalBilled)}</div>
+                    <div className="text-[11px] text-slate-400 mt-0.5 flex flex-wrap items-center gap-1">
+                      <span>{memos.length} memo{memos.length === 1 ? '' : 's'}</span>
+                      {returnsTotal > 0.005 && (
+                        <span className="text-amber-600 font-medium">· Ret {money(returnsTotal)}</span>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Card 2: Total Received / Paid */}
+                  <div className="rounded-2xl bg-emerald-50/50 border border-emerald-200/70 p-4">
+                    <div className="flex items-center justify-between text-[11px] font-semibold text-emerald-700">
+                      <span>{isSup ? 'Total Paid' : 'Total Received'}</span>
+                      <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500" />
+                    </div>
+                    <div className="text-lg font-extrabold text-emerald-700 mt-1.5">{money(totalPaid)}</div>
+                    <div className="mt-1.5 flex items-center gap-2">
+                      <div className="flex-1 h-1.5 rounded-full bg-emerald-100 overflow-hidden">
+                        <div className="h-full rounded-full bg-emerald-500 transition-all" style={{ width: `${paidPct}%` }} />
+                      </div>
+                      <span className="text-[10.5px] font-bold text-emerald-700">{paidPct}%</span>
+                    </div>
+                  </div>
+
+                  {/* Card 3: Total Due OR Advance Balance (Dynamic!) */}
+                  {advanceAmt > 0.005 ? (
+                    <div className="rounded-2xl bg-indigo-50/70 border border-indigo-200 p-4">
+                      <div className="flex items-center justify-between text-[11px] font-semibold text-indigo-700">
+                        <span>Advance Balance</span>
+                        <Sparkles className="w-3.5 h-3.5 text-indigo-500" />
+                      </div>
+                      <div className="text-lg font-extrabold text-indigo-700 mt-1.5">Adv {money(advanceAmt)}</div>
+                      <div className="text-[11px] text-indigo-500 mt-0.5">
+                        {isSup ? 'Advance paid to supplier' : 'Customer credit available'}
+                      </div>
+                    </div>
+                  ) : currentDue > 0.005 ? (
+                    <div className="rounded-2xl bg-rose-50/60 border border-rose-200 p-4">
+                      <div className="flex items-center justify-between text-[11px] font-semibold text-rose-700">
+                        <span>Total Due</span>
+                        <AlertCircle className="w-3.5 h-3.5 text-rose-500" />
+                      </div>
+                      <div className="text-lg font-extrabold text-rose-600 mt-1.5">{money(currentDue)}</div>
+                      <div className="text-[11px] text-rose-500 mt-0.5">
+                        {openMemos.length} unpaid memo{openMemos.length === 1 ? '' : 's'}
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="rounded-2xl bg-emerald-50/40 border border-emerald-200/60 p-4">
+                      <div className="flex items-center justify-between text-[11px] font-semibold text-emerald-700">
+                        <span>Balance Status</span>
+                        <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500" />
+                      </div>
+                      <div className="text-lg font-extrabold text-emerald-600 mt-1.5">{money(0)}</div>
+                      <div className="text-[11px] text-emerald-600/80 mt-0.5">Fully settled · ৳0 due</div>
+                    </div>
+                  )}
+
+                  {/* Card 4: Net Profit (Customers, Admin/Accounts) OR Memo Summary */}
+                  {showProfitCard ? (
+                    <div className="rounded-2xl bg-gradient-to-br from-indigo-50/70 to-white border border-indigo-200/70 p-4">
+                      <div className="flex items-center justify-between text-[11px] font-semibold text-indigo-700">
+                        <span>Net Profit</span>
+                        <TrendingUp className="w-3.5 h-3.5 text-indigo-500" />
+                      </div>
+                      <div className={`text-lg font-extrabold mt-1.5 ${(totalProfit ?? 0) >= 0 ? 'text-indigo-700' : 'text-rose-600'}`}>
+                        {(totalProfit ?? 0) < 0 ? `−${money(Math.abs(totalProfit ?? 0))}` : money(totalProfit ?? 0)}
+                      </div>
+                      <div className="text-[11px] text-slate-500 mt-0.5 flex items-center gap-1.5">
+                        <span className="px-1.5 py-0.2 rounded-md bg-indigo-100/80 text-indigo-700 font-bold text-[10px]">
+                          {profitMarginPct ?? 0}% margin
+                        </span>
+                        <span className="text-slate-400">after returns</span>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="rounded-2xl bg-[#f8f9fc] border border-[#eef0f6] p-4">
+                      <div className="flex items-center justify-between text-[11px] font-semibold text-slate-500">
+                        <span>Unpaid Memos</span>
+                        <Receipt className="w-3.5 h-3.5 text-slate-400" />
+                      </div>
+                      <div className="text-lg font-extrabold text-slate-900 mt-1.5">
+                        {openMemos.length} <span className="text-xs font-semibold text-slate-400">/ {memos.length}</span>
+                      </div>
+                      <div className="text-[11px] text-slate-400 mt-0.5">
+                        {payments.length} payment record{payments.length === 1 ? '' : 's'}
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                {/* Transparent Opening Balance Banner (only shown when non-zero) */}
+                {Math.abs(openingDue) > 0.005 && (
+                  <div className="px-3.5 py-2 rounded-xl bg-[#f8f9fc] border border-[#eef0f6] text-xs text-slate-600 flex flex-wrap items-center justify-between gap-2 tabular-nums">
+                    <span>
+                      Opening Balance (Brought Forward):{' '}
+                      <b className={openingDue > 0 ? 'text-rose-600' : 'text-emerald-600'}>
+                        {openingDue < 0 ? `Adv ${money(Math.abs(openingDue))}` : money(openingDue)}
+                      </b>
+                    </span>
+                    <span className="text-[11px] text-slate-400">
+                      Opening + {isSup ? 'Purchased' : 'Sales'} − {isSup ? 'Paid' : 'Received'} = Current Balance
+                    </span>
+                  </div>
+                )}
+
                 {payNotice && (
                   <div className="bg-emerald-50 border border-emerald-200 text-emerald-700 px-3.5 py-2.5 rounded-xl text-xs font-medium flex items-center justify-between gap-2">
                     <span className="flex items-center gap-2">
@@ -1177,248 +1518,263 @@ export default function CustomersPage() {
                   </div>
                 )}
 
-                {/* Record Payment Form */}
-                <form
-                  onSubmit={async (e) => {
-                    e.preventDefault();
-                    if (paySaving || !payForm.amount || Number(payForm.amount) <= 0) return;
-                    if (allocMode === 'against' && draftAllocSum > payAmtNum + 0.01) {
-                      alert(`Allocated total (৳${draftAllocSum.toFixed(2)}) exceeds payment amount (৳${payAmtNum.toFixed(2)}).`);
-                      return;
-                    }
-                    setPaySaving(true);
-                    setPayNetErr('');
-                    const pType = tab === 'suppliers' ? 'supplier' : 'customer';
-                    try {
-                      const payload: Record<string, unknown> = {
-                        client_request_id: payReqId,
-                        payment_type: allocMode === 'onacct' ? 'advance' : 'due_payment',
-                        amount: Number(payForm.amount),
-                        account_id: Number(payForm.account_id),
-                        paid_at: payForm.paid_at.replace('T', ' '),
-                        note: payForm.note,
-                      };
-                      if (allocMode === 'fifo') {
-                        payload.auto_fifo = true;
-                      } else if (allocMode === 'against' && draftAllocList.length > 0) {
-                        payload.allocations = draftAllocList.map((x) => ({ memo_id: x.memo_id, amount: x.amount }));
+                {/* Collapsible Record Payment Form */}
+                {showPayDrawer && (
+                  <form
+                    onSubmit={async (e) => {
+                      e.preventDefault();
+                      if (paySaving || !payForm.amount || Number(payForm.amount) <= 0) return;
+                      if (allocMode === 'against' && draftAllocSum > payAmtNum + 0.01) {
+                        alert(`Allocated total (৳${draftAllocSum.toFixed(2)}) exceeds payment amount (৳${payAmtNum.toFixed(2)}).`);
+                        return;
                       }
-                      const saved = await api<{
-                        id: number;
-                        deduplicated?: boolean;
-                        allocations?: { memo_no: string; amount: number }[];
-                      }>(`/api/parties/${pType}/${ledgerParty.id}/payments`, {
-                        method: 'POST',
-                        body: JSON.stringify(payload),
-                      });
-                      await refreshLedger(ledgerParty.id);
-                      const linkedStr = saved.deduplicated
-                        ? 'Already recorded — duplicate prevented!'
-                        : saved.allocations?.length
-                        ? `Linked to ${saved.allocations.map((a) => `${a.memo_no} (৳${a.amount.toFixed(0)})`).join(', ')}.`
-                        : 'Saved as Advance / On Account.';
-                      setPayNotice(`Payment ৳${Number(payForm.amount).toFixed(2)} saved. ${linkedStr}`);
-                      setPayForm((pf) => ({ ...pf, amount: '', note: '' }));
-                      setDraftAllocs({});
-                      setPayReqId(makePayReqId());
-                    } catch (err) {
-                      if (isNetworkError(err)) {
-                        setPayNetErr(err instanceof Error ? err.message : 'Network issue — safe to Retry Save (duplicate prevented).');
-                      } else {
-                        alert(err instanceof Error ? err.message : 'Payment failed');
+                      setPaySaving(true);
+                      setPayNetErr('');
+                      const pType = isSup ? 'supplier' : 'customer';
+                      try {
+                        const payload: Record<string, unknown> = {
+                          client_request_id: payReqId,
+                          payment_type: allocMode === 'onacct' ? 'advance' : 'due_payment',
+                          amount: Number(payForm.amount),
+                          account_id: Number(payForm.account_id),
+                          paid_at: payForm.paid_at.replace('T', ' '),
+                          note: payForm.note,
+                        };
+                        if (allocMode === 'fifo') {
+                          payload.auto_fifo = true;
+                        } else if (allocMode === 'against' && draftAllocList.length > 0) {
+                          payload.allocations = draftAllocList.map((x) => ({ memo_id: x.memo_id, amount: x.amount }));
+                        }
+                        const saved = await api<{
+                          id: number;
+                          deduplicated?: boolean;
+                          allocations?: { memo_no: string; amount: number }[];
+                        }>(`/api/parties/${pType}/${ledgerParty.id}/payments`, {
+                          method: 'POST',
+                          body: JSON.stringify(payload),
+                        });
+                        await refreshLedger(ledgerParty.id);
+                        const linkedStr = saved.deduplicated
+                          ? 'Already recorded — duplicate prevented!'
+                          : saved.allocations?.length
+                          ? `Linked to ${saved.allocations.map((a) => `${a.memo_no} (৳${a.amount.toFixed(0)})`).join(', ')}.`
+                          : 'Saved as Advance / On Account.';
+                        setPayNotice(`Payment ৳${Number(payForm.amount).toFixed(2)} saved. ${linkedStr}`);
+                        setPayForm((pf) => ({ ...pf, amount: '', note: '' }));
+                        setDraftAllocs({});
+                        setPayReqId(makePayReqId());
+                      } catch (err) {
+                        if (isNetworkError(err)) {
+                          setPayNetErr(err instanceof Error ? err.message : 'Network issue — safe to Retry Save (duplicate prevented).');
+                        } else {
+                          alert(err instanceof Error ? err.message : 'Payment failed');
+                        }
+                      } finally {
+                        setPaySaving(false);
                       }
-                    } finally {
-                      setPaySaving(false);
-                    }
-                  }}
-                  className="rounded-2xl border border-[#eef0f6] bg-[#f8f9fc] p-4 space-y-3"
-                >
-                  <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-end">
-                    <div className="sm:col-span-3">
-                      <div className="flex items-center justify-between mb-1">
-                        <label className="text-[11px] font-semibold text-slate-500">Amount (৳) *</label>
-                        {ledgerParty.current_due > 0.01 && (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setPayForm((pf) => ({ ...pf, amount: Number(ledgerParty.current_due).toFixed(2) }));
-                              setPayReqId(makePayReqId());
-                            }}
-                            className="text-[10px] font-bold text-indigo-600 hover:underline"
-                          >
-                            Full Due
-                          </button>
+                    }}
+                    className="rounded-2xl border border-indigo-200/80 bg-[#f8f9fe] p-4 space-y-3"
+                  >
+                    <div className="flex items-center justify-between">
+                      <span className="text-xs font-bold text-slate-800">
+                        {isSup ? 'Record Payment to Supplier' : 'Receive Payment / Advance from Customer'}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setShowPayDrawer(false)}
+                        className="text-[11px] font-semibold text-slate-400 hover:text-slate-700"
+                      >
+                        Close form
+                      </button>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-end">
+                      <div className="sm:col-span-3">
+                        <div className="flex items-center justify-between mb-1">
+                          <label className="text-[11px] font-semibold text-slate-500">Amount (৳) *</label>
+                          {currentDue > 0.01 && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setPayForm((pf) => ({ ...pf, amount: Number(currentDue).toFixed(2) }));
+                                setPayReqId(makePayReqId());
+                              }}
+                              className="text-[10px] font-bold text-indigo-600 hover:underline"
+                            >
+                              Full Due
+                            </button>
+                          )}
+                        </div>
+                        <input
+                          type="number"
+                          step="0.01"
+                          min="0.01"
+                          required
+                          placeholder="0.00"
+                          value={payForm.amount}
+                          onChange={(e) => {
+                            setPayForm({ ...payForm, amount: e.target.value });
+                            setPayReqId(makePayReqId());
+                          }}
+                          className="w-full px-3 py-2 rounded-xl border border-[#eceef5] bg-white text-sm font-bold text-slate-900 focus:border-indigo-400 focus:outline-none"
+                        />
+                      </div>
+                      <div className="sm:col-span-3">
+                        <label className="block text-[11px] font-semibold text-slate-500 mb-1">Account</label>
+                        <select
+                          value={payForm.account_id}
+                          onChange={(e) => setPayForm({ ...payForm, account_id: e.target.value })}
+                          className="w-full px-2.5 py-2 rounded-xl border border-[#eceef5] bg-white text-sm"
+                        >
+                          {accounts.map((a) => (
+                            <option key={a.id} value={a.id}>{a.name}</option>
+                          ))}
+                        </select>
+                      </div>
+                      <div className="sm:col-span-4">
+                        <label className="block text-[11px] font-semibold text-slate-500 mb-1">Date &amp; Time</label>
+                        <input
+                          type="datetime-local"
+                          value={payForm.paid_at}
+                          onChange={(e) => setPayForm({ ...payForm, paid_at: e.target.value })}
+                          className="w-full px-2.5 py-2 rounded-xl border border-[#eceef5] bg-white text-sm"
+                        />
+                      </div>
+                      <div className="sm:col-span-2">
+                        <button
+                          type="submit"
+                          disabled={paySaving}
+                          className="w-full px-3 py-2 rounded-xl bg-indigo-500 hover:bg-indigo-600 disabled:opacity-50 text-white text-sm font-semibold shadow-sm shadow-indigo-500/20"
+                        >
+                          {paySaving ? '...' : payNetErr ? 'Retry' : 'Save'}
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                      <div className="inline-flex rounded-xl bg-white border border-[#eceef5] p-0.5 text-xs">
+                        <button
+                          type="button"
+                          onClick={() => setAllocMode('fifo')}
+                          className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg font-semibold transition ${
+                            allocMode === 'fifo' ? 'bg-indigo-500 text-white' : 'text-slate-500 hover:text-slate-900'
+                          }`}
+                        >
+                          <Zap className="w-3 h-3" /> Auto (Oldest)
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setAllocMode('against')}
+                          className={`px-2.5 py-1 rounded-lg font-semibold transition ${
+                            allocMode === 'against' ? 'bg-indigo-500 text-white' : 'text-slate-500 hover:text-slate-900'
+                          }`}
+                        >
+                          Pick Memo
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => { setAllocMode('onacct'); setDraftAllocs({}); }}
+                          className={`px-2.5 py-1 rounded-lg font-semibold transition ${
+                            allocMode === 'onacct' ? 'bg-indigo-500 text-white' : 'text-slate-500 hover:text-slate-900'
+                          }`}
+                        >
+                          Advance
+                        </button>
+                      </div>
+
+                      <input
+                        type="text"
+                        placeholder="Note (optional)..."
+                        value={payForm.note}
+                        onChange={(e) => setPayForm({ ...payForm, note: e.target.value })}
+                        className="flex-1 min-w-[160px] px-3 py-1.5 rounded-xl border border-[#eceef5] bg-white text-xs"
+                      />
+                    </div>
+
+                    {allocMode === 'fifo' && payAmtNum > 0 && (
+                      <div className="text-xs text-slate-600 bg-white border border-[#eceef5] rounded-xl px-3 py-2 flex flex-wrap items-center justify-between gap-2">
+                        <span>
+                          {draftAllocList.length > 0 ? (
+                            <>
+                              Auto-applies to:{' '}
+                              {draftAllocList.map((a, idx) => (
+                                <span key={a.memo_id} className="font-bold text-indigo-600">
+                                  {idx > 0 ? ', ' : ''}
+                                  {a.memo_no} (৳{a.amount.toFixed(0)})
+                                </span>
+                              ))}
+                            </>
+                          ) : (
+                            <span className="text-slate-400">No unpaid memos — will be saved as Advance.</span>
+                          )}
+                        </span>
+                        {draftUnalloc > 0.005 && (
+                          <span className="text-amber-600 font-semibold">+৳{draftUnalloc.toFixed(2)} Advance</span>
                         )}
                       </div>
-                      <input
-                        type="number"
-                        step="0.01"
-                        min="0.01"
-                        required
-                        placeholder="0.00"
-                        value={payForm.amount}
-                        onChange={(e) => {
-                          setPayForm({ ...payForm, amount: e.target.value });
-                          setPayReqId(makePayReqId());
-                        }}
-                        className="w-full px-3 py-2 rounded-xl border border-[#eceef5] bg-white text-sm font-bold text-slate-900 focus:border-indigo-400 focus:outline-none"
-                      />
-                    </div>
-                    <div className="sm:col-span-3">
-                      <label className="block text-[11px] font-semibold text-slate-500 mb-1">Account</label>
-                      <select
-                        value={payForm.account_id}
-                        onChange={(e) => setPayForm({ ...payForm, account_id: e.target.value })}
-                        className="w-full px-2.5 py-2 rounded-xl border border-[#eceef5] bg-white text-sm"
-                      >
-                        {accounts.map((a) => (
-                          <option key={a.id} value={a.id}>{a.name}</option>
-                        ))}
-                      </select>
-                    </div>
-                    <div className="sm:col-span-4">
-                      <label className="block text-[11px] font-semibold text-slate-500 mb-1">Date &amp; Time</label>
-                      <input
-                        type="datetime-local"
-                        value={payForm.paid_at}
-                        onChange={(e) => setPayForm({ ...payForm, paid_at: e.target.value })}
-                        className="w-full px-2.5 py-2 rounded-xl border border-[#eceef5] bg-white text-sm"
-                      />
-                    </div>
-                    <div className="sm:col-span-2">
-                      <button
-                        type="submit"
-                        disabled={paySaving}
-                        className="w-full px-3 py-2 rounded-xl bg-indigo-500 hover:bg-indigo-600 disabled:opacity-50 text-white text-sm font-semibold shadow-sm shadow-indigo-500/20"
-                      >
-                        {paySaving ? '...' : payNetErr ? 'Retry' : 'Save'}
-                      </button>
-                    </div>
-                  </div>
+                    )}
 
-                  <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-                    <div className="inline-flex rounded-xl bg-white border border-[#eceef5] p-0.5 text-xs">
-                      <button
-                        type="button"
-                        onClick={() => setAllocMode('fifo')}
-                        className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg font-semibold transition ${
-                          allocMode === 'fifo' ? 'bg-indigo-500 text-white' : 'text-slate-500 hover:text-slate-900'
-                        }`}
-                      >
-                        <Zap className="w-3 h-3" /> Auto (Oldest)
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setAllocMode('against')}
-                        className={`px-2.5 py-1 rounded-lg font-semibold transition ${
-                          allocMode === 'against' ? 'bg-indigo-500 text-white' : 'text-slate-500 hover:text-slate-900'
-                        }`}
-                      >
-                        Pick Memo
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => { setAllocMode('onacct'); setDraftAllocs({}); }}
-                        className={`px-2.5 py-1 rounded-lg font-semibold transition ${
-                          allocMode === 'onacct' ? 'bg-indigo-500 text-white' : 'text-slate-500 hover:text-slate-900'
-                        }`}
-                      >
-                        Advance
-                      </button>
-                    </div>
-
-                    <input
-                      type="text"
-                      placeholder="Note (optional)..."
-                      value={payForm.note}
-                      onChange={(e) => setPayForm({ ...payForm, note: e.target.value })}
-                      className="flex-1 min-w-[160px] px-3 py-1.5 rounded-xl border border-[#eceef5] bg-white text-xs"
-                    />
-                  </div>
-
-                  {allocMode === 'fifo' && payAmtNum > 0 && (
-                    <div className="text-xs text-slate-600 bg-white border border-[#eceef5] rounded-xl px-3 py-2 flex flex-wrap items-center justify-between gap-2">
-                      <span>
-                        {draftAllocList.length > 0 ? (
+                    {allocMode === 'against' && (
+                      <div className="bg-white rounded-xl border border-[#eceef5] overflow-hidden">
+                        {openMemos.length > 0 ? (
                           <>
-                            Auto-applies to:{' '}
-                            {draftAllocList.map((a, idx) => (
-                              <span key={a.memo_id} className="font-bold text-indigo-600">
-                                {idx > 0 ? ', ' : ''}
-                                {a.memo_no} (৳{a.amount.toFixed(0)})
+                            <div className="divide-y divide-[#f5f6fa] max-h-44 overflow-y-auto">
+                              {openMemos.map((m) => {
+                                const rem = Number(m.bill_due ?? m.due_amount ?? 0);
+                                return (
+                                  <div key={m.id} className="px-3 py-2 flex items-center justify-between gap-3 text-xs hover:bg-[#f8f9fc]">
+                                    <div className="min-w-0">
+                                      <span className="font-bold text-slate-800">{m.memo_no}</span>
+                                      <span className="text-slate-400 ml-2">{m.date}</span>
+                                      <span className="text-rose-600 font-semibold ml-2">Due ৳{rem.toFixed(2)}</span>
+                                    </div>
+                                    <div className="flex items-center gap-1.5 shrink-0">
+                                      <input
+                                        type="number"
+                                        step="0.01"
+                                        min="0"
+                                        max={rem}
+                                        placeholder="0"
+                                        value={draftAllocs[m.id] ?? ''}
+                                        onChange={(e) => {
+                                          const next = { ...draftAllocs, [m.id]: e.target.value };
+                                          setDraftAllocs(next);
+                                          const sum = Object.values(next).reduce((s, v) => s + Math.max(0, Number(v || 0)), 0);
+                                          if (sum > Number(payForm.amount || 0)) {
+                                            setPayForm((pf) => ({ ...pf, amount: sum.toFixed(2) }));
+                                          }
+                                        }}
+                                        className="w-24 px-2 py-1 text-right rounded-lg border border-[#eceef5] text-xs font-semibold tabular-nums"
+                                      />
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          setDraftAllocs({ [m.id]: rem.toFixed(2) });
+                                          setPayForm((pf) => ({ ...pf, amount: rem.toFixed(2) }));
+                                        }}
+                                        className="px-2 py-1 rounded-lg bg-[#f4f5fb] hover:bg-indigo-50 text-indigo-600 text-[11px] font-semibold"
+                                      >
+                                        Full
+                                      </button>
+                                    </div>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                            <div className="bg-[#f8f9fc] px-3 py-1.5 border-t border-[#f1f3f9] flex justify-between text-[11px] text-slate-500 tabular-nums">
+                              <span>Selected: <b className="text-slate-800">৳{draftAllocSum.toFixed(2)}</b></span>
+                              <span className={draftUnalloc < -0.01 ? 'text-rose-600 font-semibold' : ''}>
+                                {draftUnalloc < -0.01 ? `Exceeds amount by ৳${Math.abs(draftUnalloc).toFixed(2)}` : `Remaining On Account: ৳${Math.max(0, draftUnalloc).toFixed(2)}`}
                               </span>
-                            ))}
+                            </div>
                           </>
                         ) : (
-                          <span className="text-slate-400">No unpaid memos — will be saved as Advance.</span>
+                          <div className="px-3 py-3 text-center text-xs text-slate-400">All memos are already paid.</div>
                         )}
-                      </span>
-                      {draftUnalloc > 0.005 && (
-                        <span className="text-amber-600 font-semibold">+৳{draftUnalloc.toFixed(2)} Advance</span>
-                      )}
-                    </div>
-                  )}
-
-                  {allocMode === 'against' && (
-                    <div className="bg-white rounded-xl border border-[#eceef5] overflow-hidden">
-                      {openMemos.length > 0 ? (
-                        <>
-                          <div className="divide-y divide-[#f5f6fa] max-h-44 overflow-y-auto">
-                            {openMemos.map((m) => {
-                              const rem = Number(m.bill_due ?? m.due_amount ?? 0);
-                              return (
-                                <div key={m.id} className="px-3 py-2 flex items-center justify-between gap-3 text-xs hover:bg-[#f8f9fc]">
-                                  <div className="min-w-0">
-                                    <span className="font-bold text-slate-800">{m.memo_no}</span>
-                                    <span className="text-slate-400 ml-2">{m.date}</span>
-                                    <span className="text-rose-600 font-semibold ml-2">Due ৳{rem.toFixed(2)}</span>
-                                  </div>
-                                  <div className="flex items-center gap-1.5 shrink-0">
-                                    <input
-                                      type="number"
-                                      step="0.01"
-                                      min="0"
-                                      max={rem}
-                                      placeholder="0"
-                                      value={draftAllocs[m.id] ?? ''}
-                                      onChange={(e) => {
-                                        const next = { ...draftAllocs, [m.id]: e.target.value };
-                                        setDraftAllocs(next);
-                                        const sum = Object.values(next).reduce((s, v) => s + Math.max(0, Number(v || 0)), 0);
-                                        if (sum > Number(payForm.amount || 0)) {
-                                          setPayForm((pf) => ({ ...pf, amount: sum.toFixed(2) }));
-                                        }
-                                      }}
-                                      className="w-24 px-2 py-1 text-right rounded-lg border border-[#eceef5] text-xs font-semibold tabular-nums"
-                                    />
-                                    <button
-                                      type="button"
-                                      onClick={() => {
-                                        setDraftAllocs({ [m.id]: rem.toFixed(2) });
-                                        setPayForm((pf) => ({ ...pf, amount: rem.toFixed(2) }));
-                                      }}
-                                      className="px-2 py-1 rounded-lg bg-[#f4f5fb] hover:bg-indigo-50 text-indigo-600 text-[11px] font-semibold"
-                                    >
-                                      Full
-                                    </button>
-                                  </div>
-                                </div>
-                              );
-                            })}
-                          </div>
-                          <div className="bg-[#f8f9fc] px-3 py-1.5 border-t border-[#f1f3f9] flex justify-between text-[11px] text-slate-500 tabular-nums">
-                            <span>Selected: <b className="text-slate-800">৳{draftAllocSum.toFixed(2)}</b></span>
-                            <span className={draftUnalloc < -0.01 ? 'text-rose-600 font-semibold' : ''}>
-                              {draftUnalloc < -0.01 ? `Exceeds amount by ৳${Math.abs(draftUnalloc).toFixed(2)}` : `Remaining On Account: ৳${Math.max(0, draftUnalloc).toFixed(2)}`}
-                            </span>
-                          </div>
-                        </>
-                      ) : (
-                        <div className="px-3 py-3 text-center text-xs text-slate-400">All memos are already paid.</div>
-                      )}
-                    </div>
-                  )}
-                </form>
+                      </div>
+                    )}
+                  </form>
+                )}
 
                 {/* Retroactive Payment Linker */}
                 {assigningPay && (() => {
@@ -1489,7 +1845,7 @@ export default function CustomersPage() {
                           onClick={async () => {
                             if (assignSaving) return;
                             setAssignSaving(true);
-                            const pType = tab === 'suppliers' ? 'supplier' : 'customer';
+                            const pType = isSup ? 'supplier' : 'customer';
                             try {
                               await api(`/api/parties/${pType}/${ledgerParty.id}/payments/${assigningPay.id}/allocate`, {
                                 method: 'POST',
@@ -1513,27 +1869,36 @@ export default function CustomersPage() {
                   );
                 })()}
 
-                {/* Memos & Payment History Tabs */}
-                <div>
-                  <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+                {/* Full Transaction Record Section */}
+                <div className="space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="inline-flex rounded-xl bg-[#f4f5fb] p-1">
                       <button
                         type="button"
-                        onClick={() => setLedgerTab('memos')}
-                        className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold transition ${
-                          ledgerTab === 'memos' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-500 hover:text-slate-800'
+                        onClick={() => { setLedgerTab('all'); setLedgerPage(1); }}
+                        className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition ${
+                          ledgerTab === 'all' ? 'bg-white text-indigo-600 shadow-xs' : 'text-slate-500 hover:text-slate-800'
+                        }`}
+                      >
+                        All Transactions ({unifiedAll.length})
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => { setLedgerTab('memos'); setLedgerPage(1); }}
+                        className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition ${
+                          ledgerTab === 'memos' ? 'bg-white text-indigo-600 shadow-xs' : 'text-slate-500 hover:text-slate-800'
                         }`}
                       >
                         Memos ({memos.length})
                       </button>
                       <button
                         type="button"
-                        onClick={() => setLedgerTab('history')}
-                        className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold transition flex items-center gap-1.5 ${
-                          ledgerTab === 'history' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-500 hover:text-slate-800'
+                        onClick={() => { setLedgerTab('history'); setLedgerPage(1); }}
+                        className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition flex items-center gap-1.5 ${
+                          ledgerTab === 'history' ? 'bg-white text-indigo-600 shadow-xs' : 'text-slate-500 hover:text-slate-800'
                         }`}
                       >
-                        <span>Payment History ({payments.length})</span>
+                        <span>Payments ({payments.length})</span>
                         {unlinkedCount > 0 && (
                           <span className="px-1.5 py-0.2 rounded-full bg-amber-100 text-amber-800 text-[10px] font-bold">
                             {unlinkedCount}
@@ -1542,163 +1907,317 @@ export default function CustomersPage() {
                       </button>
                     </div>
 
-                    {ledgerTab === 'memos' && memos.length > 0 && (
-                      <div className="inline-flex rounded-lg bg-[#f8f9fc] border border-[#eceef5] p-0.5 text-[11px]">
-                        {(['all', 'open', 'paid'] as const).map((st) => (
-                          <button
-                            key={st}
-                            type="button"
-                            onClick={() => setMemoStatusFilter(st)}
-                            className={`px-2.5 py-1 rounded-md font-semibold capitalize transition ${
-                              memoStatusFilter === st ? 'bg-white text-indigo-600 shadow-xs' : 'text-slate-500 hover:text-slate-800'
-                            }`}
-                          >
-                            {st === 'open' ? `Unpaid (${openMemos.length})` : st === 'paid' ? 'Paid' : 'All'}
-                          </button>
-                        ))}
+                    <div className="flex flex-wrap items-center gap-2">
+                      {ledgerTab === 'memos' && memos.length > 0 && (
+                        <div className="inline-flex rounded-lg bg-[#f8f9fc] border border-[#eceef5] p-0.5 text-[11px]">
+                          {(['all', 'open', 'paid'] as const).map((st) => (
+                            <button
+                              key={st}
+                              type="button"
+                              onClick={() => { setMemoStatusFilter(st); setLedgerPage(1); }}
+                              className={`px-2.5 py-1 rounded-md font-semibold capitalize transition ${
+                                memoStatusFilter === st ? 'bg-white text-indigo-600 shadow-xs' : 'text-slate-500 hover:text-slate-800'
+                              }`}
+                            >
+                              {st === 'open' ? `Unpaid (${openMemos.length})` : st === 'paid' ? 'Paid' : 'All'}
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                      <div className="relative">
+                        <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+                        <input
+                          type="text"
+                          placeholder="Search memo, note, date..."
+                          value={ledgerSearch}
+                          onChange={(e) => { setLedgerSearch(e.target.value); setLedgerPage(1); }}
+                          className="pl-8 pr-3 py-1.5 rounded-xl bg-[#f8f9fc] border border-[#eceef5] text-xs w-48 focus:outline-none focus:bg-white focus:border-indigo-400"
+                        />
                       </div>
-                    )}
+                    </div>
                   </div>
 
                   {ledgerLoading ? (
-                    <div className="border border-[#eef0f6] rounded-2xl py-10 text-center text-xs text-slate-400">
+                    <div className="border border-[#eef0f6] rounded-2xl py-12 text-center text-xs text-slate-400">
                       Loading Khata ledger...
+                    </div>
+                  ) : ledgerTab === 'all' ? (
+                    <div className="border border-[#eef0f6] rounded-2xl overflow-hidden">
+                      <div className="overflow-x-auto">
+                        <table className="w-full text-xs text-left">
+                          <thead className="bg-[#f8f9fc] border-b border-[#f1f3f9] text-[10.5px] font-semibold text-slate-400 uppercase">
+                            <tr>
+                              <th className="px-3.5 py-2.5">Date</th>
+                              <th className="px-3 py-2.5">Type</th>
+                              <th className="px-3 py-2.5">Memo / Account</th>
+                              <th className="px-3 py-2.5">Details</th>
+                              <th className="px-3 py-2.5 text-right">{isSup ? 'Purchased (+)' : 'Sales (+)'}</th>
+                              <th className="px-3 py-2.5 text-right">{isSup ? 'Paid (−)' : 'Received (−)'}</th>
+                              <th className="px-3.5 py-2.5 text-right">Balance</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-[#f5f6fa] tabular-nums">
+                            {pagedUnified.map((r) => (
+                              <tr key={r.key} className="hover:bg-[#f8f9fc]">
+                                <td className="px-3.5 py-2.5 font-mono text-[11px] text-slate-600 whitespace-nowrap">{r.date}</td>
+                                <td className="px-3 py-2.5 whitespace-nowrap">
+                                  <span
+                                    className={`inline-block px-2 py-0.5 rounded-md text-[10px] font-semibold ${
+                                      r.kind === 'memo'
+                                        ? 'bg-indigo-50 text-indigo-600'
+                                        : r.kind === 'payment'
+                                        ? 'bg-emerald-50 text-emerald-700'
+                                        : r.kind === 'return'
+                                        ? 'bg-amber-50 text-amber-700'
+                                        : 'bg-slate-100 text-slate-600'
+                                    }`}
+                                  >
+                                    {r.kind === 'memo'
+                                      ? isSup ? 'Purchase' : 'Sale'
+                                      : r.kind === 'payment'
+                                      ? 'Payment'
+                                      : r.kind === 'return'
+                                      ? 'Return'
+                                      : 'Opening'}
+                                  </span>
+                                </td>
+                                <td className="px-3 py-2.5 whitespace-nowrap">
+                                  <span className="font-bold text-slate-800">{r.ref}</span>
+                                  {r.status && (
+                                    <span className={`ml-1.5 px-1.5 py-0.5 rounded text-[9.5px] font-semibold capitalize ${statusBadgeCls(r.status)}`}>
+                                      {r.status}
+                                    </span>
+                                  )}
+                                  {typeof r.profit === 'number' && !isSup && (
+                                    <span className={`ml-1.5 px-1.5 py-0.5 rounded text-[9.5px] font-semibold ${r.profit >= 0 ? 'bg-emerald-50 text-emerald-700' : 'bg-rose-50 text-rose-600'}`}>
+                                      P: {r.profit < 0 ? `−${money(Math.abs(r.profit))}` : money(r.profit)}
+                                    </span>
+                                  )}
+                                </td>
+                                <td className="px-3 py-2.5 text-slate-500 max-w-[240px]">
+                                  <div className="truncate" title={r.detail}>{r.detail}</div>
+                                </td>
+                                <td className="px-3 py-2.5 text-right font-medium text-slate-800 whitespace-nowrap">
+                                  {r.billed > 0 ? money(r.billed) : '—'}
+                                </td>
+                                <td className="px-3 py-2.5 text-right font-semibold text-emerald-600 whitespace-nowrap">
+                                  {r.paid > 0 ? money(r.paid) : '—'}
+                                </td>
+                                <td
+                                  className={`px-3.5 py-2.5 text-right font-bold whitespace-nowrap ${
+                                    r.runningBalance > 0.005
+                                      ? 'text-rose-600'
+                                      : r.runningBalance < -0.005
+                                      ? 'text-indigo-600'
+                                      : 'text-emerald-600'
+                                  }`}
+                                >
+                                  {r.runningBalance < -0.005 ? `Adv ${money(Math.abs(r.runningBalance))}` : money(r.runningBalance)}
+                                </td>
+                              </tr>
+                            ))}
+                            {pagedUnified.length === 0 && (
+                              <tr>
+                                <td colSpan={7} className="px-4 py-10 text-center text-slate-400">
+                                  No transactions found.
+                                </td>
+                              </tr>
+                            )}
+                          </tbody>
+                        </table>
+                      </div>
                     </div>
                   ) : ledgerTab === 'memos' ? (
                     <div className="border border-[#eef0f6] rounded-2xl overflow-hidden">
-                      <table className="w-full text-xs text-left">
-                        <thead className="bg-[#f8f9fc] border-b border-[#f1f3f9] text-[11px] font-semibold text-slate-400 uppercase">
-                          <tr>
-                            <th className="px-3.5 py-2.5">Memo</th>
-                            <th className="px-3.5 py-2.5 text-right">Bill</th>
-                            <th className="px-3.5 py-2.5 text-right">Paid</th>
-                            <th className="px-3.5 py-2.5 text-right">Due</th>
-                            <th className="px-3.5 py-2.5 text-right">Status</th>
-                          </tr>
-                        </thead>
-                        <tbody className="divide-y divide-[#f5f6fa] tabular-nums">
-                          {visibleMemos.map((m) => {
-                            const later = Number(m.later_paid ?? 0);
-                            const totPaid = Number(m.total_paid ?? m.paid_amount ?? 0);
-                            const billDue = Number(m.bill_due ?? m.due_amount ?? 0);
-                            const st = m.payment_status || (billDue <= 0.005 ? 'paid' : totPaid > 0 ? 'partial' : 'unpaid');
-                            return (
-                              <tr key={m.id} className="hover:bg-[#f8f9fc]">
-                                <td className="px-3.5 py-2.5">
-                                  <div className="font-bold text-indigo-600">{m.memo_no}</div>
-                                  <div className="text-[11px] text-slate-400">{m.date}</div>
-                                </td>
-                                <td className="px-3.5 py-2.5 text-right text-slate-700 font-medium">৳ {Number(m.total_amount).toFixed(2)}</td>
-                                <td className="px-3.5 py-2.5 text-right text-emerald-600">
-                                  <div className="font-semibold">৳ {totPaid.toFixed(2)}</div>
-                                  {later > 0 && <div className="text-[10px] text-slate-400">+৳{later.toFixed(0)} later</div>}
-                                </td>
-                                <td className={`px-3.5 py-2.5 text-right font-bold ${billDue > 0 ? 'text-rose-600' : 'text-slate-400'}`}>
-                                  ৳ {billDue.toFixed(2)}
-                                </td>
-                                <td className="px-3.5 py-2.5 text-right">
-                                  <span className={`px-2 py-0.5 rounded-lg text-[10px] font-semibold capitalize ${statusBadgeCls(st)}`}>
-                                    {st}
-                                  </span>
+                      <div className="overflow-x-auto">
+                        <table className="w-full text-xs text-left">
+                          <thead className="bg-[#f8f9fc] border-b border-[#f1f3f9] text-[10.5px] font-semibold text-slate-400 uppercase">
+                            <tr>
+                              <th className="px-3.5 py-2.5">Memo</th>
+                              <th className="px-3.5 py-2.5 text-right">Bill</th>
+                              <th className="px-3.5 py-2.5 text-right">Paid</th>
+                              <th className="px-3.5 py-2.5 text-right">Due</th>
+                              {showProfitCard && <th className="px-3.5 py-2.5 text-right">Profit</th>}
+                              <th className="px-3.5 py-2.5 text-right">Status</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-[#f5f6fa] tabular-nums">
+                            {pagedMemos.map((m) => {
+                              const later = Number(m.later_paid ?? 0);
+                              const totPaid = Number(m.total_paid ?? m.paid_amount ?? 0);
+                              const billDue = Number(m.bill_due ?? m.due_amount ?? 0);
+                              const st = m.payment_status || (billDue <= 0.005 ? 'paid' : totPaid > 0 ? 'partial' : 'unpaid');
+                              return (
+                                <tr key={m.id} className="hover:bg-[#f8f9fc]">
+                                  <td className="px-3.5 py-2.5">
+                                    <div className="font-bold text-indigo-600">{m.memo_no}</div>
+                                    <div className="text-[11px] text-slate-400">{m.date}</div>
+                                  </td>
+                                  <td className="px-3.5 py-2.5 text-right text-slate-700 font-medium">{money(Number(m.total_amount))}</td>
+                                  <td className="px-3.5 py-2.5 text-right text-emerald-600">
+                                    <div className="font-semibold">{money(totPaid)}</div>
+                                    {later > 0 && <div className="text-[10px] text-slate-400">+{money(later)} later</div>}
+                                  </td>
+                                  <td className={`px-3.5 py-2.5 text-right font-bold ${billDue > 0 ? 'text-rose-600' : 'text-slate-400'}`}>
+                                    {money(billDue)}
+                                  </td>
+                                  {showProfitCard && (
+                                    <td className={`px-3.5 py-2.5 text-right font-semibold ${Number(m.total_profit ?? 0) >= 0 ? 'text-indigo-600' : 'text-rose-600'}`}>
+                                      {Number(m.total_profit ?? 0) < 0
+                                        ? `−${money(Math.abs(Number(m.total_profit ?? 0)))}`
+                                        : money(Number(m.total_profit ?? 0))}
+                                    </td>
+                                  )}
+                                  <td className="px-3.5 py-2.5 text-right">
+                                    <span className={`px-2 py-0.5 rounded-lg text-[10px] font-semibold capitalize ${statusBadgeCls(st)}`}>
+                                      {st}
+                                    </span>
+                                  </td>
+                                </tr>
+                              );
+                            })}
+                            {pagedMemos.length === 0 && (
+                              <tr>
+                                <td colSpan={showProfitCard ? 6 : 5} className="px-3.5 py-8 text-center text-slate-400">
+                                  No memos match this filter.
                                 </td>
                               </tr>
-                            );
-                          })}
-                          {visibleMemos.length === 0 && (
-                            <tr>
-                              <td colSpan={5} className="px-3.5 py-8 text-center text-slate-400">No memos match this filter.</td>
-                            </tr>
-                          )}
-                        </tbody>
-                      </table>
+                            )}
+                          </tbody>
+                        </table>
+                      </div>
                     </div>
                   ) : (
                     <div className="border border-[#eef0f6] rounded-2xl overflow-hidden">
-                      <table className="w-full text-xs text-left">
-                        <thead className="bg-[#f8f9fc] border-b border-[#f1f3f9] text-[11px] font-semibold text-slate-400 uppercase">
-                          <tr>
-                            <th className="px-3.5 py-2.5">Date</th>
-                            <th className="px-3.5 py-2.5">Memo Link</th>
-                            <th className="px-3.5 py-2.5">Account</th>
-                            <th className="px-3.5 py-2.5 text-right">Amount</th>
-                            <th className="px-3.5 py-2.5 text-right">Actions</th>
-                          </tr>
-                        </thead>
-                        <tbody className="divide-y divide-[#f5f6fa] tabular-nums">
-                          {payments.map((pay) => {
-                            const isStandalone = pay.payment_type !== 'cash_paid' && pay.memo_type !== 'return';
-                            const allocs = pay.allocations || [];
-                            return (
-                              <tr key={pay.id} className="hover:bg-[#f8f9fc]">
-                                <td className="px-3.5 py-2.5">
-                                  <div className="text-slate-700 font-medium">{pay.paid_at}</div>
-                                  {pay.note && <div className="text-[11px] text-slate-400 truncate max-w-[180px]" title={pay.note}>{pay.note}</div>}
-                                </td>
-                                <td className="px-3.5 py-2.5">
-                                  {allocs.length > 0 ? (
-                                    <div className="flex flex-wrap gap-1">
-                                      {allocs.map((a) => (
-                                        <span key={a.id} className="px-2 py-0.5 rounded-lg bg-indigo-50 text-indigo-600 text-[11px] font-semibold">
-                                          {a.memo_no} · ৳{Number(a.amount).toFixed(0)}
-                                        </span>
-                                      ))}
-                                    </div>
-                                  ) : pay.memo_no ? (
-                                    <span className="text-slate-600">
-                                      {pay.memo_no} <span className="text-slate-400">({pay.memo_type === 'return' ? 'Return' : 'At memo'})</span>
-                                    </span>
-                                  ) : (
-                                    <span className="text-amber-600 font-medium">Unlinked</span>
-                                  )}
-                                </td>
-                                <td className="px-3.5 py-2.5 text-slate-500">{pay.account_name || 'Cash'}</td>
-                                <td className="px-3.5 py-2.5 text-right font-bold text-slate-900">
-                                  ৳ {Number(pay.amount).toFixed(2)}
-                                </td>
-                                <td className="px-3.5 py-2.5 text-right whitespace-nowrap space-x-1">
-                                  {isStandalone && canEditParty && (
-                                    <button
-                                      type="button"
-                                      onClick={() => {
-                                        setAssigningPay(pay);
-                                        const init: Record<number, string> = {};
-                                        for (const a of allocs) init[a.memo_id] = Number(a.amount).toFixed(2);
-                                        setAssignDraft(init);
-                                      }}
-                                      className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-semibold ${
-                                        allocs.length === 0
-                                          ? 'bg-indigo-500 text-white hover:bg-indigo-600'
-                                          : 'text-indigo-600 hover:bg-indigo-50'
-                                      }`}
-                                    >
-                                      <Link2 className="w-3 h-3" /> {allocs.length === 0 ? 'Assign' : 'Edit'}
-                                    </button>
-                                  )}
-                                  {isStandalone && isAdmin && (
-                                    <button
-                                      type="button"
-                                      onClick={() => {
-                                        setReversePay(pay);
-                                        setReverseReason(CANCEL_PAY_REASONS[0]);
-                                        setReverseConfirm('');
-                                      }}
-                                      title="Cancel & Reverse Payment"
-                                      className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-600 text-[11px] font-semibold transition"
-                                    >
-                                      <XCircle className="w-3 h-3" /> Cancel
-                                    </button>
-                                  )}
-                                </td>
-                              </tr>
-                            );
-                          })}
-                          {payments.length === 0 && (
+                      <div className="overflow-x-auto">
+                        <table className="w-full text-xs text-left">
+                          <thead className="bg-[#f8f9fc] border-b border-[#f1f3f9] text-[10.5px] font-semibold text-slate-400 uppercase">
                             <tr>
-                              <td colSpan={5} className="px-3.5 py-8 text-center text-slate-400">No payments yet.</td>
+                              <th className="px-3.5 py-2.5">Date</th>
+                              <th className="px-3.5 py-2.5">Memo Link</th>
+                              <th className="px-3.5 py-2.5">Account</th>
+                              <th className="px-3.5 py-2.5 text-right">Amount</th>
+                              <th className="px-3.5 py-2.5 text-right">Actions</th>
                             </tr>
-                          )}
-                        </tbody>
-                      </table>
+                          </thead>
+                          <tbody className="divide-y divide-[#f5f6fa] tabular-nums">
+                            {pagedPayments.map((pay) => {
+                              const isStandalone = pay.payment_type !== 'cash_paid' && pay.memo_type !== 'return';
+                              const allocs = pay.allocations || [];
+                              return (
+                                <tr key={pay.id} className="hover:bg-[#f8f9fc]">
+                                  <td className="px-3.5 py-2.5">
+                                    <div className="text-slate-700 font-medium">{pay.paid_at}</div>
+                                    {pay.note && <div className="text-[11px] text-slate-400 truncate max-w-[180px]" title={pay.note}>{pay.note}</div>}
+                                  </td>
+                                  <td className="px-3.5 py-2.5">
+                                    {allocs.length > 0 ? (
+                                      <div className="flex flex-wrap gap-1">
+                                        {allocs.map((a) => (
+                                          <span key={a.id} className="px-2 py-0.5 rounded-lg bg-indigo-50 text-indigo-600 text-[11px] font-semibold">
+                                            {a.memo_no} · {money(Number(a.amount))}
+                                          </span>
+                                        ))}
+                                      </div>
+                                    ) : pay.memo_no ? (
+                                      <span className="text-slate-600">
+                                        {pay.memo_no} <span className="text-slate-400">({pay.memo_type === 'return' ? 'Return' : 'At memo'})</span>
+                                      </span>
+                                    ) : (
+                                      <span className="text-amber-600 font-medium">Unlinked</span>
+                                    )}
+                                  </td>
+                                  <td className="px-3.5 py-2.5 text-slate-500">{pay.account_name || 'Cash'}</td>
+                                  <td className="px-3.5 py-2.5 text-right font-bold text-slate-900">
+                                    {money(Number(pay.amount))}
+                                  </td>
+                                  <td className="px-3.5 py-2.5 text-right whitespace-nowrap space-x-1">
+                                    {isStandalone && canEditParty && (
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          setAssigningPay(pay);
+                                          const init: Record<number, string> = {};
+                                          for (const a of allocs) init[a.memo_id] = Number(a.amount).toFixed(2);
+                                          setAssignDraft(init);
+                                        }}
+                                        className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-semibold ${
+                                          allocs.length === 0
+                                            ? 'bg-indigo-500 text-white hover:bg-indigo-600'
+                                            : 'text-indigo-600 hover:bg-indigo-50'
+                                        }`}
+                                      >
+                                        <Link2 className="w-3 h-3" /> {allocs.length === 0 ? 'Assign' : 'Edit'}
+                                      </button>
+                                    )}
+                                    {isStandalone && isAdmin && (
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          setReversePay(pay);
+                                          setReverseReason(CANCEL_PAY_REASONS[0]);
+                                          setReverseConfirm('');
+                                        }}
+                                        title="Cancel & Reverse Payment"
+                                        className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-600 text-[11px] font-semibold transition"
+                                      >
+                                        <XCircle className="w-3 h-3" /> Cancel
+                                      </button>
+                                    )}
+                                  </td>
+                                </tr>
+                              );
+                            })}
+                            {pagedPayments.length === 0 && (
+                              <tr>
+                                <td colSpan={5} className="px-3.5 py-8 text-center text-slate-400">No payments yet.</td>
+                              </tr>
+                            )}
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* 10-Row Pagination Footer for Transaction Record */}
+                  {!ledgerLoading && activeListLen > 0 && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 pt-1">
+                      <div className="flex items-center gap-2">
+                        <span>Rows</span>
+                        <select
+                          value={ledgerPerPage}
+                          onChange={(e) => { setLedgerPerPage(Number(e.target.value)); setLedgerPage(1); }}
+                          className="px-2 py-1 rounded-lg bg-[#f8f9fc] border border-[#eceef5] text-xs"
+                        >
+                          <option value={10}>10</option>
+                          <option value={25}>25</option>
+                          <option value={50}>50</option>
+                        </select>
+                        <span>
+                          Showing {(safeLedgerPage - 1) * ledgerPerPage + 1}–{Math.min(safeLedgerPage * ledgerPerPage, activeListLen)} of {activeListLen}
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          disabled={safeLedgerPage <= 1}
+                          onClick={() => setLedgerPage(Math.max(1, safeLedgerPage - 1))}
+                          className="px-2.5 py-1 rounded-lg border border-[#eceef5] bg-white disabled:opacity-40 font-semibold hover:bg-[#f8f9fc]"
+                        >
+                          Prev
+                        </button>
+                        <span className="px-2 font-semibold text-slate-700 tabular-nums">
+                          {safeLedgerPage} / {ledgerTotalPages}
+                        </span>
+                        <button
+                          type="button"
+                          disabled={safeLedgerPage >= ledgerTotalPages}
+                          onClick={() => setLedgerPage(Math.min(ledgerTotalPages, safeLedgerPage + 1))}
+                          className="px-2.5 py-1 rounded-lg border border-[#eceef5] bg-white disabled:opacity-40 font-semibold hover:bg-[#f8f9fc]"
+                        >
+                          Next
+                        </button>
+                      </div>
                     </div>
                   )}
                 </div>

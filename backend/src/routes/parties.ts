@@ -359,8 +359,14 @@ parties.get('/:type/:id/payments', async (c) => {
     return c.json({ error: 'Forbidden' }, 403);
   }
   const memoType = type === 'supplier' ? 'purchase' : 'sale';
+  const hideProfit = user.role === 'sales';
+  const partyTable = type === 'supplier' ? 'suppliers' : 'customers';
+  const retType = type === 'supplier' ? 'purchase_return' : 'sale_return';
 
-  const [payRes, memoRes, allocByPay, laterByMemo] = await Promise.all([
+  const [partyRow, payRes, memoRes, retRow, allocByPay, laterByMemo] = await Promise.all([
+    c.env.DB.prepare(`SELECT * FROM ${partyTable} WHERE id = ?`)
+      .bind(id)
+      .first<Record<string, unknown>>(),
     c.env.DB.prepare(
       `SELECT pp.*, a.name as account_name
        FROM party_payments pp
@@ -378,11 +384,23 @@ parties.get('/:type/:id/payments', async (c) => {
           .bind(id)
           .all<Record<string, unknown>>()
       : c.env.DB.prepare(
-          `SELECT id, memo_no, date, net_total as total_amount, paid_amount, closing_balance as due_amount
+          `SELECT id, memo_no, date, net_total as total_amount, paid_amount, closing_balance as due_amount,
+                  COALESCE(total_profit, 0) as total_profit
            FROM sales WHERE customer_id = ? ORDER BY date DESC, id DESC`
         )
           .bind(id)
           .all<Record<string, unknown>>(),
+    c.env.DB.prepare(
+      `SELECT COALESCE(SUM(r.total_amount), 0) as ret_total,
+              COALESCE(SUM(r.total_amount - r.qty * COALESCE(NULLIF(v.cost_wac, 0), v.last_purchase_cost, r.unit_price, 0)), 0) as ret_profit,
+              COUNT(*) as ret_count
+       FROM returns r
+       LEFT JOIN variants v ON v.id = r.variant_id
+       WHERE r.return_type = ? AND r.party_id = ?`
+    )
+      .bind(retType, id)
+      .first<{ ret_total: number; ret_profit: number; ret_count: number }>()
+      .catch(() => ({ ret_total: 0, ret_profit: 0, ret_count: 0 })),
     getAllocationsByPaymentForParty(c.env.DB, type, id),
     getLaterPaidTotalsByMemo(c.env.DB, memoType),
   ]);
@@ -412,7 +430,7 @@ parties.get('/:type/:id/payments', async (c) => {
     const day1 = Number(m.paid_amount || 0);
     const later = laterByMemo.get(mid) || 0;
     const summary = computeMemoAllocationSummary(bill, day1, later);
-    return {
+    const out: Record<string, unknown> = {
       ...m,
       paid_at_memo: summary.paid_at_memo,
       later_paid: summary.later_paid,
@@ -421,9 +439,66 @@ parties.get('/:type/:id/payments', async (c) => {
       due_amount: summary.bill_due,
       payment_status: summary.payment_status,
     };
+    if (hideProfit || type === 'supplier') {
+      delete out.total_profit;
+    } else {
+      out.total_profit = Math.round(Number(m.total_profit || 0) * 100) / 100;
+    }
+    return out;
   });
 
-  return c.json({ items: enrichedPayments, memos: enrichedMemos });
+  // Compute authoritative executive summary for top KPI cards
+  const openingDue = Math.round(Number(partyRow?.opening_due || 0) * 100) / 100;
+  const totalBilled = Math.round(memoRes.results.reduce((s, m) => s + Number(m.total_amount || 0), 0) * 100) / 100;
+  const memoDay1Paid = Math.round(memoRes.results.reduce((s, m) => s + Number(m.paid_amount || 0), 0) * 100) / 100;
+  const standalonePaid = Math.round(
+    payRes.results
+      .filter((p) => p.payment_type !== 'cash_paid')
+      .reduce((s, p) => s + Number(p.amount || 0), 0) * 100
+  ) / 100;
+  const totalPaid = Math.round((memoDay1Paid + standalonePaid) * 100) / 100;
+  const currentDue = Math.round((openingDue + totalBilled - totalPaid) * 100) / 100;
+  const advanceAmount = currentDue < -0.005 ? Math.round(Math.abs(currentDue) * 100) / 100 : 0;
+  const returnsTotal = Math.round(Number(retRow?.ret_total || 0) * 100) / 100;
+  const returnsCount = Number(retRow?.ret_count || 0);
+  const unpaidMemoCount = enrichedMemos.filter((m) => Number(m.bill_due || 0) > 0.005).length;
+
+  const grossSalesProfit =
+    type === 'customer' && !hideProfit
+      ? memoRes.results.reduce((s, m) => s + Number(m.total_profit || 0), 0)
+      : null;
+  const netProfit =
+    grossSalesProfit !== null
+      ? Math.round((grossSalesProfit - Number(retRow?.ret_profit || 0)) * 100) / 100
+      : null;
+  const netSalesForMargin = Math.max(0, totalBilled - returnsTotal);
+  const profitMarginPct =
+    netProfit !== null && netSalesForMargin > 0.005
+      ? Math.round((netProfit / netSalesForMargin) * 1000) / 10
+      : netProfit !== null
+      ? 0
+      : null;
+
+  return c.json({
+    items: enrichedPayments,
+    memos: enrichedMemos,
+    summary: {
+      opening_due: openingDue,
+      total_billed: totalBilled,
+      memo_paid: memoDay1Paid,
+      due_paid: standalonePaid,
+      total_paid: totalPaid,
+      returns_total: returnsTotal,
+      returns_count: returnsCount,
+      current_due: currentDue,
+      advance_amount: advanceAmount,
+      memo_count: enrichedMemos.length,
+      unpaid_memo_count: unpaidMemoCount,
+      payment_count: enrichedPayments.length,
+      total_profit: netProfit,
+      profit_margin_pct: profitMarginPct,
+    },
+  });
 });
 
 parties.post('/:type/:id/payments', requireRole('admin', 'accounts', 'sales'), async (c) => {
