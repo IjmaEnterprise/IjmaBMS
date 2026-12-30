@@ -1359,15 +1359,24 @@ export default function CustomersPage() {
                 <div className="flex items-center gap-2 shrink-0">
                   <button
                     type="button"
-                    onClick={() => setShowPayDrawer((v) => !v)}
+                    onClick={() => {
+                      if (showPayDrawer) {
+                        setShowPayDrawer(false);
+                        setPayForm((pf) => ({ ...pf, amount: '', note: '' }));
+                        setDraftAllocs({});
+                        setPayNetErr('');
+                      } else {
+                        setShowPayDrawer(true);
+                      }
+                    }}
                     className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-bold transition shadow-xs ${
                       showPayDrawer
-                        ? 'bg-slate-800 text-white hover:bg-slate-900'
+                        ? 'bg-rose-50 hover:bg-rose-100 text-rose-600 border border-rose-200'
                         : 'bg-indigo-500 hover:bg-indigo-600 text-white shadow-indigo-500/20'
                     }`}
                   >
-                    <Wallet className="w-3.5 h-3.5" />
-                    {showPayDrawer ? 'Hide Payment' : isSup ? '+ Pay Supplier' : '+ Receive Payment'}
+                    {showPayDrawer ? <X className="w-3.5 h-3.5" /> : <Wallet className="w-3.5 h-3.5" />}
+                    {showPayDrawer ? 'Cancel' : isSup ? '+ Pay Supplier' : '+ Receive Payment'}
                   </button>
                   <button
                     type="button"
@@ -1581,10 +1590,15 @@ export default function CustomersPage() {
                       </span>
                       <button
                         type="button"
-                        onClick={() => setShowPayDrawer(false)}
-                        className="text-[11px] font-semibold text-slate-400 hover:text-slate-700"
+                        onClick={() => {
+                          setShowPayDrawer(false);
+                          setPayForm((pf) => ({ ...pf, amount: '', note: '' }));
+                          setDraftAllocs({});
+                          setPayNetErr('');
+                        }}
+                        className="text-[11px] font-semibold text-rose-500 hover:text-rose-700"
                       >
-                        Close form
+                        Cancel
                       </button>
                     </div>
 
