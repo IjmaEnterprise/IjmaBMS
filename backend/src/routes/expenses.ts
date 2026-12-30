@@ -4,6 +4,7 @@ import { authMiddleware, requireRole } from '../middleware/auth';
 import { syncAccountBalances } from '../lib/cashflow';
 import { assertPeriodOpen } from '../lib/journal';
 import { logAudit } from '../lib/audit';
+import { triggerPortalShareAutoSync } from '../lib/portalShare';
 import {
   ensureLiabilityFundTables,
   summarizeFundHolders,
@@ -473,6 +474,7 @@ expenses.post('/capital', async (c) => {
   const capId = Number(res.meta.last_row_id);
   await syncAccountBalances(c.env.DB);
   await logAudit(c.env.DB, user.id, 'create', 'capital_entries', capId, JSON.stringify({ date, source, amount, account_id: accountId, note }));
+  triggerPortalShareAutoSync(c.env.DB, c.env, 'capital_source', source, c.executionCtx);
 
   return c.json({ id: capId }, 201);
 });
@@ -494,6 +496,7 @@ expenses.delete('/capital/:id', async (c) => {
   await c.env.DB.prepare('DELETE FROM capital_entries WHERE id = ?').bind(id).run();
   await syncAccountBalances(c.env.DB);
   await logAudit(c.env.DB, user.id, 'delete', 'capital_entries', id, JSON.stringify(existing));
+  triggerPortalShareAutoSync(c.env.DB, c.env, 'capital_source', existing.source, c.executionCtx);
 
   return c.json({ ok: true });
 });
@@ -533,6 +536,10 @@ expenses.put('/capital/:id', async (c) => {
 
   await syncAccountBalances(c.env.DB);
   await logAudit(c.env.DB, user.id, 'edit', 'capital_entries', id, JSON.stringify({ old: existing, next: { date, source, amount, account_id: accountId, note } }));
+  triggerPortalShareAutoSync(c.env.DB, c.env, 'capital_source', source, c.executionCtx);
+  if (existing.source && existing.source.trim() !== source) {
+    triggerPortalShareAutoSync(c.env.DB, c.env, 'capital_source', existing.source, c.executionCtx);
+  }
 
   return c.json({ ok: true });
 });
@@ -724,6 +731,7 @@ expenses.post('/funds/tx', async (c) => {
     .run();
 
   await syncAccountBalances(c.env.DB);
+  triggerPortalShareAutoSync(c.env.DB, c.env, 'fund_holder', holderId, c.executionCtx);
   return c.json({ id: Number(res.meta.last_row_id), ok: true }, 201);
 });
 
@@ -761,6 +769,7 @@ expenses.delete('/funds/tx/:id', async (c) => {
 
   await c.env.DB.prepare('DELETE FROM fund_transactions WHERE id = ?').bind(id).run();
   await syncAccountBalances(c.env.DB);
+  triggerPortalShareAutoSync(c.env.DB, c.env, 'fund_holder', existing.holder_id, c.executionCtx);
   return c.json({ ok: true });
 });
 

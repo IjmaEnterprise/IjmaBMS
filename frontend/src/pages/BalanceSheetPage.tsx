@@ -21,8 +21,10 @@ import {
   TrendingUp,
   Layers,
   ShieldAlert,
+  Share2,
 } from 'lucide-react';
 import { api } from '../api';
+import UniversalShareModal, { type ShareTarget } from '../components/UniversalShareModal';
 
 interface CashBreakdown {
   capital_in: number;
@@ -257,6 +259,7 @@ export default function BalanceSheetPage() {
   const [expandedSupId, setExpandedSupId] = useState<number | null>(null);
   const [supLedgerFilter, setSupLedgerFilter] = useState<'all' | 'memos' | 'payments'>('all');
   const [supLedgerPage, setSupLedgerPage] = useState(1);
+  const [shareTarget, setShareTarget] = useState<ShareTarget | null>(null);
   const [supLedgerCache, setSupLedgerCache] = useState<
     Record<number, { loading: boolean; error?: string; memos: SupLedgerMemo[]; payments: SupLedgerPayment[] }>
   >({});
@@ -1170,11 +1173,42 @@ export default function BalanceSheetPage() {
                           </div>
                         </div>
 
-                        <div className="text-right shrink-0 tabular-nums">
-                          <div className="text-base font-extrabold text-emerald-600">{m(grp.total)}</div>
-                          <div className="text-[10.5px] text-indigo-600 font-semibold">
-                            {isOpen ? 'Hide records' : 'Click to view all →'}
+                        <div className="flex items-center gap-3 shrink-0 tabular-nums">
+                          <div className="text-right">
+                            <div className="text-base font-extrabold text-emerald-600">{m(grp.total)}</div>
+                            <div className="text-[10.5px] text-indigo-600 font-semibold">
+                              {isOpen ? 'Hide records' : 'Click to view all →'}
+                            </div>
                           </div>
+                          <span
+                            role="button"
+                            tabIndex={0}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setShareTarget({
+                                type: 'capital_source',
+                                key: grp.source,
+                                label: grp.source,
+                                sublabel: `${grp.count} entries · Total ${m(grp.total)}`,
+                              });
+                            }}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter' || e.key === ' ') {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                setShareTarget({
+                                  type: 'capital_source',
+                                  key: grp.source,
+                                  label: grp.source,
+                                  sublabel: `${grp.count} entries · Total ${m(grp.total)}`,
+                                });
+                              }
+                            }}
+                            title={`Share all ${grp.source} details`}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-emerald-50 hover:bg-emerald-600 text-emerald-700 hover:text-white text-xs font-bold transition print:hidden"
+                          >
+                            <Share2 className="w-3.5 h-3.5" /> Share
+                          </span>
                         </div>
                       </button>
 
@@ -1583,17 +1617,38 @@ export default function BalanceSheetPage() {
                                 {s.remaining_due < -0.005 ? `Adv ${m(Math.abs(s.remaining_due))}` : m(s.remaining_due)}
                               </td>
                               <td className="px-4 py-3 text-center">
-                                <span
-                                  className={`inline-block px-2 py-0.5 rounded-lg text-[10.5px] font-semibold ${
-                                    s.remaining_due <= 0.005
-                                      ? 'bg-emerald-50 text-emerald-600'
-                                      : s.total_paid > 0
-                                      ? 'bg-amber-50 text-amber-700'
-                                      : 'bg-rose-50 text-rose-600'
-                                  }`}
-                                >
-                                  {s.remaining_due < -0.005 ? 'Advance' : s.remaining_due <= 0.005 ? 'Paid' : s.total_paid > 0 ? 'Partial' : 'Unpaid'}
-                                </span>
+                                <div className="inline-flex items-center gap-1.5">
+                                  <span
+                                    className={`inline-block px-2 py-0.5 rounded-lg text-[10.5px] font-semibold ${
+                                      s.remaining_due <= 0.005
+                                        ? 'bg-emerald-50 text-emerald-600'
+                                        : s.total_paid > 0
+                                        ? 'bg-amber-50 text-amber-700'
+                                        : 'bg-rose-50 text-rose-600'
+                                    }`}
+                                  >
+                                    {s.remaining_due < -0.005 ? 'Advance' : s.remaining_due <= 0.005 ? 'Paid' : s.total_paid > 0 ? 'Partial' : 'Unpaid'}
+                                  </span>
+                                  {s.id > 0 && (
+                                    <button
+                                      type="button"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        setShareTarget({
+                                          type: 'supplier',
+                                          key: s.id,
+                                          label: s.name,
+                                          sublabel: `${s.memo_count} memos · Paid ${m(s.total_paid)}`,
+                                          phone: s.phone,
+                                        });
+                                      }}
+                                      title="Share Supplier Product & Payment Statement"
+                                      className="p-1.5 rounded-lg bg-emerald-50 hover:bg-emerald-600 text-emerald-700 hover:text-white transition print:hidden"
+                                    >
+                                      <Share2 className="w-3.5 h-3.5" />
+                                    </button>
+                                  )}
+                                </div>
                               </td>
                             </tr>
 
@@ -1999,6 +2054,22 @@ export default function BalanceSheetPage() {
                               </span>
                             </td>
                             <td className="px-5 py-3 text-right whitespace-nowrap space-x-1" onClick={(e) => e.stopPropagation()}>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setShareTarget({
+                                    type: 'fund_holder',
+                                    key: h.id,
+                                    label: h.name,
+                                    sublabel: `Received ${m(h.total_in)} · Balance ${m(h.remaining_liability)}`,
+                                    phone: h.phone,
+                                  })
+                                }
+                                title="Share Statement"
+                                className="inline-flex items-center gap-0.5 px-2.5 py-1 rounded-lg text-xs font-semibold bg-indigo-50 text-indigo-700 hover:bg-indigo-600 hover:text-white transition"
+                              >
+                                <Share2 className="w-3 h-3" /> Share
+                              </button>
                               <button type="button" onClick={() => { setFundTxForm((p) => ({ ...p, direction: 'in', holder_name: h.name, amount: '' })); window.scrollTo({ top: 0, behavior: 'smooth' }); }} className="inline-flex items-center gap-0.5 px-2.5 py-1 rounded-lg text-xs font-semibold bg-emerald-50 text-emerald-700 hover:bg-emerald-100">
                                 <Plus className="w-3 h-3" /> Add
                               </button>
@@ -2237,6 +2308,7 @@ export default function BalanceSheetPage() {
           </div>
         );
       })()}
+      <UniversalShareModal target={shareTarget} onClose={() => setShareTarget(null)} />
     </div>
   );
 }

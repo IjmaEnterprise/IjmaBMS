@@ -11,6 +11,7 @@ import {
   revokeCustomerShare,
   triggerCustomerShareAutoSync,
 } from '../lib/customerShare';
+import { triggerPortalShareAutoSync } from '../lib/portalShare';
 import {
   autoAllocateFifo,
   computeMemoAllocationSummary,
@@ -648,6 +649,14 @@ parties.post('/:type/:id/payments', requireRole('admin', 'accounts', 'sales'), a
   );
   if (type === 'customer') {
     triggerCustomerShareAutoSync(c.env.DB, c.env, id, c.executionCtx);
+    for (const a of resolvedAllocs) {
+      triggerPortalShareAutoSync(c.env.DB, c.env, 'sale_memo', a.memo_id, c.executionCtx);
+    }
+  } else {
+    triggerPortalShareAutoSync(c.env.DB, c.env, 'supplier', id, c.executionCtx);
+    for (const a of resolvedAllocs) {
+      triggerPortalShareAutoSync(c.env.DB, c.env, 'purchase_memo', a.memo_id, c.executionCtx);
+    }
   }
 
   return c.json(
@@ -725,6 +734,8 @@ parties.delete('/:type/:id/payments/:payId', requireRole('admin'), async (c) => 
   );
   if (type === 'customer') {
     triggerCustomerShareAutoSync(c.env.DB, c.env, id, c.executionCtx);
+  } else {
+    triggerPortalShareAutoSync(c.env.DB, c.env, 'supplier', id, c.executionCtx);
   }
 
   return c.json({ ok: true, deleted_payment_id: payId });

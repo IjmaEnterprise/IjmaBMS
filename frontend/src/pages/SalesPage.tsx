@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { useOutletContext, useSearchParams } from 'react-router-dom';
-import { RefreshCw, Plus, Trash2, Printer, Save, XCircle, UserPlus, Edit2, Eye, EyeOff, ChevronDown, ChevronRight, FileText, Banknote, CheckCircle2, AlertTriangle, Wallet, WifiOff } from 'lucide-react';
+import { RefreshCw, Plus, Trash2, Printer, Save, XCircle, UserPlus, Edit2, Eye, EyeOff, ChevronDown, ChevronRight, FileText, Banknote, CheckCircle2, AlertTriangle, Wallet, WifiOff, Share2 } from 'lucide-react';
+import UniversalShareModal, { type ShareTarget } from '../components/UniversalShareModal';
 import { api, isNetworkError } from '../api';
 import { useAuth } from '../AuthContext';
 import ProductSearchSelect from '../components/ProductSearchSelect';
@@ -243,6 +244,7 @@ export default function SalesPage() {
     goj_per_coil?: number;
   } | null>(null);
   const [showNewCust, setShowNewCust] = useState(false);
+  const [shareTarget, setShareTarget] = useState<ShareTarget | null>(null);
   const [newCust, setNewCust] = useState({
     type: 'Customer',
     name: '',
@@ -2609,6 +2611,21 @@ export default function SalesPage() {
                           </button>
                           <button
                             type="button"
+                            onClick={() =>
+                              setShareTarget({
+                                type: 'sale_memo',
+                                key: s.id,
+                                label: `Sales Memo #${s.memo_no}`,
+                                sublabel: `${s.date} · ${s.customer_display_name || s.customer_name || 'Walk-in'}`,
+                              })
+                            }
+                            title="Share Memo Link (WhatsApp / Messenger / SMS / Email)"
+                            className="p-1.5 rounded-lg text-emerald-600 hover:bg-emerald-50"
+                          >
+                            <Share2 className="w-4 h-4" />
+                          </button>
+                          <button
+                            type="button"
                             onClick={async () => {
                               await startEdit(s.id);
                               setTimeout(() => window.print(), 300);
@@ -2686,6 +2703,20 @@ export default function SalesPage() {
                 <div className="text-xs text-slate-500">{viewSale.sale.date} · {viewSale.sale.customer_name || 'Walk-in'}</div>
               </div>
               <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() =>
+                    setShareTarget({
+                      type: 'sale_memo',
+                      key: viewSale.sale.id,
+                      label: `Sales Memo #${viewSale.sale.memo_no}`,
+                      sublabel: `${viewSale.sale.date} · ${viewSale.sale.customer_name || 'Walk-in'}`,
+                    })
+                  }
+                  className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-medium"
+                >
+                  <Share2 className="w-3.5 h-3.5" /> Share
+                </button>
                 <button type="button" onClick={() => window.print()} className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-slate-900 text-white text-xs font-medium">
                   <Printer className="w-3.5 h-3.5" /> Print
                 </button>
@@ -2883,6 +2914,7 @@ export default function SalesPage() {
           </div>
         </div>
       )}
+      <UniversalShareModal target={shareTarget} onClose={() => setShareTarget(null)} />
     </div>
   );
 }

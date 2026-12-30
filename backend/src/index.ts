@@ -13,6 +13,7 @@ import mobileRoutes from './routes/mobile';
 import returnsRoutes from './routes/returns';
 import accountingRoutes from './routes/accounting';
 import referrersRoutes from './routes/referrers';
+import shareRoutes from './routes/share';
 import type { AppVariables, Env } from './types';
 
 const app = new Hono<{ Bindings: Env; Variables: AppVariables }>();
@@ -47,5 +48,6 @@ app.route('/api/mobile', mobileRoutes);
 app.route('/api/returns', returnsRoutes);
 app.route('/api/accounting', accountingRoutes);
 app.route('/api/referrers', referrersRoutes);
+app.route('/api/share', shareRoutes);
 
 export default app;

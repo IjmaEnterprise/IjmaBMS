@@ -5,6 +5,7 @@ import { assertPeriodOpen } from '../lib/journal';
 import { assertPurchaseReductionSafe, StockShortageError } from '../lib/stockGuard';
 import { logAudit } from '../lib/audit';
 import { syncAccountBalances } from '../lib/cashflow';
+import { triggerPortalShareAutoSync } from '../lib/portalShare';
 import { computeAllPartyMemosLedger, getMemoLedgerSnapshot, recalculatePartyLedger } from '../lib/partyLedger';
 import {
   capAllocationsForMemo,
@@ -409,6 +410,9 @@ purchases.post('/', requireRole('admin', 'accounts'), async (c) => {
     purchaseId,
     JSON.stringify({ memo_no: memoNo, date, supplier_id: body.supplier_id || null, final_payable: finalPayable, paid_amount: paidAmount })
   );
+  if (body.supplier_id) {
+    triggerPortalShareAutoSync(c.env.DB, c.env, 'supplier', body.supplier_id, c.executionCtx);
+  }
 
   return c.json(
     {
@@ -714,6 +718,11 @@ purchases.put('/:id', requireRole('admin', 'accounts'), async (c) => {
       profit_delta: recalc.profit_delta,
     })
   );
+  triggerPortalShareAutoSync(c.env.DB, c.env, 'purchase_memo', id, c.executionCtx);
+  if (body.supplier_id) triggerPortalShareAutoSync(c.env.DB, c.env, 'supplier', body.supplier_id, c.executionCtx);
+  if (old.supplier_id && old.supplier_id !== body.supplier_id) {
+    triggerPortalShareAutoSync(c.env.DB, c.env, 'supplier', old.supplier_id, c.executionCtx);
+  }
 
   return c.json({
     id,
@@ -821,6 +830,9 @@ purchases.delete('/:id', requireRole('admin'), async (c) => {
       reason,
     })
   );
+  if (old.supplier_id) {
+    triggerPortalShareAutoSync(c.env.DB, c.env, 'supplier', old.supplier_id, c.executionCtx);
+  }
 
   return c.json({ ok: true, deleted_memo_no: old.memo_no, party_recalc: partyRecalc });
 });

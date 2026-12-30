@@ -1,10 +1,24 @@
-import { Hono } from 'hono';
+import { Hono, type Context } from 'hono';
 import { renderCustomerKhataHtml, renderLandingHtml, renderNotFoundHtml } from './renderPage';
-import type { CustomerPublicSnapshot, PortalEnv } from './types';
+import { renderUniversalDocHtml } from './renderUniversal';
+import type {
+  CustomerPublicSnapshot,
+  PortalEnv,
+  UniversalDocType,
+  UniversalPublicSnapshot,
+} from './types';
 
 const app = new Hono<{ Bindings: PortalEnv }>();
 
 const TOKEN_RE = /^[A-Za-z0-9_-]{20,80}$/;
+
+const DOC_PREFIX: Record<UniversalDocType, string> = {
+  supplier: 's',
+  sale_memo: 'm',
+  purchase_memo: 'p',
+  capital_source: 'cap',
+  fund_holder: 'f',
+};
 
 function timingSafeEqual(a: string, b: string): boolean {
   if (!a || !b || a.length !== b.length) return false;
@@ -33,7 +47,7 @@ app.get('/health', (c) => c.json({ status: 'ok', service: 'ijma-customer-khata' 
 
 app.get('/', (c) => c.html(renderLandingHtml(), 200));
 
-// Internal Authenticated Push Endpoint (Main BMS -> Isolated Portal KV)
+// Internal Authenticated Push Endpoint (Customer Khata — backwards compatible)
 app.put('/internal/sync/:token', async (c) => {
   const secret = c.req.header('X-Portal-Sync-Secret') || '';
   if (!timingSafeEqual(secret, c.env.PORTAL_SYNC_SECRET || '')) {
@@ -123,32 +137,71 @@ app.put('/internal/sync/:token', async (c) => {
   return c.json({ ok: true, synced_at: cleanSnapshot.synced_at });
 });
 
-// Internal Authenticated Revoke / Delete Endpoint
 app.delete('/internal/sync/:token', async (c) => {
   const secret = c.req.header('X-Portal-Sync-Secret') || '';
   if (!timingSafeEqual(secret, c.env.PORTAL_SYNC_SECRET || '')) {
     return c.json({ error: 'Unauthorized' }, 401);
   }
-
   const token = c.req.param('token') || '';
   if (!TOKEN_RE.test(token)) {
     return c.json({ error: 'Invalid token format' }, 400);
   }
-
   await c.env.KHATA_SNAPSHOTS.delete(`c:${token}`);
+  return c.json({ ok: true, deleted: true });
+});
+
+// Universal Authenticated Push / Delete Endpoints (Supplier, Sale Memo, Purchase Memo, Capital Source, Fund Holder)
+app.put('/internal/sync-doc/:kind/:token', async (c) => {
+  const secret = c.req.header('X-Portal-Sync-Secret') || '';
+  if (!timingSafeEqual(secret, c.env.PORTAL_SYNC_SECRET || '')) {
+    return c.json({ error: 'Unauthorized' }, 401);
+  }
+
+  const kind = (c.req.param('kind') || '') as UniversalDocType;
+  const prefix = DOC_PREFIX[kind];
+  const token = c.req.param('token') || '';
+  if (!prefix || !TOKEN_RE.test(token)) {
+    return c.json({ error: 'Invalid document kind or token format' }, 400);
+  }
+
+  let body: UniversalPublicSnapshot;
+  try {
+    body = await c.req.json<UniversalPublicSnapshot>();
+  } catch {
+    return c.json({ error: 'Invalid JSON snapshot' }, 400);
+  }
+
+  if (body?.version !== 1 || body.doc_type !== kind || !body.shop?.name) {
+    return c.json({ error: 'Malformed snapshot payload' }, 400);
+  }
+
+  await c.env.KHATA_SNAPSHOTS.put(`${prefix}:${token}`, JSON.stringify(body));
+  return c.json({ ok: true, synced_at: body.synced_at || new Date().toISOString() });
+});
+
+app.delete('/internal/sync-doc/:kind/:token', async (c) => {
+  const secret = c.req.header('X-Portal-Sync-Secret') || '';
+  if (!timingSafeEqual(secret, c.env.PORTAL_SYNC_SECRET || '')) {
+    return c.json({ error: 'Unauthorized' }, 401);
+  }
+
+  const kind = (c.req.param('kind') || '') as UniversalDocType;
+  const prefix = DOC_PREFIX[kind];
+  const token = c.req.param('token') || '';
+  if (!prefix || !TOKEN_RE.test(token)) {
+    return c.json({ error: 'Invalid document kind or token format' }, 400);
+  }
+
+  await c.env.KHATA_SNAPSHOTS.delete(`${prefix}:${token}`);
   return c.json({ ok: true, deleted: true });
 });
 
 // Public Read-Only Customer Khata Page
 app.get('/c/:token', async (c) => {
   const token = c.req.param('token') || '';
-  if (!TOKEN_RE.test(token)) {
-    return c.html(renderNotFoundHtml(), 404);
-  }
+  if (!TOKEN_RE.test(token)) return c.html(renderNotFoundHtml(), 404);
   const raw = await c.env.KHATA_SNAPSHOTS.get(`c:${token}`);
-  if (!raw) {
-    return c.html(renderNotFoundHtml(), 404);
-  }
+  if (!raw) return c.html(renderNotFoundHtml(), 404);
   try {
     const snap = JSON.parse(raw) as CustomerPublicSnapshot;
     return c.html(renderCustomerKhataHtml(snap), 200);
@@ -156,6 +209,26 @@ app.get('/c/:token', async (c) => {
     return c.html(renderNotFoundHtml(), 404);
   }
 });
+
+// Public Read-Only Universal Document Routes (/s, /m, /p, /cap, /f)
+async function serveUniversal(c: Context<{ Bindings: PortalEnv }>, prefix: string) {
+  const token = c.req.param('token') || '';
+  if (!TOKEN_RE.test(token)) return c.html(renderNotFoundHtml(), 404);
+  const raw = await c.env.KHATA_SNAPSHOTS.get(`${prefix}:${token}`);
+  if (!raw) return c.html(renderNotFoundHtml(), 404);
+  try {
+    const snap = JSON.parse(raw) as UniversalPublicSnapshot;
+    return c.html(renderUniversalDocHtml(snap), 200);
+  } catch {
+    return c.html(renderNotFoundHtml(), 404);
+  }
+}
+
+app.get('/s/:token', (c) => serveUniversal(c, 's'));
+app.get('/m/:token', (c) => serveUniversal(c, 'm'));
+app.get('/p/:token', (c) => serveUniversal(c, 'p'));
+app.get('/cap/:token', (c) => serveUniversal(c, 'cap'));
+app.get('/f/:token', (c) => serveUniversal(c, 'f'));
 
 app.notFound((c) => c.html(renderNotFoundHtml(), 404));
 

@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
-import { Plus, Trash2, Printer, Save, XCircle, RefreshCw, Eye, Edit2, UserPlus, ChevronDown, ChevronRight, Wallet, AlertTriangle, WifiOff } from 'lucide-react';
+import { Plus, Trash2, Printer, Save, XCircle, RefreshCw, Eye, Edit2, UserPlus, ChevronDown, ChevronRight, Wallet, AlertTriangle, WifiOff, Share2 } from 'lucide-react';
+import UniversalShareModal, { type ShareTarget } from '../components/UniversalShareModal';
 import { api, isNetworkError } from '../api';
 import { useAuth } from '../AuthContext';
 import ProductSearchSelect from '../components/ProductSearchSelect';
@@ -167,6 +168,7 @@ export default function PurchasesPage() {
   const [deleteMemoConfirm, setDeleteMemoConfirm] = useState('');
   const [deleteMemoBusy, setDeleteMemoBusy] = useState(false);
   const [showNewSup, setShowNewSup] = useState(false);
+  const [shareTarget, setShareTarget] = useState<ShareTarget | null>(null);
   const [newSup, setNewSup] = useState({ name: '', phone: '', address: '', opening_due: '0' });
   const [histSearch, setHistSearch] = useState('');
   const [histFrom, setHistFrom] = useState('');
@@ -1560,6 +1562,21 @@ export default function PurchasesPage() {
                           </button>
                           <button
                             type="button"
+                            onClick={() =>
+                              setShareTarget({
+                                type: 'purchase_memo',
+                                key: p.id,
+                                label: `Purchase Memo #${p.memo_no}`,
+                                sublabel: `${p.date} · ${p.supplier_display_name || p.supplier_name || 'Supplier'}`,
+                              })
+                            }
+                            title="Share Purchase Memo (WhatsApp / Messenger / SMS / Email)"
+                            className="p-1.5 rounded-lg text-emerald-600 hover:bg-emerald-50"
+                          >
+                            <Share2 className="w-4 h-4" />
+                          </button>
+                          <button
+                            type="button"
                             onClick={async () => {
                               await startEdit(p.id);
                               setTimeout(() => window.print(), 300);
@@ -1638,9 +1655,25 @@ export default function PurchasesPage() {
                   {viewMemo.purchase.date} · {viewMemo.purchase.supplier_display_name || viewMemo.purchase.supplier_name || '—'}
                 </p>
               </div>
-              <button onClick={() => setViewMemo(null)} className="text-slate-400 hover:text-slate-600 font-bold">
-                ✕
-              </button>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() =>
+                    setShareTarget({
+                      type: 'purchase_memo',
+                      key: viewMemo.purchase.id,
+                      label: `Purchase Memo #${viewMemo.purchase.memo_no}`,
+                      sublabel: `${viewMemo.purchase.date} · ${viewMemo.purchase.supplier_display_name || viewMemo.purchase.supplier_name || 'Supplier'}`,
+                    })
+                  }
+                  className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-medium"
+                >
+                  <Share2 className="w-3.5 h-3.5" /> Share
+                </button>
+                <button onClick={() => setViewMemo(null)} className="text-slate-400 hover:text-slate-600 font-bold">
+                  ✕
+                </button>
+              </div>
             </div>
             <div className="overflow-y-auto flex-1 border border-slate-200 rounded-lg">
               <table className="w-full text-sm text-left">
@@ -1914,6 +1947,7 @@ export default function PurchasesPage() {
           </form>
         </div>
       )}
+      <UniversalShareModal target={shareTarget} onClose={() => setShareTarget(null)} />
     </div>
   );
 }
