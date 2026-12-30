@@ -1,5 +1,5 @@
-import { useEffect, useState } from 'react';
-import { Link } from 'react-router-dom';
+import { useEffect, useMemo, useState } from 'react';
+import { Link, useOutletContext } from 'react-router-dom';
 import {
   Lock,
   CheckCircle2,
@@ -11,6 +11,7 @@ import {
   Package,
   ShieldCheck,
   Download,
+  Printer,
 } from 'lucide-react';
 import { api } from '../api';
 import ProductSearchSelect from '../components/ProductSearchSelect';
@@ -38,10 +39,18 @@ interface OpeningAuditData {
   opening_entry: { id: number; voucher_no: string; date: string } | null;
 }
 
+const fmt = (n: number) =>
+  Number(n || 0).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+
 const inputCls =
   'px-3 py-1.5 rounded-xl bg-[#f8f9fc] border border-[#eceef5] text-xs font-medium text-slate-700 focus:outline-none focus:bg-white focus:border-indigo-400';
 
 export default function ReportsPage() {
+  const outletCtx = useOutletContext<{ privacyMode?: boolean } | null>();
+  const privacyMode = Boolean(outletCtx?.privacyMode);
+  const m = (n: number) => (privacyMode ? '৳ •••' : `৳ ${fmt(n)}`);
+  const mSigned = (n: number) => (privacyMode ? '৳ •••' : n < 0 ? `−৳ ${fmt(Math.abs(n))}` : `৳ ${fmt(n)}`);
+
   const [tab, setTab] = useState<'performance' | 'analytics' | 'product_ledger' | 'opening'>('performance');
   const [variants, setVariants] = useState<Array<{ id: number; product_en: string; variant_en: string; unit: string; stock_qty: number }>>([]);
   const [gojPerCoil, setGojPerCoil] = useState(108);
@@ -51,6 +60,7 @@ export default function ReportsPage() {
   const today = new Date().toISOString().slice(0, 10);
   const [from, setFrom] = useState(today.slice(0, 8) + '01');
   const [to, setTo] = useState(today);
+  const [rangePreset, setRangePreset] = useState<'today' | '7d' | 'month' | 'last_month' | 'year' | 'custom'>('month');
   const [perfMode, setPerfMode] = useState<'monthly' | 'yearly'>('monthly');
   const [perfYear, setPerfYear] = useState(today.slice(0, 4));
   const [perf, setPerf] = useState<{ rows: Array<{ period: string; net_sales: number; cogs: number; gross_profit: number; gross_margin: number; expenses: number; net_profit: number; net_margin: number; growth_pct: number | null }> } | null>(null);
@@ -64,12 +74,21 @@ export default function ReportsPage() {
   const [msg, setMsg] = useState('');
   const [err, setErr] = useState('');
 
+  // 10-row pagination states
+  const [prodPage, setProdPage] = useState(1);
+  const [prodPerPage, setProdPerPage] = useState(10);
+  const [movePage, setMovePage] = useState(1);
+  const [movePerPage, setMovePerPage] = useState(10);
+  const [openPage, setOpenPage] = useState(1);
+  const [openPerPage, setOpenPerPage] = useState(10);
+
   const loadOpening = async () => {
     setLoading(true);
     setErr('');
     try {
       const res = await api<OpeningAuditData>('/api/accounting/opening-audit');
       setOpening(res);
+      setOpenPage(1);
     } catch (e) {
       setErr(e instanceof Error ? e.message : 'Failed to load opening audit');
     } finally {
@@ -77,11 +96,11 @@ export default function ReportsPage() {
     }
   };
 
-  const loadPerformance = async () => {
+  const loadPerformance = async (mode = perfMode, year = perfYear) => {
     setLoading(true);
     setErr('');
     try {
-      const res = await api<typeof perf>(`/api/accounting/performance?mode=${perfMode}&year=${perfYear}`);
+      const res = await api<typeof perf>(`/api/accounting/performance?mode=${mode}&year=${year}`);
       setPerf(res);
     } catch (e) {
       setErr(e instanceof Error ? e.message : 'Failed to load performance');
@@ -90,18 +109,45 @@ export default function ReportsPage() {
     }
   };
 
-  const loadAnalytics = async () => {
+  const loadAnalytics = async (f = from, t = to) => {
     setLoading(true);
     setErr('');
     try {
-      const res = await api<typeof analytics>(`/api/accounting/analytics?from=${from}&to=${to}`);
+      const res = await api<typeof analytics>(`/api/accounting/analytics?from=${f}&to=${t}`);
       setAnalytics(res);
+      setProdPage(1);
       if (res?.goj_per_coil) setGojPerCoil(res.goj_per_coil);
     } catch (e) {
       setErr(e instanceof Error ? e.message : 'Failed to load analytics');
     } finally {
       setLoading(false);
     }
+  };
+
+  const applyAnalyticsPreset = (preset: 'today' | '7d' | 'month' | 'last_month' | 'year') => {
+    setRangePreset(preset);
+    const now = new Date();
+    const tStr = now.toISOString().slice(0, 10);
+    let fStr = tStr;
+    let endStr = tStr;
+    if (preset === '7d') {
+      const d = new Date(now);
+      d.setDate(d.getDate() - 6);
+      fStr = d.toISOString().slice(0, 10);
+    } else if (preset === 'month') {
+      fStr = tStr.slice(0, 8) + '01';
+    } else if (preset === 'last_month') {
+      const firstThis = new Date(now.getFullYear(), now.getMonth(), 1);
+      const lastPrev = new Date(firstThis.getTime() - 86400000);
+      const firstPrev = new Date(lastPrev.getFullYear(), lastPrev.getMonth(), 1);
+      fStr = firstPrev.toISOString().slice(0, 10);
+      endStr = lastPrev.toISOString().slice(0, 10);
+    } else if (preset === 'year') {
+      fStr = `${now.getFullYear()}-01-01`;
+    }
+    setFrom(fStr);
+    setTo(endStr);
+    loadAnalytics(fStr, endStr);
   };
 
   useEffect(() => {
@@ -126,6 +172,7 @@ export default function ReportsPage() {
       api<{ items: typeof moves; goj_per_coil?: number }>(`/api/accounting/product-ledger/${selVariantId}`)
         .then((r) => {
           setMoves(r.items);
+          setMovePage(1);
           if (r.goj_per_coil) setGojPerCoil(r.goj_per_coil);
         })
         .catch(() => setMoves([]));
@@ -160,6 +207,67 @@ export default function ReportsPage() {
     else if (tab === 'analytics') loadAnalytics();
   };
 
+  // Performance summary KPIs
+  const perfTotals = useMemo(() => {
+    const rows = perf?.rows || [];
+    const sales = rows.reduce((s, r) => s + Number(r.net_sales || 0), 0);
+    const gross = rows.reduce((s, r) => s + Number(r.gross_profit || 0), 0);
+    const exp = rows.reduce((s, r) => s + Number(r.expenses || 0), 0);
+    const net = rows.reduce((s, r) => s + Number(r.net_profit || 0), 0);
+    return {
+      sales,
+      gross,
+      gmPct: sales > 0.005 ? Math.round((gross / sales) * 1000) / 10 : 0,
+      exp,
+      net,
+      nmPct: sales > 0.005 ? Math.round((net / sales) * 1000) / 10 : 0,
+    };
+  }, [perf]);
+
+  const topProducts = analytics?.top_products || [];
+  const prodTotalPages = Math.max(1, Math.ceil(topProducts.length / prodPerPage));
+  const safeProdPage = Math.min(prodPage, prodTotalPages);
+  const pagedTopProducts = topProducts.slice((safeProdPage - 1) * prodPerPage, safeProdPage * prodPerPage);
+
+  const moveTotalPages = Math.max(1, Math.ceil(moves.length / movePerPage));
+  const safeMovePage = Math.min(movePage, moveTotalPages);
+  const pagedMoves = moves.slice((safeMovePage - 1) * movePerPage, safeMovePage * movePerPage);
+
+  const openStockItems = opening?.stock_items || [];
+  const openTotalPages = Math.max(1, Math.ceil(openStockItems.length / openPerPage));
+  const safeOpenPage = Math.min(openPage, openTotalPages);
+  const pagedOpenStock = openStockItems.slice((safeOpenPage - 1) * openPerPage, safeOpenPage * openPerPage);
+
+  const exportTopProductsCsv = () => {
+    if (!topProducts.length) return;
+    const esc = (v: unknown) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+    const csv = [
+      'product,variant,qty_sold,unit,revenue,profit,stock_left',
+      ...topProducts.map((p) =>
+        [esc(p.product_name), esc(p.variant_name), Number(p.qty_sold).toFixed(3), esc(p.unit || 'Pcs'), Number(p.revenue).toFixed(2), Number(p.profit).toFixed(2), Number(p.stock_qty).toFixed(3)].join(',')
+      ),
+    ].join('\n');
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob(['\uFEFF' + csv], { type: 'text/csv;charset=utf-8;' }));
+    a.download = `top_products_${from}_to_${to}.csv`;
+    a.click();
+  };
+
+  const exportMovesCsv = () => {
+    if (!moves.length) return;
+    const esc = (v: unknown) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+    const csv = [
+      'date,type,ref,party,qty_in,qty_out,unit,unit_cost',
+      ...moves.map((mv) =>
+        [mv.date, mv.type, esc(mv.ref), esc(mv.party), mv.qty_in, mv.qty_out, esc(mv.unit || ''), Number(mv.unit_cost || 0).toFixed(2)].join(',')
+      ),
+    ].join('\n');
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob(['\uFEFF' + csv], { type: 'text/csv;charset=utf-8;' }));
+    a.download = `product_ledger_${selVariantId}_${today}.csv`;
+    a.click();
+  };
+
   return (
     <div className="space-y-5">
       {/* Header */}
@@ -171,7 +279,7 @@ export default function ReportsPage() {
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2 print:hidden">
           <Link
             to="/cash?view=profit"
             className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-indigo-50 hover:bg-indigo-100 text-indigo-600 text-xs font-semibold transition-colors"
@@ -179,6 +287,14 @@ export default function ReportsPage() {
             <BookOpen className="w-3.5 h-3.5" />
             <span>Cash Book &amp; P&amp;L</span>
           </Link>
+          <button
+            type="button"
+            onClick={() => window.print()}
+            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-white hover:bg-slate-50 border border-[#eceef5] text-xs font-semibold text-slate-600 transition-colors"
+          >
+            <Printer className="w-3.5 h-3.5 text-slate-400" />
+            <span>Print</span>
+          </button>
           <button
             type="button"
             onClick={refreshActive}
@@ -191,18 +307,20 @@ export default function ReportsPage() {
       </div>
 
       {msg && (
-        <div className="p-3.5 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-700 text-xs font-medium">
-          {msg}
+        <div className="p-3.5 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-700 text-xs font-semibold flex items-center justify-between">
+          <span>{msg}</span>
+          <button type="button" onClick={() => setMsg('')}>✕</button>
         </div>
       )}
       {err && (
-        <div className="p-3.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 text-xs font-medium">
-          {err}
+        <div className="p-3.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 text-xs font-semibold flex items-center justify-between">
+          <span>{err}</span>
+          <button type="button" onClick={() => setErr('')}>✕</button>
         </div>
       )}
 
       {/* Clean Pill Tabs */}
-      <div className="inline-flex flex-wrap rounded-xl bg-white border border-[#eceef5] p-1">
+      <div className="inline-flex flex-wrap rounded-xl bg-white border border-[#eceef5] p-1 print:hidden">
         {[
           { id: 'performance', label: 'Monthly & Yearly', icon: TrendingUp },
           { id: 'analytics', label: 'Sales Analytics', icon: BarChart3 },
@@ -228,7 +346,7 @@ export default function ReportsPage() {
       {/* TAB 1: Monthly & Yearly Performance */}
       {tab === 'performance' && (
         <div className="space-y-4">
-          <div className="bg-white rounded-2xl border border-[#eef0f6] shadow-[0_2px_10px_rgba(15,23,42,0.025)] p-4 flex flex-wrap items-end justify-between gap-3">
+          <div className="bg-white rounded-2xl border border-[#eef0f6] shadow-[0_2px_10px_rgba(15,23,42,0.025)] p-4 flex flex-wrap items-end justify-between gap-3 print:hidden">
             <div className="flex flex-wrap items-end gap-3">
               <div>
                 <label className="block text-[11px] font-semibold text-slate-500 mb-1">Mode</label>
@@ -245,7 +363,7 @@ export default function ReportsPage() {
               )}
               <button
                 type="button"
-                onClick={loadPerformance}
+                onClick={() => loadPerformance()}
                 className="px-4 py-1.5 rounded-xl bg-indigo-500 hover:bg-indigo-600 text-white text-xs font-semibold shadow-sm shadow-indigo-500/20"
               >
                 Apply
@@ -258,7 +376,7 @@ export default function ReportsPage() {
                   const cols = ['period', 'net_sales', 'cogs', 'gross_profit', 'gross_margin', 'expenses', 'net_profit', 'net_margin', 'growth_pct'];
                   const csv = [cols.join(','), ...perf.rows.map((r) => cols.map((c) => r[c as keyof typeof r] ?? '').join(','))].join('\n');
                   const a = document.createElement('a');
-                  a.href = URL.createObjectURL(new Blob([csv], { type: 'text/csv' }));
+                  a.href = URL.createObjectURL(new Blob(['\uFEFF' + csv], { type: 'text/csv;charset=utf-8;' }));
                   a.download = `performance-${perfMode}-${perfYear}.csv`;
                   a.click();
                 }}
@@ -269,10 +387,38 @@ export default function ReportsPage() {
             )}
           </div>
 
+          {/* 4 KPI Summary Cards */}
+          {perf && perf.rows.length > 0 && (
+            <div className="grid grid-cols-2 xl:grid-cols-4 gap-3.5 tabular-nums">
+              <div className="bg-white rounded-2xl border border-[#eef0f6] shadow-[0_2px_10px_rgba(15,23,42,0.025)] p-4">
+                <div className="text-[11px] font-semibold text-slate-400">Total Net Sales</div>
+                <div className="text-xl font-extrabold text-slate-900 mt-1">{m(perfTotals.sales)}</div>
+                <div className="text-[11px] text-slate-400 mt-0.5">{perf.rows.length} active period{perf.rows.length === 1 ? '' : 's'}</div>
+              </div>
+              <div className="bg-white rounded-2xl border border-[#eef0f6] shadow-[0_2px_10px_rgba(15,23,42,0.025)] p-4">
+                <div className="text-[11px] font-semibold text-slate-400">Gross Profit</div>
+                <div className="text-xl font-extrabold text-emerald-600 mt-1">{m(perfTotals.gross)}</div>
+                <div className="text-[11px] text-emerald-600 font-semibold mt-0.5">{perfTotals.gmPct}% gross margin</div>
+              </div>
+              <div className="bg-white rounded-2xl border border-[#eef0f6] shadow-[0_2px_10px_rgba(15,23,42,0.025)] p-4">
+                <div className="text-[11px] font-semibold text-slate-400">Operating Expenses</div>
+                <div className="text-xl font-extrabold text-rose-600 mt-1">{m(perfTotals.exp)}</div>
+                <div className="text-[11px] text-slate-400 mt-0.5">Deducted from gross profit</div>
+              </div>
+              <div className="bg-white rounded-2xl border border-[#eef0f6] shadow-[0_2px_10px_rgba(15,23,42,0.025)] p-4">
+                <div className="text-[11px] font-semibold text-slate-400">Net Profit</div>
+                <div className={`text-xl font-extrabold mt-1 ${perfTotals.net >= 0 ? 'text-indigo-600' : 'text-rose-600'}`}>
+                  {mSigned(perfTotals.net)}
+                </div>
+                <div className="text-[11px] text-slate-400 mt-0.5">{perfTotals.nmPct}% net margin</div>
+              </div>
+            </div>
+          )}
+
           {perf && (
             <div className="bg-white rounded-2xl border border-[#eef0f6] shadow-[0_2px_10px_rgba(15,23,42,0.025)] overflow-x-auto">
               <table className="w-full text-[13px] text-left">
-                <thead className="bg-white border-b border-[#f1f3f9] text-[11px] font-semibold text-slate-400 uppercase tracking-wide">
+                <thead className="bg-[#f8f9fc] border-b border-[#f1f3f9] text-[10.5px] font-semibold text-slate-400 uppercase tracking-wide">
                   <tr>
                     <th className="px-5 py-3">Period</th>
                     <th className="px-3 py-3 text-right">Net Sales</th>
@@ -288,13 +434,13 @@ export default function ReportsPage() {
                   {perf.rows.map((r) => (
                     <tr key={r.period} className="hover:bg-[#f8f9fc] transition-colors">
                       <td className="px-5 py-3 font-bold text-slate-800">{r.period}</td>
-                      <td className="px-3 py-3 text-right font-semibold text-slate-900">৳ {r.net_sales.toLocaleString()}</td>
-                      <td className="px-3 py-3 text-right text-slate-500">৳ {r.cogs.toLocaleString()}</td>
-                      <td className="px-3 py-3 text-right font-semibold text-emerald-600">৳ {r.gross_profit.toLocaleString()}</td>
+                      <td className="px-3 py-3 text-right font-semibold text-slate-900">{m(r.net_sales)}</td>
+                      <td className="px-3 py-3 text-right text-slate-500">{m(r.cogs)}</td>
+                      <td className="px-3 py-3 text-right font-semibold text-emerald-600">{m(r.gross_profit)}</td>
                       <td className="px-3 py-3 text-right text-slate-600">{r.gross_margin}%</td>
-                      <td className="px-3 py-3 text-right text-rose-500">৳ {r.expenses.toLocaleString()}</td>
+                      <td className="px-3 py-3 text-right text-rose-500">{m(r.expenses)}</td>
                       <td className={`px-3 py-3 text-right font-extrabold ${r.net_profit >= 0 ? 'text-emerald-600' : 'text-rose-600'}`}>
-                        ৳ {r.net_profit.toLocaleString()}
+                        {mSigned(r.net_profit)}
                       </td>
                       <td className={`px-5 py-3 text-right font-semibold text-xs ${r.growth_pct === null ? 'text-slate-400' : r.growth_pct >= 0 ? 'text-emerald-600' : 'text-rose-500'}`}>
                         {r.growth_pct === null ? '—' : `${r.growth_pct >= 0 ? '↑' : '↓'} ${Math.abs(r.growth_pct)}%`}
@@ -318,22 +464,57 @@ export default function ReportsPage() {
       {/* TAB 2: Sales Analytics */}
       {tab === 'analytics' && (
         <div className="space-y-5">
-          <div className="bg-white rounded-2xl border border-[#eef0f6] shadow-[0_2px_10px_rgba(15,23,42,0.025)] p-4 flex flex-wrap items-end gap-3">
-            <div>
-              <label className="block text-[11px] font-semibold text-slate-500 mb-1">From</label>
-              <input type="date" value={from} onChange={(e) => setFrom(e.target.value)} className={inputCls} />
+          <div className="bg-white rounded-2xl border border-[#eef0f6] shadow-[0_2px_10px_rgba(15,23,42,0.025)] p-4 flex flex-wrap items-end justify-between gap-3 print:hidden">
+            <div className="flex flex-wrap items-end gap-3">
+              <div className="inline-flex flex-wrap rounded-xl bg-[#f4f5fb] p-0.5 text-xs">
+                {(
+                  [
+                    { id: 'today', label: 'Today' },
+                    { id: '7d', label: '7D' },
+                    { id: 'month', label: 'This Month' },
+                    { id: 'last_month', label: 'Last Month' },
+                    { id: 'year', label: 'This Year' },
+                  ] as const
+                ).map((p) => (
+                  <button
+                    key={p.id}
+                    type="button"
+                    onClick={() => applyAnalyticsPreset(p.id)}
+                    className={`px-2.5 py-1 rounded-lg font-semibold transition ${
+                      rangePreset === p.id ? 'bg-white text-indigo-600 shadow-xs' : 'text-slate-500 hover:text-slate-900'
+                    }`}
+                  >
+                    {p.label}
+                  </button>
+                ))}
+              </div>
+              <div className="flex items-end gap-2">
+                <div>
+                  <label className="block text-[10.5px] font-semibold text-slate-400 mb-0.5">From</label>
+                  <input type="date" value={from} onChange={(e) => { setFrom(e.target.value); setRangePreset('custom'); }} className={inputCls} />
+                </div>
+                <div>
+                  <label className="block text-[10.5px] font-semibold text-slate-400 mb-0.5">To</label>
+                  <input type="date" value={to} onChange={(e) => { setTo(e.target.value); setRangePreset('custom'); }} className={inputCls} />
+                </div>
+                <button
+                  type="button"
+                  onClick={() => loadAnalytics()}
+                  className="px-4 py-1.5 rounded-xl bg-indigo-500 hover:bg-indigo-600 text-white text-xs font-semibold shadow-sm shadow-indigo-500/20"
+                >
+                  Apply
+                </button>
+              </div>
             </div>
-            <div>
-              <label className="block text-[11px] font-semibold text-slate-500 mb-1">To</label>
-              <input type="date" value={to} onChange={(e) => setTo(e.target.value)} className={inputCls} />
-            </div>
-            <button
-              type="button"
-              onClick={loadAnalytics}
-              className="px-4 py-1.5 rounded-xl bg-indigo-500 hover:bg-indigo-600 text-white text-xs font-semibold shadow-sm shadow-indigo-500/20"
-            >
-              Apply
-            </button>
+            {topProducts.length > 0 && (
+              <button
+                type="button"
+                onClick={exportTopProductsCsv}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-50 hover:bg-emerald-100 text-emerald-700 text-xs font-semibold"
+              >
+                <Download className="w-3.5 h-3.5" /> Export Products CSV
+              </button>
+            )}
           </div>
 
           {analytics && (
@@ -352,12 +533,12 @@ export default function ReportsPage() {
                     <div className="space-y-3">
                       {sec.rows.map((r) => (
                         <div key={r.name} className="space-y-1.5">
-                          <div className="flex justify-between text-xs tabular-nums">
-                            <span className="font-semibold text-slate-800">
+                          <div className="flex justify-between text-xs tabular-nums gap-2">
+                            <span className="font-semibold text-slate-800 truncate">
                               {r.name} <span className="text-slate-400 font-normal">({+(Number(r.qty_sold || 0)).toFixed(2)} sold)</span>
                             </span>
-                            <span className="font-bold text-slate-900">
-                              ৳ {r.revenue.toLocaleString()} <span className="text-emerald-600 font-semibold">(+৳{r.profit.toLocaleString()})</span>
+                            <span className="font-bold text-slate-900 shrink-0">
+                              {m(r.revenue)} <span className="text-emerald-600 font-semibold">(+{m(r.profit)})</span>
                             </span>
                           </div>
                           <div className="w-full h-2 bg-[#f4f5fb] rounded-full overflow-hidden">
@@ -377,12 +558,13 @@ export default function ReportsPage() {
               })}
 
               <div className="bg-white rounded-2xl border border-[#eef0f6] shadow-[0_2px_10px_rgba(15,23,42,0.025)] overflow-hidden lg:col-span-2">
-                <div className="px-5 py-4 border-b border-[#f1f3f9] font-bold text-slate-900 text-sm">
-                  Top 20 Best-Selling Products
+                <div className="px-5 py-4 border-b border-[#f1f3f9] flex items-center justify-between">
+                  <span className="font-bold text-slate-900 text-sm">Best-Selling Products ({topProducts.length})</span>
+                  <span className="text-[11px] text-slate-400">{from} → {to}</span>
                 </div>
                 <div className="overflow-x-auto">
                   <table className="w-full text-[13px] text-left">
-                    <thead className="bg-white border-b border-[#f1f3f9] text-[11px] font-semibold text-slate-400 uppercase tracking-wide">
+                    <thead className="bg-[#f8f9fc] border-b border-[#f1f3f9] text-[10.5px] font-semibold text-slate-400 uppercase tracking-wide">
                       <tr>
                         <th className="px-5 py-3">Product</th>
                         <th className="px-3 py-3">Variant</th>
@@ -393,19 +575,41 @@ export default function ReportsPage() {
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-[#f5f6fa] tabular-nums">
-                      {analytics.top_products.map((p, i) => (
-                        <tr key={i} className="hover:bg-[#f8f9fc]">
+                      {pagedTopProducts.map((p, i) => (
+                        <tr key={`${p.product_name}-${p.variant_name}-${i}`} className="hover:bg-[#f8f9fc]">
                           <td className="px-5 py-3 font-semibold text-slate-800">{p.product_name}</td>
                           <td className="px-3 py-3 text-slate-500 text-xs">{p.variant_name}</td>
                           <td className="px-3 py-3 text-right">{formatStockQty(p.qty_sold, p.unit, analytics.goj_per_coil || gojPerCoil)}</td>
-                          <td className="px-3 py-3 text-right font-bold text-slate-900">৳ {p.revenue.toLocaleString()}</td>
-                          <td className="px-3 py-3 text-right text-emerald-600 font-semibold">+৳ {p.profit.toLocaleString()}</td>
+                          <td className="px-3 py-3 text-right font-bold text-slate-900">{m(p.revenue)}</td>
+                          <td className="px-3 py-3 text-right text-emerald-600 font-semibold">+{m(p.profit)}</td>
                           <td className="px-5 py-3 text-right text-slate-600">{formatStockQty(p.stock_qty, p.unit, analytics.goj_per_coil || gojPerCoil)}</td>
                         </tr>
                       ))}
+                      {pagedTopProducts.length === 0 && (
+                        <tr>
+                          <td colSpan={6} className="px-5 py-10 text-center text-xs text-slate-400">No product sales in this date range.</td>
+                        </tr>
+                      )}
                     </tbody>
                   </table>
                 </div>
+                {topProducts.length > 0 && (
+                  <div className="px-5 py-3 border-t border-[#f1f3f9] flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 print:hidden">
+                    <div className="flex items-center gap-2">
+                      <span>Rows</span>
+                      <select value={prodPerPage} onChange={(e) => { setProdPerPage(Number(e.target.value)); setProdPage(1); }} className="px-2 py-1 rounded-lg bg-[#f8f9fc] border border-[#eceef5] text-xs">
+                        <option value={10}>10</option>
+                        <option value={25}>25</option>
+                      </select>
+                      <span>Showing {(safeProdPage - 1) * prodPerPage + 1}–{Math.min(safeProdPage * prodPerPage, topProducts.length)} of {topProducts.length}</span>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <button type="button" disabled={safeProdPage <= 1} onClick={() => setProdPage(Math.max(1, safeProdPage - 1))} className="px-2.5 py-1 rounded-lg border border-[#eceef5] bg-white disabled:opacity-40 font-semibold">Prev</button>
+                      <span className="px-2 font-semibold text-slate-700">{safeProdPage} / {prodTotalPages}</span>
+                      <button type="button" disabled={safeProdPage >= prodTotalPages} onClick={() => setProdPage(Math.min(prodTotalPages, safeProdPage + 1))} className="px-2.5 py-1 rounded-lg border border-[#eceef5] bg-white disabled:opacity-40 font-semibold">Next</button>
+                    </div>
+                  </div>
+                )}
               </div>
             </div>
           )}
@@ -415,7 +619,7 @@ export default function ReportsPage() {
       {/* TAB 3: Product Ledger */}
       {tab === 'product_ledger' && (
         <div className="space-y-4">
-          <div className="bg-white rounded-2xl border border-[#eef0f6] shadow-[0_2px_10px_rgba(15,23,42,0.025)] p-4 flex flex-wrap items-end gap-3">
+          <div className="bg-white rounded-2xl border border-[#eef0f6] shadow-[0_2px_10px_rgba(15,23,42,0.025)] p-4 flex flex-wrap items-end justify-between gap-3">
             <div className="flex-1 min-w-[260px]">
               <label className="block text-[11px] font-semibold text-slate-500 mb-1">Select Product</label>
               <ProductSearchSelect
@@ -427,53 +631,84 @@ export default function ReportsPage() {
                 gojPerCoil={gojPerCoil}
               />
             </div>
-            {selVariantId && (() => {
-              const selV = variants.find((v) => String(v.id) === selVariantId);
-              return (
-                <div className="text-xs bg-indigo-50 text-indigo-700 px-3.5 py-2 rounded-xl font-bold tabular-nums">
-                  Current Stock: {formatStockQty(selV?.stock_qty ?? 0, selV?.unit, gojPerCoil)}
-                  {selV && !isCoilUnit(selV.unit) ? ` ${selV.unit}` : ''}
-                </div>
-              );
-            })()}
+            <div className="flex items-center gap-2">
+              {selVariantId && (() => {
+                const selV = variants.find((v) => String(v.id) === selVariantId);
+                return (
+                  <div className="text-xs bg-indigo-50 text-indigo-700 px-3.5 py-2 rounded-xl font-bold tabular-nums">
+                    Current Stock: {formatStockQty(selV?.stock_qty ?? 0, selV?.unit, gojPerCoil)}
+                    {selV && !isCoilUnit(selV.unit) ? ` ${selV.unit}` : ''}
+                  </div>
+                );
+              })()}
+              {moves.length > 0 && (
+                <button
+                  type="button"
+                  onClick={exportMovesCsv}
+                  className="inline-flex items-center gap-1 px-3 py-2 rounded-xl border border-[#eceef5] bg-white hover:bg-slate-50 text-xs font-semibold text-slate-600"
+                >
+                  <Download className="w-3.5 h-3.5 text-indigo-500" /> CSV
+                </button>
+              )}
+            </div>
           </div>
 
-          <div className="bg-white rounded-2xl border border-[#eef0f6] shadow-[0_2px_10px_rgba(15,23,42,0.025)] overflow-x-auto">
-            <table className="w-full text-[13px] text-left">
-              <thead className="bg-white border-b border-[#f1f3f9] text-[11px] font-semibold text-slate-400 uppercase tracking-wide">
-                <tr>
-                  <th className="px-5 py-3">Date</th>
-                  <th className="px-3 py-3">Type</th>
-                  <th className="px-3 py-3">Reference / Party</th>
-                  <th className="px-3 py-3 text-right">In (+)</th>
-                  <th className="px-3 py-3 text-right">Out (−)</th>
-                  <th className="px-5 py-3 text-right">Unit Cost (৳)</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-[#f5f6fa] tabular-nums">
-                {moves.map((m, idx) => (
-                  <tr key={idx} className="hover:bg-[#f8f9fc]">
-                    <td className="px-5 py-3 text-slate-500 text-xs">{m.date}</td>
-                    <td className="px-3 py-3">
-                      <span className="px-2 py-0.5 rounded-lg bg-[#f4f5fb] text-slate-700 text-[11px] font-semibold uppercase">
-                        {m.type}
-                      </span>
-                    </td>
-                    <td className="px-3 py-3 text-slate-700">{m.ref} ({m.party})</td>
-                    <td className="px-3 py-3 text-right font-semibold text-emerald-600">{m.qty_in > 0 ? `+${m.qty_in} ${m.unit || ''}` : '—'}</td>
-                    <td className="px-3 py-3 text-right font-semibold text-rose-500">{m.qty_out > 0 ? `${m.qty_out} ${m.unit || ''}` : '—'}</td>
-                    <td className="px-5 py-3 text-right font-semibold text-slate-800">৳ {Number(m.unit_cost || 0).toFixed(2)}</td>
-                  </tr>
-                ))}
-                {(!selVariantId || moves.length === 0) && (
+          <div className="bg-white rounded-2xl border border-[#eef0f6] shadow-[0_2px_10px_rgba(15,23,42,0.025)] overflow-hidden">
+            <div className="overflow-x-auto">
+              <table className="w-full text-[13px] text-left">
+                <thead className="bg-[#f8f9fc] border-b border-[#f1f3f9] text-[10.5px] font-semibold text-slate-400 uppercase tracking-wide">
                   <tr>
-                    <td colSpan={6} className="px-5 py-10 text-center text-xs text-slate-400">
-                      {selVariantId ? 'No movements recorded for this product.' : 'Select a product above to view its full purchase, sales & return history.'}
-                    </td>
+                    <th className="px-5 py-3">Date</th>
+                    <th className="px-3 py-3">Type</th>
+                    <th className="px-3 py-3">Reference / Party</th>
+                    <th className="px-3 py-3 text-right">In (+)</th>
+                    <th className="px-3 py-3 text-right">Out (−)</th>
+                    <th className="px-5 py-3 text-right">Unit Cost (৳)</th>
                   </tr>
-                )}
-              </tbody>
-            </table>
+                </thead>
+                <tbody className="divide-y divide-[#f5f6fa] tabular-nums">
+                  {pagedMoves.map((mv, idx) => (
+                    <tr key={`${mv.date}-${mv.ref}-${idx}`} className="hover:bg-[#f8f9fc]">
+                      <td className="px-5 py-3 text-slate-500 text-xs font-mono whitespace-nowrap">{mv.date}</td>
+                      <td className="px-3 py-3">
+                        <span className="px-2 py-0.5 rounded-lg bg-[#f4f5fb] text-slate-700 text-[10.5px] font-semibold uppercase">
+                          {mv.type}
+                        </span>
+                      </td>
+                      <td className="px-3 py-3 text-slate-700">{mv.ref} ({mv.party})</td>
+                      <td className="px-3 py-3 text-right font-semibold text-emerald-600">{mv.qty_in > 0 ? `+${mv.qty_in} ${mv.unit || ''}` : '—'}</td>
+                      <td className="px-3 py-3 text-right font-semibold text-rose-500">{mv.qty_out > 0 ? `${mv.qty_out} ${mv.unit || ''}` : '—'}</td>
+                      <td className="px-5 py-3 text-right font-semibold text-slate-800">{m(mv.unit_cost)}</td>
+                    </tr>
+                  ))}
+                  {(!selVariantId || pagedMoves.length === 0) && (
+                    <tr>
+                      <td colSpan={6} className="px-5 py-10 text-center text-xs text-slate-400">
+                        {selVariantId ? 'No movements recorded for this product.' : 'Select a product above to view its full purchase, sales & return history.'}
+                      </td>
+                    </tr>
+                  )}
+                </tbody>
+              </table>
+            </div>
+            {moves.length > 0 && (
+              <div className="px-5 py-3 border-t border-[#f1f3f9] flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500">
+                <div className="flex items-center gap-2">
+                  <span>Rows</span>
+                  <select value={movePerPage} onChange={(e) => { setMovePerPage(Number(e.target.value)); setMovePage(1); }} className="px-2 py-1 rounded-lg bg-[#f8f9fc] border border-[#eceef5] text-xs">
+                    <option value={10}>10</option>
+                    <option value={25}>25</option>
+                    <option value={50}>50</option>
+                  </select>
+                  <span>Showing {(safeMovePage - 1) * movePerPage + 1}–{Math.min(safeMovePage * movePerPage, moves.length)} of {moves.length}</span>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <button type="button" disabled={safeMovePage <= 1} onClick={() => setMovePage(Math.max(1, safeMovePage - 1))} className="px-2.5 py-1 rounded-lg border border-[#eceef5] bg-white disabled:opacity-40 font-semibold">Prev</button>
+                  <span className="px-2 font-semibold text-slate-700">{safeMovePage} / {moveTotalPages}</span>
+                  <button type="button" disabled={safeMovePage >= moveTotalPages} onClick={() => setMovePage(Math.min(moveTotalPages, safeMovePage + 1))} className="px-2.5 py-1 rounded-lg border border-[#eceef5] bg-white disabled:opacity-40 font-semibold">Next</button>
+                </div>
+              </div>
+            )}
           </div>
         </div>
       )}
@@ -483,14 +718,14 @@ export default function ReportsPage() {
         <div className="space-y-5">
           <div
             className={`p-4 rounded-2xl border flex flex-wrap items-center justify-between gap-3 ${
-              opening.totals.is_balanced ? 'bg-emerald-50/70 border-emerald-200/80' : 'bg-rose-50/70 border-rose-200/80'
+              opening.totals.is_balanced ? 'bg-emerald-50/70 border-emerald-200/80' : 'bg-amber-50/70 border-amber-200/80'
             }`}
           >
             <div className="flex items-center gap-3">
               {opening.totals.is_balanced ? (
                 <CheckCircle2 className="w-5 h-5 text-emerald-600 shrink-0" />
               ) : (
-                <AlertTriangle className="w-5 h-5 text-rose-600 shrink-0" />
+                <AlertTriangle className="w-5 h-5 text-amber-600 shrink-0" />
               )}
               <div>
                 <div className="font-bold text-sm text-slate-900">
@@ -498,10 +733,10 @@ export default function ReportsPage() {
                     ? `Opening Locked (${opening.opening_entry.voucher_no} on ${opening.opening_entry.date})`
                     : opening.totals.is_balanced
                     ? 'Opening Assets − Liabilities = Opening Capital (Balanced)'
-                    : `Unbalanced Opening: Difference of ৳ ${opening.totals.difference.toLocaleString()}`}
+                    : `Opening Difference: ${m(opening.totals.difference)}`}
                 </div>
                 <div className="text-xs text-slate-600 tabular-nums mt-0.5">
-                  Assets ৳ {opening.totals.total_assets.toLocaleString()} − Liabilities ৳ {opening.totals.total_liabilities.toLocaleString()} = Net Worth ৳ {opening.totals.net_worth.toLocaleString()} · Opening Capital ৳ {opening.totals.opening_capital.toLocaleString()}
+                  Assets {m(opening.totals.total_assets)} − Liabilities {m(opening.totals.total_liabilities)} = Net Worth {m(opening.totals.net_worth)} · Opening Capital {m(opening.totals.opening_capital)}
                 </div>
               </div>
             </div>
@@ -518,21 +753,21 @@ export default function ReportsPage() {
           </div>
 
           <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3 tabular-nums">
-            <div className="bg-white p-4 rounded-2xl border border-[#eef0f6]"><div className="text-[11px] font-medium text-slate-400">Opening Stock</div><div className="text-base font-extrabold text-slate-900 mt-1">৳ {opening.totals.stock.toLocaleString()}</div></div>
-            <div className="bg-white p-4 rounded-2xl border border-[#eef0f6]"><div className="text-[11px] font-medium text-slate-400">Cash &amp; MFS</div><div className="text-base font-extrabold text-slate-900 mt-1">৳ {opening.totals.cash_mfs.toLocaleString()}</div></div>
-            <div className="bg-white p-4 rounded-2xl border border-[#eef0f6]"><div className="text-[11px] font-medium text-slate-400">Customer Dues</div><div className="text-base font-extrabold text-slate-900 mt-1">৳ {opening.totals.customer_dues.toLocaleString()}</div></div>
-            <div className="bg-white p-4 rounded-2xl border border-[#eef0f6]"><div className="text-[11px] font-medium text-slate-400">Fixed Assets</div><div className="text-base font-extrabold text-slate-900 mt-1">৳ {opening.totals.fixed_assets.toLocaleString()}</div></div>
-            <div className="bg-white p-4 rounded-2xl border border-[#eef0f6]"><div className="text-[11px] font-medium text-slate-400">Supplier Dues</div><div className="text-base font-extrabold text-rose-600 mt-1">৳ {opening.totals.total_liabilities.toLocaleString()}</div></div>
-            <div className="bg-white p-4 rounded-2xl border border-[#eef0f6]"><div className="text-[11px] font-medium text-slate-400">Opening Capital</div><div className="text-base font-extrabold text-emerald-600 mt-1">৳ {opening.totals.opening_capital.toLocaleString()}</div></div>
+            <div className="bg-white p-4 rounded-2xl border border-[#eef0f6]"><div className="text-[11px] font-medium text-slate-400">Opening Stock</div><div className="text-base font-extrabold text-slate-900 mt-1">{m(opening.totals.stock)}</div></div>
+            <div className="bg-white p-4 rounded-2xl border border-[#eef0f6]"><div className="text-[11px] font-medium text-slate-400">Cash &amp; MFS</div><div className="text-base font-extrabold text-slate-900 mt-1">{m(opening.totals.cash_mfs)}</div></div>
+            <div className="bg-white p-4 rounded-2xl border border-[#eef0f6]"><div className="text-[11px] font-medium text-slate-400">Customer Dues</div><div className="text-base font-extrabold text-slate-900 mt-1">{m(opening.totals.customer_dues)}</div></div>
+            <div className="bg-white p-4 rounded-2xl border border-[#eef0f6]"><div className="text-[11px] font-medium text-slate-400">Fixed Assets</div><div className="text-base font-extrabold text-slate-900 mt-1">{m(opening.totals.fixed_assets)}</div></div>
+            <div className="bg-white p-4 rounded-2xl border border-[#eef0f6]"><div className="text-[11px] font-medium text-slate-400">Supplier Dues</div><div className="text-base font-extrabold text-rose-600 mt-1">{m(opening.totals.total_liabilities)}</div></div>
+            <div className="bg-white p-4 rounded-2xl border border-[#eef0f6]"><div className="text-[11px] font-medium text-slate-400">Opening Capital</div><div className="text-base font-extrabold text-emerald-600 mt-1">{m(opening.totals.opening_capital)}</div></div>
           </div>
 
           <div className="bg-white rounded-2xl border border-[#eef0f6] shadow-[0_2px_10px_rgba(15,23,42,0.025)] overflow-hidden">
             <div className="px-5 py-4 border-b border-[#f1f3f9] text-sm font-bold text-slate-900">
-              Opening Stock Items ({opening.stock_items.length})
+              Opening Stock Items ({openStockItems.length})
             </div>
-            <div className="overflow-x-auto max-h-96 overflow-y-auto">
+            <div className="overflow-x-auto">
               <table className="w-full text-[13px] text-left">
-                <thead className="bg-white border-b border-[#f1f3f9] text-[11px] font-semibold text-slate-400 uppercase tracking-wide sticky top-0">
+                <thead className="bg-[#f8f9fc] border-b border-[#f1f3f9] text-[10.5px] font-semibold text-slate-400 uppercase tracking-wide">
                   <tr>
                     <th className="px-5 py-3">Product</th>
                     <th className="px-3 py-3">Variant</th>
@@ -542,18 +777,41 @@ export default function ReportsPage() {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[#f5f6fa] tabular-nums">
-                  {opening.stock_items.map((it) => (
+                  {pagedOpenStock.map((it) => (
                     <tr key={it.id} className="hover:bg-[#f8f9fc]">
                       <td className="px-5 py-2.5 font-semibold text-slate-800">{it.product_name}</td>
                       <td className="px-3 py-2.5 text-slate-500 text-xs">{it.variant_name}</td>
                       <td className="px-3 py-2.5 text-right">{formatStockQty(it.qty, it.unit, gojPerCoil)}</td>
-                      <td className="px-3 py-2.5 text-right">৳ {Number(it.unit_cost).toFixed(2)}</td>
-                      <td className="px-5 py-2.5 text-right font-bold text-slate-900">৳ {Number(it.value).toFixed(2)}</td>
+                      <td className="px-3 py-2.5 text-right">{m(it.unit_cost)}</td>
+                      <td className="px-5 py-2.5 text-right font-bold text-slate-900">{m(it.value)}</td>
                     </tr>
                   ))}
+                  {pagedOpenStock.length === 0 && (
+                    <tr>
+                      <td colSpan={5} className="px-5 py-8 text-center text-xs text-slate-400">No opening stock items.</td>
+                    </tr>
+                  )}
                 </tbody>
               </table>
             </div>
+            {openStockItems.length > 0 && (
+              <div className="px-5 py-3 border-t border-[#f1f3f9] flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 print:hidden">
+                <div className="flex items-center gap-2">
+                  <span>Rows</span>
+                  <select value={openPerPage} onChange={(e) => { setOpenPerPage(Number(e.target.value)); setOpenPage(1); }} className="px-2 py-1 rounded-lg bg-[#f8f9fc] border border-[#eceef5] text-xs">
+                    <option value={10}>10</option>
+                    <option value={25}>25</option>
+                    <option value={50}>50</option>
+                  </select>
+                  <span>Showing {(safeOpenPage - 1) * openPerPage + 1}–{Math.min(safeOpenPage * openPerPage, openStockItems.length)} of {openStockItems.length}</span>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <button type="button" disabled={safeOpenPage <= 1} onClick={() => setOpenPage(Math.max(1, safeOpenPage - 1))} className="px-2.5 py-1 rounded-lg border border-[#eceef5] bg-white disabled:opacity-40 font-semibold">Prev</button>
+                  <span className="px-2 font-semibold text-slate-700">{safeOpenPage} / {openTotalPages}</span>
+                  <button type="button" disabled={safeOpenPage >= openTotalPages} onClick={() => setOpenPage(Math.min(openTotalPages, safeOpenPage + 1))} className="px-2.5 py-1 rounded-lg border border-[#eceef5] bg-white disabled:opacity-40 font-semibold">Next</button>
+                </div>
+              </div>
+            )}
           </div>
         </div>
       )}

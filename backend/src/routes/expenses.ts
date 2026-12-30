@@ -28,7 +28,10 @@ expenses.post('/categories', async (c) => {
   const body = await c.req.json<{ name: string; accounting_type?: string }>();
   const name = (body.name || '').trim();
   if (!name) return c.json({ error: 'Category name required' }, 400);
-  const accountingType = body.accounting_type === 'fixed_asset' ? 'fixed_asset' : 'operating_expense';
+  const accountingType =
+    body.accounting_type === 'fixed_asset' || body.accounting_type === 'security_deposit'
+      ? body.accounting_type
+      : 'operating_expense';
   try {
     const res = await c.env.DB.prepare(
       'INSERT INTO expense_categories (name, accounting_type) VALUES (?, ?)'
@@ -51,9 +54,18 @@ expenses.get('/', async (c) => {
 
   let totalOperating = 0;
   let totalFixedAsset = 0;
+  let totalSecurityDeposit = 0;
+  let totalOwnerDrawing = 0;
   for (const r of results) {
-    if (r.accounting_type === 'fixed_asset') totalFixedAsset += Number(r.amount || 0);
-    else totalOperating += Number(r.amount || 0);
+    const amt = Number(r.amount || 0);
+    if (r.accounting_type === 'fixed_asset') totalFixedAsset += amt;
+    else if (r.accounting_type === 'security_deposit') totalSecurityDeposit += amt;
+    else if (r.accounting_type === 'owner_drawing') totalOwnerDrawing += amt;
+    else if (r.accounting_type === 'owner_capital') {
+      // owner_capital is an inflow, not an operating expense
+    } else {
+      totalOperating += amt;
+    }
   }
 
   return c.json({
@@ -61,7 +73,9 @@ expenses.get('/', async (c) => {
     summary: {
       total_operating_expense: +totalOperating.toFixed(2),
       total_fixed_asset: +totalFixedAsset.toFixed(2),
-      grand_total: +(totalOperating + totalFixedAsset).toFixed(2),
+      total_security_deposit: +totalSecurityDeposit.toFixed(2),
+      total_owner_drawing: +totalOwnerDrawing.toFixed(2),
+      grand_total: +(totalOperating + totalFixedAsset + totalSecurityDeposit + totalOwnerDrawing).toFixed(2),
     },
   });
 });
@@ -77,8 +91,8 @@ expenses.post('/', async (c) => {
     note?: string;
   }>();
 
-  const amount = Number(body.amount || 0);
-  if (amount <= 0) return c.json({ error: 'Amount must be > 0' }, 400);
+  const amount = Math.round(Number(body.amount || 0) * 100) / 100;
+  if (!Number.isFinite(amount) || amount <= 0) return c.json({ error: 'Amount must be > 0' }, 400);
   const category = (body.category || '').trim();
   if (!category) return c.json({ error: 'Category is required' }, 400);
 
@@ -86,7 +100,16 @@ expenses.post('/', async (c) => {
     ? (body.accounting_type as string)
     : 'operating_expense';
   const accountId = Number(body.account_id || 1);
-  const date = body.date || new Date().toISOString().slice(0, 10);
+  const acc = await c.env.DB.prepare('SELECT id FROM accounts WHERE id = ?').bind(accountId).first();
+  if (!acc) return c.json({ error: 'Invalid account' }, 400);
+
+  const date = (body.date || new Date().toISOString().slice(0, 10)).slice(0, 10);
+  try {
+    await assertPeriodOpen(c.env.DB, date);
+  } catch (err) {
+    return c.json({ error: err instanceof Error ? err.message : 'Accounting period is locked' }, 400);
+  }
+
   const note = (body.note || '').trim();
 
   const res = await c.env.DB.prepare(
@@ -96,26 +119,27 @@ expenses.post('/', async (c) => {
     .bind(date, category, accountingType, amount, accountId, String(accountId), note, user.id)
     .run();
 
-  const expenseId = res.meta.last_row_id;
+  const expenseId = Number(res.meta.last_row_id);
   const isInflow = accountingType === 'owner_capital';
 
-  await c.env.DB.prepare(`UPDATE accounts SET opening_balance = opening_balance ${isInflow ? '+' : '-'} ? WHERE id = ?`)
-    .bind(amount, accountId)
-    .run();
   await c.env.DB.prepare(
     "INSERT INTO account_transactions (account_id, date, direction, category, amount, ref_type, ref_id, note, user_id) VALUES (?, ?, ?, ?, ?, 'expense', ?, ?, ?)"
   )
     .bind(accountId, date, isInflow ? 'in' : 'out', accountingType, amount, expenseId, `${category}${note ? ': ' + note : ''}`, user.id)
     .run();
 
+  await syncAccountBalances(c.env.DB);
+  await logAudit(c.env.DB, user.id, 'create', 'expenses', expenseId, JSON.stringify({ date, category, accounting_type: accountingType, amount, account_id: accountId, note }));
+
   return c.json({ id: expenseId }, 201);
 });
 
 expenses.put('/:id', async (c) => {
+  const user = c.get('user');
   const id = Number(c.req.param('id'));
-  const existing = await c.env.DB.prepare('SELECT amount, account_id, accounting_type FROM expenses WHERE id = ?')
+  const existing = await c.env.DB.prepare('SELECT date, amount, account_id, accounting_type, category FROM expenses WHERE id = ?')
     .bind(id)
-    .first<{ amount: number; account_id: number; accounting_type: string }>();
+    .first<{ date: string; amount: number; account_id: number; accounting_type: string; category: string }>();
   if (!existing) return c.json({ error: 'Expense not found' }, 404);
 
   const body = await c.req.json<{
@@ -127,8 +151,8 @@ expenses.put('/:id', async (c) => {
     note?: string;
   }>();
 
-  const amount = Number(body.amount || 0);
-  if (amount <= 0) return c.json({ error: 'Amount must be > 0' }, 400);
+  const amount = Math.round(Number(body.amount || 0) * 100) / 100;
+  if (!Number.isFinite(amount) || amount <= 0) return c.json({ error: 'Amount must be > 0' }, 400);
   const category = (body.category || '').trim();
   if (!category) return c.json({ error: 'Category is required' }, 400);
 
@@ -136,49 +160,60 @@ expenses.put('/:id', async (c) => {
     ? (body.accounting_type as string)
     : 'operating_expense';
   const accountId = Number(body.account_id || 1);
-  const date = body.date || new Date().toISOString().slice(0, 10);
-  const note = (body.note || '').trim();
+  const acc = await c.env.DB.prepare('SELECT id FROM accounts WHERE id = ?').bind(accountId).first();
+  if (!acc) return c.json({ error: 'Invalid account' }, 400);
 
-  // Reverse old balance effect
-  if (existing.account_id) {
-    const wasInflow = existing.accounting_type === 'owner_capital';
-    await c.env.DB.prepare(`UPDATE accounts SET opening_balance = opening_balance ${wasInflow ? '-' : '+'} ? WHERE id = ?`)
-      .bind(existing.amount, existing.account_id)
-      .run();
+  const date = (body.date || new Date().toISOString().slice(0, 10)).slice(0, 10);
+  try {
+    await assertPeriodOpen(c.env.DB, existing.date);
+    if (date !== existing.date) await assertPeriodOpen(c.env.DB, date);
+  } catch (err) {
+    return c.json({ error: err instanceof Error ? err.message : 'Accounting period is locked' }, 400);
   }
 
-  // Apply new balance effect
+  const note = (body.note || '').trim();
   const isInflow = accountingType === 'owner_capital';
-  await c.env.DB.prepare(`UPDATE accounts SET opening_balance = opening_balance ${isInflow ? '+' : '-'} ? WHERE id = ?`)
-    .bind(amount, accountId)
-    .run();
 
   await c.env.DB.prepare(
-    'UPDATE expenses SET date = ?, category = ?, accounting_type = ?, amount = ?, account_id = ?, note = ? WHERE id = ?'
+    'UPDATE expenses SET date = ?, category = ?, accounting_type = ?, amount = ?, account_id = ?, paid_by = ?, note = ? WHERE id = ?'
   )
-    .bind(date, category, accountingType, amount, accountId, note, id)
+    .bind(date, category, accountingType, amount, accountId, String(accountId), note, id)
     .run();
+
+  await c.env.DB.prepare("DELETE FROM account_transactions WHERE ref_type = 'expense' AND ref_id = ?").bind(id).run();
+  await c.env.DB.prepare(
+    "INSERT INTO account_transactions (account_id, date, direction, category, amount, ref_type, ref_id, note, user_id) VALUES (?, ?, ?, ?, ?, 'expense', ?, ?, ?)"
+  )
+    .bind(accountId, date, isInflow ? 'in' : 'out', accountingType, amount, id, `${category}${note ? ': ' + note : ''}`, user.id)
+    .run();
+
+  await syncAccountBalances(c.env.DB);
+  await logAudit(c.env.DB, user.id, 'edit', 'expenses', id, JSON.stringify({ old: existing, next: { date, category, accounting_type: accountingType, amount, account_id: accountId, note } }));
 
   return c.json({ ok: true });
 });
 
 expenses.delete('/:id', async (c) => {
+  const user = c.get('user');
   const id = Number(c.req.param('id'));
-  const existing = await c.env.DB.prepare('SELECT amount, account_id, accounting_type FROM expenses WHERE id = ?')
+  const existing = await c.env.DB.prepare('SELECT date, category, amount, account_id, accounting_type, note FROM expenses WHERE id = ?')
     .bind(id)
-    .first<{ amount: number; account_id: number; accounting_type: string }>();
+    .first<{ date: string; category: string; amount: number; account_id: number; accounting_type: string; note: string }>();
   if (!existing) return c.json({ error: 'Expense not found' }, 404);
 
-  if (existing.account_id) {
-    const wasInflow = existing.accounting_type === 'owner_capital';
-    await c.env.DB.prepare(
-      `UPDATE accounts SET opening_balance = ROUND(opening_balance ${wasInflow ? '-' : '+'} ?, 2) WHERE id = ?`
-    )
-      .bind(existing.amount, existing.account_id)
-      .run();
+  try {
+    await assertPeriodOpen(c.env.DB, existing.date);
+  } catch (err) {
+    return c.json({ error: err instanceof Error ? err.message : 'Accounting period is locked' }, 400);
   }
-  await c.env.DB.prepare("DELETE FROM account_transactions WHERE ref_type = 'expense' AND ref_id = ?").bind(id).run();
-  await c.env.DB.prepare('DELETE FROM expenses WHERE id = ?').bind(id).run();
+
+  await c.env.DB.batch([
+    c.env.DB.prepare("DELETE FROM account_transactions WHERE ref_type = 'expense' AND ref_id = ?").bind(id),
+    c.env.DB.prepare('DELETE FROM expenses WHERE id = ?').bind(id),
+  ]);
+
+  await syncAccountBalances(c.env.DB);
+  await logAudit(c.env.DB, user.id, 'delete', 'expenses', id, JSON.stringify(existing));
 
   return c.json({ ok: true });
 });
@@ -214,10 +249,15 @@ expenses.post('/staff/:id/pay', async (c) => {
   const staffId = Number(c.req.param('id'));
   const user = c.get('user');
   const body = await c.req.json<{ amount: number; payment_type?: string; account_id?: number; date?: string; note?: string }>();
-  const amount = Number(body.amount || 0);
-  if (amount <= 0) return c.json({ error: 'Amount must be > 0' }, 400);
+  const amount = Math.round(Number(body.amount || 0) * 100) / 100;
+  if (!Number.isFinite(amount) || amount <= 0) return c.json({ error: 'Amount must be > 0' }, 400);
   const accountId = Number(body.account_id || 1);
-  const date = body.date || new Date().toISOString().slice(0, 10);
+  const date = (body.date || new Date().toISOString().slice(0, 10)).slice(0, 10);
+  try {
+    await assertPeriodOpen(c.env.DB, date);
+  } catch (err) {
+    return c.json({ error: err instanceof Error ? err.message : 'Accounting period is locked' }, 400);
+  }
   const paymentType = body.payment_type === 'salary' ? 'salary' : 'advance';
 
   const staff = await c.env.DB.prepare('SELECT name FROM staff_members WHERE id = ?').bind(staffId).first<{ name: string }>();
@@ -229,13 +269,14 @@ expenses.post('/staff/:id/pay', async (c) => {
     .bind(staffId, date, paymentType, amount, accountId, (body.note || '').trim())
     .run();
 
-  await c.env.DB.prepare(
+  const expRes = await c.env.DB.prepare(
     "INSERT INTO expenses (date, category, accounting_type, amount, account_id, paid_by, note, user_id) VALUES (?, 'Salary', 'operating_expense', ?, ?, ?, ?, ?)"
   )
     .bind(date, amount, accountId, String(accountId), `${staffName} (${paymentType})${body.note ? ': ' + body.note : ''}`, user.id)
     .run();
 
-  await c.env.DB.prepare('UPDATE accounts SET opening_balance = opening_balance - ? WHERE id = ?').bind(amount, accountId).run();
+  await syncAccountBalances(c.env.DB);
+  await logAudit(c.env.DB, user.id, 'staff_pay', 'expenses', Number(expRes.meta.last_row_id), JSON.stringify({ staff_id: staffId, staff_name: staffName, payment_type: paymentType, amount, date }));
   return c.json({ ok: true }, 201);
 });
 
@@ -274,14 +315,21 @@ expenses.post('/bills/:id/pay', async (c) => {
 
   const date = new Date().toISOString().slice(0, 10);
   const month = date.slice(0, 7);
+  try {
+    await assertPeriodOpen(c.env.DB, date);
+  } catch (err) {
+    return c.json({ error: err instanceof Error ? err.message : 'Accounting period is locked' }, 400);
+  }
 
-  await c.env.DB.prepare(
+  const expRes = await c.env.DB.prepare(
     "INSERT INTO expenses (date, category, accounting_type, amount, account_id, paid_by, note, user_id) VALUES (?, ?, 'operating_expense', ?, ?, ?, ?, ?)"
   )
     .bind(date, bill.category, bill.amount, bill.account_id, String(bill.account_id), `Monthly bill: ${bill.name} (${month})`, user.id)
     .run();
-  await c.env.DB.prepare('UPDATE accounts SET opening_balance = opening_balance - ? WHERE id = ?').bind(bill.amount, bill.account_id).run();
   await c.env.DB.prepare('UPDATE recurring_bills SET last_paid_month = ? WHERE id = ?').bind(month, id).run();
+
+  await syncAccountBalances(c.env.DB);
+  await logAudit(c.env.DB, user.id, 'bill_pay', 'expenses', Number(expRes.meta.last_row_id), JSON.stringify({ bill_id: id, name: bill.name, amount: bill.amount, month }));
 
   return c.json({ ok: true });
 });
