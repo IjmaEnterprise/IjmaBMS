@@ -5,6 +5,13 @@ import { getPreviousDueForMemo, recalculatePartyLedger } from '../lib/partyLedge
 import { syncAccountBalances } from '../lib/cashflow';
 import { logAudit } from '../lib/audit';
 import {
+  enableOrSyncCustomerShare,
+  getCustomerShareStatus,
+  regenerateCustomerShare,
+  revokeCustomerShare,
+  triggerCustomerShareAutoSync,
+} from '../lib/customerShare';
+import {
   autoAllocateFifo,
   computeMemoAllocationSummary,
   getAllocationsByPaymentForParty,
@@ -183,6 +190,7 @@ parties.patch('/customers/:id', requireRole('admin', 'accounts'), async (c) => {
     await recalculatePartyLedger(c.env.DB, 'customer', [id]);
   }
   await logAudit(c.env.DB, user.id, 'edit', 'customers', id, JSON.stringify(body));
+  triggerCustomerShareAutoSync(c.env.DB, c.env, id, c.executionCtx);
 
   return c.json({ ok: true });
 });
@@ -638,6 +646,9 @@ parties.post('/:type/:id/payments', requireRole('admin', 'accounts', 'sales'), a
     paymentId,
     JSON.stringify({ party_type: type, party_id: id, party_name: partyRow.name, amount, account_id: accountId, paid_at: paidAt, allocations: resolvedAllocs })
   );
+  if (type === 'customer') {
+    triggerCustomerShareAutoSync(c.env.DB, c.env, id, c.executionCtx);
+  }
 
   return c.json(
     {
@@ -712,6 +723,9 @@ parties.delete('/:type/:id/payments/:payId', requireRole('admin'), async (c) => 
     payId,
     JSON.stringify({ party_type: type, party_id: id, amount: pay.amount, paid_at: pay.paid_at, note: pay.note, reason })
   );
+  if (type === 'customer') {
+    triggerCustomerShareAutoSync(c.env.DB, c.env, id, c.executionCtx);
+  }
 
   return c.json({ ok: true, deleted_payment_id: payId });
 });
@@ -761,6 +775,9 @@ parties.post('/:type/:id/payments/:payId/allocate', requireRole('admin', 'accoun
       payId,
       JSON.stringify({ party_type: type, party_id: id, allocations: resolved.allocations })
     );
+    if (type === 'customer') {
+      triggerCustomerShareAutoSync(c.env.DB, c.env, id, c.executionCtx);
+    }
 
     return c.json({
       ok: true,
@@ -772,6 +789,51 @@ parties.post('/:type/:id/payments/:payId/allocate', requireRole('admin', 'accoun
   } catch (err) {
     return c.json({ error: err instanceof Error ? err.message : 'Allocation failed' }, 400);
   }
+});
+
+// --- Isolated Cloudflare Customer Share Portal Controls ---
+parties.get('/customer/:id/share', requireRole('admin', 'accounts'), async (c) => {
+  const id = Number(c.req.param('id'));
+  if (!id) return c.json({ error: 'Invalid customer id' }, 400);
+  const exists = await c.env.DB.prepare('SELECT id FROM customers WHERE id = ?').bind(id).first();
+  if (!exists) return c.json({ error: 'Customer not found' }, 404);
+  const status = await getCustomerShareStatus(c.env.DB, c.env, id);
+  return c.json(status);
+});
+
+parties.post('/customer/:id/share', requireRole('admin', 'accounts'), async (c) => {
+  const user = c.get('user');
+  const id = Number(c.req.param('id'));
+  if (!id) return c.json({ error: 'Invalid customer id' }, 400);
+  const exists = await c.env.DB.prepare('SELECT id, name FROM customers WHERE id = ?')
+    .bind(id)
+    .first<{ id: number; name: string }>();
+  if (!exists) return c.json({ error: 'Customer not found' }, 404);
+  const res = await enableOrSyncCustomerShare(c.env.DB, c.env, id);
+  await logAudit(c.env.DB, user.id, 'share_sync', 'customer_share_links', id, JSON.stringify({ name: exists.name, sync_ok: res.sync_ok }));
+  return c.json(res);
+});
+
+parties.post('/customer/:id/share/regenerate', requireRole('admin', 'accounts'), async (c) => {
+  const user = c.get('user');
+  const id = Number(c.req.param('id'));
+  if (!id) return c.json({ error: 'Invalid customer id' }, 400);
+  const exists = await c.env.DB.prepare('SELECT id, name FROM customers WHERE id = ?')
+    .bind(id)
+    .first<{ id: number; name: string }>();
+  if (!exists) return c.json({ error: 'Customer not found' }, 404);
+  const res = await regenerateCustomerShare(c.env.DB, c.env, id);
+  await logAudit(c.env.DB, user.id, 'share_regenerate', 'customer_share_links', id, JSON.stringify({ name: exists.name, sync_ok: res.sync_ok }));
+  return c.json(res);
+});
+
+parties.delete('/customer/:id/share', requireRole('admin', 'accounts'), async (c) => {
+  const user = c.get('user');
+  const id = Number(c.req.param('id'));
+  if (!id) return c.json({ error: 'Invalid customer id' }, 400);
+  const res = await revokeCustomerShare(c.env.DB, c.env, id);
+  await logAudit(c.env.DB, user.id, 'share_revoke', 'customer_share_links', id, JSON.stringify({ revoke_warning: res.revoke_warning }));
+  return c.json(res);
 });
 
 export default parties;

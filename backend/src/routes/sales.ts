@@ -4,6 +4,7 @@ import { recalculateVariants } from '../lib/inventory';
 import { assertPeriodOpen } from '../lib/journal';
 import { logAudit } from '../lib/audit';
 import { syncAccountBalances } from '../lib/cashflow';
+import { triggerCustomerShareAutoSync } from '../lib/customerShare';
 import { getGojPerCoil, resolveLinePricing, toDisplaySaleItem } from '../lib/units';
 import { computeAllPartyMemosLedger, getMemoLedgerSnapshot, getPreviousDueForMemo, recalculatePartyLedger } from '../lib/partyLedger';
 import {
@@ -441,6 +442,9 @@ sales.post('/', requireRole('admin', 'sales', 'accounts'), async (c) => {
     saleId,
     JSON.stringify({ memo_no: memoNo, date, customer_id: body.customer_id || null, net_total: netTotal, paid_amount: paidAmount })
   );
+  if (body.customer_id) {
+    triggerCustomerShareAutoSync(c.env.DB, c.env, body.customer_id, c.executionCtx);
+  }
 
   if (body.draft_id && Number(body.draft_id) > 0) {
     try {
@@ -1323,6 +1327,10 @@ sales.put('/:id', requireRole('admin', 'sales', 'accounts'), async (c) => {
       profit_delta: recalc.profit_delta,
     })
   );
+  if (old.customer_id) triggerCustomerShareAutoSync(c.env.DB, c.env, old.customer_id, c.executionCtx);
+  if (body.customer_id && body.customer_id !== old.customer_id) {
+    triggerCustomerShareAutoSync(c.env.DB, c.env, body.customer_id, c.executionCtx);
+  }
 
   return c.json({
     id,
@@ -1426,6 +1434,9 @@ sales.delete('/:id', requireRole('admin'), async (c) => {
       reason,
     })
   );
+  if (old.customer_id) {
+    triggerCustomerShareAutoSync(c.env.DB, c.env, old.customer_id, c.executionCtx);
+  }
 
   return c.json({ ok: true, deleted_memo_no: old.memo_no, party_recalc: partyRecalc });
 });

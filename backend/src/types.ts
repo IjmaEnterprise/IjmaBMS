@@ -4,6 +4,8 @@ export type Lang = 'en' | 'bn';
 export interface Env {
   DB: D1Database;
   JWT_SECRET: string;
+  CUSTOMER_PORTAL_URL?: string;
+  PORTAL_SYNC_SECRET?: string;
 }
 
 export interface JwtUser {

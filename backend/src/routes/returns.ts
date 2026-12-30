@@ -8,6 +8,7 @@ import { recalculatePartyLedger } from '../lib/partyLedger';
 import { assertStockAvailable, StockShortageError } from '../lib/stockGuard';
 import { syncAccountBalances } from '../lib/cashflow';
 import { logAudit } from '../lib/audit';
+import { triggerCustomerShareAutoSync } from '../lib/customerShare';
 
 const returns = new Hono<{ Bindings: Env; Variables: AppVariables }>();
 returns.use('*', authMiddleware);
@@ -380,6 +381,9 @@ returns.post('/', async (c) => {
       refund_method: refundMethod,
     })
   );
+  if (returnType === 'sale_return' && partyId) {
+    triggerCustomerShareAutoSync(c.env.DB, c.env, partyId, c.executionCtx);
+  }
 
   return c.json({ id: returnId, total_amount: totalAmount, party_recalc: partyRecalc }, 201);
 });
@@ -467,6 +471,9 @@ returns.delete('/:id', requireRole('admin'), async (c) => {
       reason,
     })
   );
+  if (row.return_type === 'sale_return' && row.party_id) {
+    triggerCustomerShareAutoSync(c.env.DB, c.env, row.party_id, c.executionCtx);
+  }
 
   return c.json({ ok: true, deleted_id: id, party_recalc: partyRecalc });
 });

@@ -26,6 +26,13 @@ import {
   ShoppingBag,
   Receipt,
   Sparkles,
+  Share2,
+  Copy,
+  Check,
+  RefreshCw,
+  ExternalLink,
+  ShieldOff,
+  MessageCircle,
 } from 'lucide-react';
 import { api, isNetworkError } from '../api';
 import { useAuth } from '../AuthContext';
@@ -98,6 +105,17 @@ interface PartyLedgerSummary {
   payment_count: number;
   total_profit: number | null;
   profit_margin_pct: number | null;
+}
+
+interface CustomerShareStatus {
+  is_active: boolean;
+  portal_configured: boolean;
+  url: string;
+  last_synced_at: string | null;
+  last_sync_status: string;
+  last_sync_error: string;
+  sync_ok?: boolean;
+  sync_error?: string;
 }
 
 interface UnifiedTxRow {
@@ -175,6 +193,10 @@ export default function CustomersPage() {
   const [ledgerSummary, setLedgerSummary] = useState<PartyLedgerSummary | null>(null);
   const [ledgerLoading, setLedgerLoading] = useState(false);
   const [showPayDrawer, setShowPayDrawer] = useState(false);
+  const [showSharePanel, setShowSharePanel] = useState(false);
+  const [shareStatus, setShareStatus] = useState<CustomerShareStatus | null>(null);
+  const [shareBusy, setShareBusy] = useState(false);
+  const [shareCopied, setShareCopied] = useState(false);
   const [ledgerTab, setLedgerTab] = useState<'all' | 'memos' | 'history'>('all');
   const [ledgerSearch, setLedgerSearch] = useState('');
   const [ledgerPage, setLedgerPage] = useState(1);
@@ -256,6 +278,9 @@ export default function CustomersPage() {
     setLedgerSummary(null);
     setLedgerLoading(true);
     setShowPayDrawer(openPaymentForm);
+    setShowSharePanel(false);
+    setShareStatus(null);
+    setShareCopied(false);
     setLedgerTab('all');
     setLedgerSearch('');
     setLedgerPage(1);
@@ -275,16 +300,20 @@ export default function CustomersPage() {
     });
     try {
       const pType = targetTab === 'suppliers' ? 'supplier' : 'customer';
-      const [payRes, accRes] = await Promise.all([
+      const [payRes, accRes, shRes] = await Promise.all([
         api<{ items: PartyPaymentRow[]; memos: PartyMemoRow[]; summary?: PartyLedgerSummary }>(
           `/api/parties/${pType}/${p.id}/payments`
         ),
         api<{ accounts: { id: number; name: string }[] }>('/api/settings/accounts'),
+        pType === 'customer' && canEditParty
+          ? api<CustomerShareStatus>(`/api/parties/customer/${p.id}/share`).catch(() => null)
+          : Promise.resolve(null),
       ]);
       setPayments(payRes.items || []);
       setMemos(payRes.memos || []);
       setLedgerSummary(payRes.summary || null);
       setAccounts(accRes.accounts || []);
+      if (shRes) setShareStatus(shRes);
     } finally {
       setLedgerLoading(false);
     }
@@ -1378,6 +1407,25 @@ export default function CustomersPage() {
                     {showPayDrawer ? <X className="w-3.5 h-3.5" /> : <Wallet className="w-3.5 h-3.5" />}
                     {showPayDrawer ? 'Cancel' : isSup ? '+ Pay Supplier' : '+ Receive Payment'}
                   </button>
+                  {!isSup && canEditParty && (
+                    <button
+                      type="button"
+                      onClick={() => setShowSharePanel((v) => !v)}
+                      className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold transition ${
+                        showSharePanel
+                          ? 'bg-emerald-100 hover:bg-emerald-200 text-emerald-800 border border-emerald-400'
+                          : shareStatus?.is_active
+                          ? 'bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200'
+                          : 'bg-[#f4f5fb] hover:bg-indigo-50 text-slate-700 hover:text-indigo-600'
+                      }`}
+                    >
+                      <Share2 className="w-3.5 h-3.5" />
+                      <span>Share</span>
+                      {shareStatus?.is_active && !showSharePanel && (
+                        <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
+                      )}
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={printPartyStatement}
@@ -1396,6 +1444,223 @@ export default function CustomersPage() {
               </div>
 
               <div className="p-5 sm:p-6 overflow-y-auto space-y-5">
+                {/* Isolated Cloudflare Customer Share Link Panel */}
+                {!isSup && canEditParty && showSharePanel && (() => {
+                  const cleanPhone = (ledgerParty.phone || '').replace(/[^\d+]/g, '');
+                  const waPhone = cleanPhone.startsWith('+880')
+                    ? cleanPhone.slice(1)
+                    : cleanPhone.startsWith('880')
+                    ? cleanPhone
+                    : cleanPhone.startsWith('01')
+                    ? `88${cleanPhone}`
+                    : cleanPhone.replace(/^\+/, '');
+                  const balLine =
+                    advanceAmt > 0.005
+                      ? `অগ্রিম জমা: ৳${advanceAmt.toFixed(2)}`
+                      : currentDue > 0.005
+                      ? `বর্তমান বকেয়া: ৳${currentDue.toFixed(2)}`
+                      : 'হিসাব পরিশোধিত (৳0.00)';
+                  const waText = encodeURIComponent(
+                    `আসসালামু আলাইকুম ${ledgerParty.name},\nআপনার ক্রয়কৃত পণ্যের মেমো ও হিসাব দেখতে নিচের লিংকে ক্লিক করুন:\n${shareStatus?.url || ''}\n${balLine}`
+                  );
+                  const waHref = waPhone ? `https://wa.me/${waPhone}?text=${waText}` : `https://wa.me/?text=${waText}`;
+
+                  const handleCreateOrSync = async () => {
+                    if (shareBusy) return;
+                    setShareBusy(true);
+                    try {
+                      const res = await api<CustomerShareStatus>(`/api/parties/customer/${ledgerParty.id}/share`, {
+                        method: 'POST',
+                      });
+                      setShareStatus(res);
+                      if (res.sync_ok) {
+                        setPayNotice('Customer Khata synced to Cloudflare Share Portal!');
+                      }
+                    } catch (err) {
+                      alert(err instanceof Error ? err.message : 'Failed to sync share link');
+                    } finally {
+                      setShareBusy(false);
+                    }
+                  };
+
+                  const handleRegenerate = async () => {
+                    if (shareBusy) return;
+                    if (!confirm('Generate a brand-new share link?\n\nThe old link will stop working immediately.')) return;
+                    setShareBusy(true);
+                    try {
+                      const res = await api<CustomerShareStatus>(
+                        `/api/parties/customer/${ledgerParty.id}/share/regenerate`,
+                        { method: 'POST' }
+                      );
+                      setShareStatus(res);
+                      setShareCopied(false);
+                      if (res.sync_ok) setPayNotice('New share link generated & synced. Old link disabled.');
+                    } catch (err) {
+                      alert(err instanceof Error ? err.message : 'Failed to regenerate link');
+                    } finally {
+                      setShareBusy(false);
+                    }
+                  };
+
+                  const handleRevoke = async () => {
+                    if (shareBusy) return;
+                    if (!confirm(`Disable shared Khata link for "${ledgerParty.name}"?\n\nTheir snapshot will be deleted from the Cloudflare portal immediately.`)) return;
+                    setShareBusy(true);
+                    try {
+                      const res = await api<CustomerShareStatus>(`/api/parties/customer/${ledgerParty.id}/share`, {
+                        method: 'DELETE',
+                      });
+                      setShareStatus(res);
+                      setPayNotice('Share link disabled and removed from portal.');
+                    } catch (err) {
+                      alert(err instanceof Error ? err.message : 'Failed to disable share link');
+                    } finally {
+                      setShareBusy(false);
+                    }
+                  };
+
+                  const handleCopy = async () => {
+                    if (!shareStatus?.url) return;
+                    try {
+                      await navigator.clipboard.writeText(shareStatus.url);
+                      setShareCopied(true);
+                      setTimeout(() => setShareCopied(false), 2200);
+                    } catch {
+                      prompt('Copy customer share link:', shareStatus.url);
+                    }
+                  };
+
+                  return (
+                    <div className="rounded-2xl border border-emerald-200 bg-gradient-to-br from-emerald-50/60 via-white to-indigo-50/30 p-4 space-y-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2">
+                          <span className="w-7 h-7 rounded-xl bg-emerald-100 text-emerald-700 flex items-center justify-center">
+                            <Share2 className="w-3.5 h-3.5" />
+                          </span>
+                          <div>
+                            <div className="text-xs font-extrabold text-slate-900">
+                              Isolated Customer Khata Share Link
+                            </div>
+                            <div className="text-[11px] text-slate-500">
+                              Read-only Cloudflare page · Shows only this customer&apos;s memos, products &amp; payments (zero profit or shop data)
+                            </div>
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setShowSharePanel(false)}
+                          className="text-[11px] font-semibold text-slate-400 hover:text-slate-700"
+                        >
+                          Close
+                        </button>
+                      </div>
+
+                      {!shareStatus?.is_active ? (
+                        <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+                          <span className="text-xs text-slate-600">
+                            Sharing is currently <b>OFF</b> for {ledgerParty.name}.
+                          </span>
+                          <button
+                            type="button"
+                            disabled={shareBusy}
+                            onClick={handleCreateOrSync}
+                            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-xs font-bold shadow-sm transition"
+                          >
+                            <Share2 className="w-3.5 h-3.5" />
+                            {shareBusy ? 'Syncing to Portal...' : 'Create & Sync Share Link'}
+                          </button>
+                        </div>
+                      ) : (
+                        <div className="space-y-2.5">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <input
+                              type="text"
+                              readOnly
+                              value={shareStatus.url}
+                              onClick={(e) => (e.target as HTMLInputElement).select()}
+                              className="flex-1 min-w-[220px] px-3 py-2 rounded-xl bg-white border border-[#dce2ee] font-mono text-xs text-slate-700 select-all"
+                            />
+                            <button
+                              type="button"
+                              onClick={handleCopy}
+                              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-indigo-500 hover:bg-indigo-600 text-white text-xs font-bold transition"
+                            >
+                              {shareCopied ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                              {shareCopied ? 'Copied!' : 'Copy Link'}
+                            </button>
+                            <a
+                              href={waHref}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold transition"
+                            >
+                              <MessageCircle className="w-3.5 h-3.5" /> WhatsApp
+                            </a>
+                          </div>
+
+                          {shareStatus.last_sync_status === 'failed' && shareStatus.last_sync_error && (
+                            <div className="px-3 py-2 rounded-xl bg-amber-50 border border-amber-200 text-amber-800 text-[11px] font-medium">
+                              Sync warning: {shareStatus.last_sync_error}
+                            </div>
+                          )}
+
+                          <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5 text-[11px]">
+                            <div className="flex flex-wrap items-center gap-2 text-slate-500">
+                              <span
+                                className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full font-bold ${
+                                  shareStatus.last_sync_status === 'synced'
+                                    ? 'bg-emerald-100 text-emerald-700'
+                                    : 'bg-amber-100 text-amber-800'
+                                }`}
+                              >
+                                {shareStatus.last_sync_status === 'synced' ? '● Synced · Auto-sync ON' : '● Retry Sync Needed'}
+                              </span>
+                              {shareStatus.last_synced_at && (
+                                <span>Last synced: {new Date(shareStatus.last_synced_at).toLocaleString()}</span>
+                              )}
+                            </div>
+
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <a
+                                href={shareStatus.url}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white border border-[#e2e6f0] hover:bg-slate-50 text-slate-700 font-semibold"
+                              >
+                                <ExternalLink className="w-3 h-3 text-indigo-500" /> Preview
+                              </a>
+                              <button
+                                type="button"
+                                disabled={shareBusy}
+                                onClick={handleCreateOrSync}
+                                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white border border-[#e2e6f0] hover:bg-slate-50 text-slate-700 font-semibold disabled:opacity-50"
+                              >
+                                <RefreshCw className={`w-3 h-3 text-emerald-600 ${shareBusy ? 'animate-spin' : ''}`} /> Sync Now
+                              </button>
+                              <button
+                                type="button"
+                                disabled={shareBusy}
+                                onClick={handleRegenerate}
+                                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white border border-[#e2e6f0] hover:bg-amber-50 text-amber-700 font-semibold disabled:opacity-50"
+                              >
+                                New Link
+                              </button>
+                              <button
+                                type="button"
+                                disabled={shareBusy}
+                                onClick={handleRevoke}
+                                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-600 font-semibold disabled:opacity-50"
+                              >
+                                <ShieldOff className="w-3 h-3" /> Disable
+                              </button>
+                            </div>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
+
                 {/* Top Executive Summary KPI Strip (4 Clean Cards) */}
                 <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 tabular-nums">
                   {/* Card 1: Total Sales / Total Purchased */}

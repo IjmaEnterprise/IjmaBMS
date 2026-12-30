@@ -1,0 +1,16 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "ijma-customer-khata",
+  "main": "src/index.ts",
+  "compatibility_date": "2024-11-27",
+  "vars": {
+    "PORTAL_SYNC_SECRET": "dev-portal-sync-secret-change-in-production"
+  },
+  "kv_namespaces": [
+    {
+      "binding": "KHATA_SNAPSHOTS",
+      "id": "local-dev-khata-snapshots",
+      "preview_id": "local-dev-khata-snapshots-preview"
+    }
+  ]
+}
