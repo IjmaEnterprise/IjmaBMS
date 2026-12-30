@@ -57,7 +57,42 @@ export default function ReportsPage() {
   const [variants, setVariants] = useState<Array<{ id: number; product_en: string; variant_en: string; unit: string; stock_qty: number }>>([]);
   const [gojPerCoil, setGojPerCoil] = useState(108);
   const [selVariantId, setSelVariantId] = useState('');
-  const [moves, setMoves] = useState<Array<{ date: string; type: string; ref: string; party: string; qty_in: number; qty_out: number; unit?: string; unit_cost: number; total: number }>>([]);
+  const [moves, setMoves] = useState<
+    Array<{
+      date: string;
+      kind?: 'opening' | 'purchase' | 'sale' | 'return' | 'adjust';
+      type: string;
+      ref: string;
+      party: string;
+      qty_in: number;
+      qty_out: number;
+      unit?: string;
+      unit_cost: number;
+      total: number;
+      profit?: number | null;
+      running_balance?: number;
+    }>
+  >([]);
+  const [ledgerProduct, setLedgerProduct] = useState<{
+    id: number;
+    name: string;
+    variant: string;
+    brand: string;
+    unit: string;
+    stock_qty: number;
+    reorder_qty: number;
+    cost_wac: number;
+    sell_price: number;
+    stock_value: number;
+    total_in_qty: number;
+    total_out_qty: number;
+    total_purchased_val: number;
+    total_sales_val: number;
+    total_profit: number;
+  } | null>(null);
+  const [ledgerLoading, setLedgerLoading] = useState(false);
+  const [moveKindFilter, setMoveKindFilter] = useState<'all' | 'opening' | 'purchase' | 'sale' | 'return' | 'adjust'>('all');
+  const [moveSearch, setMoveSearch] = useState('');
   const [opening, setOpening] = useState<OpeningAuditData | null>(null);
   const today = new Date().toISOString().slice(0, 10);
   const [from, setFrom] = useState(today.slice(0, 8) + '01');
@@ -79,7 +114,7 @@ export default function ReportsPage() {
     top_categories: Array<{ name: string; qty_sold: number; revenue: number; profit: number }>;
     top_brands: Array<{ name: string; qty_sold: number; revenue: number; profit: number }>;
     top_customers?: Array<{ name: string; memo_count: number; revenue: number; profit: number }>;
-    top_products: Array<{ product_name: string; variant_name: string; unit?: string; stock_qty: number; reorder_qty?: number; qty_sold: number; revenue: number; profit: number }>;
+    top_products: Array<{ variant_id?: number; product_name: string; variant_name: string; unit?: string; stock_qty: number; reorder_qty?: number; qty_sold: number; revenue: number; profit: number }>;
   } | null>(null);
   const [breakdownTab, setBreakdownTab] = useState<'brands' | 'categories' | 'customers'>('brands');
   const [showAllBreakdown, setShowAllBreakdown] = useState(false);
@@ -184,13 +219,24 @@ export default function ReportsPage() {
 
   useEffect(() => {
     if (tab === 'product_ledger' && selVariantId) {
-      api<{ items: typeof moves; goj_per_coil?: number }>(`/api/accounting/product-ledger/${selVariantId}`)
+      setLedgerLoading(true);
+      setMoveKindFilter('all');
+      setMoveSearch('');
+      api<{ items: typeof moves; goj_per_coil?: number; product?: typeof ledgerProduct }>(`/api/accounting/product-ledger/${selVariantId}`)
         .then((r) => {
-          setMoves(r.items);
+          setMoves(r.items || []);
+          setLedgerProduct(r.product || null);
           setMovePage(1);
           if (r.goj_per_coil) setGojPerCoil(r.goj_per_coil);
         })
-        .catch(() => setMoves([]));
+        .catch(() => {
+          setMoves([]);
+          setLedgerProduct(null);
+        })
+        .finally(() => setLedgerLoading(false));
+    } else if (!selVariantId) {
+      setMoves([]);
+      setLedgerProduct(null);
     }
   }, [tab, selVariantId]);
 
@@ -255,9 +301,17 @@ export default function ReportsPage() {
   const safeProdPage = Math.min(prodPage, prodTotalPages);
   const pagedTopProducts = filteredTopProducts.slice((safeProdPage - 1) * prodPerPage, safeProdPage * prodPerPage);
 
-  const moveTotalPages = Math.max(1, Math.ceil(moves.length / movePerPage));
+  const filteredMoves = useMemo(() => {
+    const q = moveSearch.trim().toLowerCase();
+    return moves.filter((mv) => {
+      if (moveKindFilter !== 'all' && mv.kind !== moveKindFilter) return false;
+      if (!q) return true;
+      return `${mv.date} ${mv.type} ${mv.ref} ${mv.party}`.toLowerCase().includes(q);
+    });
+  }, [moves, moveKindFilter, moveSearch]);
+  const moveTotalPages = Math.max(1, Math.ceil(filteredMoves.length / movePerPage));
   const safeMovePage = Math.min(movePage, moveTotalPages);
-  const pagedMoves = moves.slice((safeMovePage - 1) * movePerPage, safeMovePage * movePerPage);
+  const pagedMoves = filteredMoves.slice((safeMovePage - 1) * movePerPage, safeMovePage * movePerPage);
 
   const openStockItems = opening?.stock_items || [];
   const openTotalPages = Math.max(1, Math.ceil(openStockItems.length / openPerPage));
@@ -280,12 +334,24 @@ export default function ReportsPage() {
   };
 
   const exportMovesCsv = () => {
-    if (!moves.length) return;
+    if (!filteredMoves.length) return;
     const esc = (v: unknown) => `"${String(v ?? '').replace(/"/g, '""')}"`;
     const csv = [
-      'date,type,ref,party,qty_in,qty_out,unit,unit_cost',
-      ...moves.map((mv) =>
-        [mv.date, mv.type, esc(mv.ref), esc(mv.party), mv.qty_in, mv.qty_out, esc(mv.unit || ''), Number(mv.unit_cost || 0).toFixed(2)].join(',')
+      'date,type,ref,party,qty_in,qty_out,unit,running_balance,rate,total,profit',
+      ...filteredMoves.map((mv) =>
+        [
+          mv.date,
+          mv.type,
+          esc(mv.ref),
+          esc(mv.party),
+          mv.qty_in,
+          mv.qty_out,
+          esc(mv.unit || ''),
+          mv.running_balance ?? '',
+          Number(mv.unit_cost || 0).toFixed(2),
+          Number(mv.total || 0).toFixed(2),
+          mv.profit !== null && mv.profit !== undefined ? Number(mv.profit).toFixed(2) : '',
+        ].join(',')
       ),
     ].join('\n');
     const a = document.createElement('a');
@@ -735,10 +801,24 @@ export default function ReportsPage() {
                             <tr key={`${p.product_name}-${p.variant_name}-${rank}`} className="hover:bg-[#f8f9fc]">
                               <td className="px-5 py-3 text-xs text-slate-400 font-semibold">{rank}</td>
                               <td className="px-3 py-3">
-                                <div className="font-semibold text-slate-800">{p.product_name}</div>
-                                {p.variant_name && p.variant_name !== 'Standard' && (
-                                  <div className="text-[11px] text-slate-400">{p.variant_name}</div>
-                                )}
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    if (p.variant_id) {
+                                      setSelVariantId(String(p.variant_id));
+                                      setTab('product_ledger');
+                                    }
+                                  }}
+                                  className="text-left group"
+                                  title="Open Product Ledger"
+                                >
+                                  <div className="font-semibold text-slate-800 group-hover:text-indigo-600 transition-colors">
+                                    {p.product_name}
+                                  </div>
+                                  {p.variant_name && p.variant_name !== 'Standard' && (
+                                    <div className="text-[11px] text-slate-400">{p.variant_name}</div>
+                                  )}
+                                </button>
                               </td>
                               <td className="px-3 py-3 text-right text-slate-700">
                                 {formatStockQty(p.qty_sold, p.unit, analytics.goj_per_coil || gojPerCoil)}
@@ -798,102 +878,229 @@ export default function ReportsPage() {
         </div>
       )}
 
-      {/* TAB 3: Product Ledger */}
-      {tab === 'product_ledger' && (
-        <div className="space-y-4">
-          <div className="bg-white rounded-2xl border border-[#eef0f6] shadow-[0_2px_10px_rgba(15,23,42,0.025)] p-4 flex flex-wrap items-end justify-between gap-3">
-            <div className="flex-1 min-w-[260px]">
-              <label className="block text-[11px] font-semibold text-slate-500 mb-1">Select Product</label>
-              <ProductSearchSelect
-                variants={variants}
-                value={selVariantId}
-                onChange={setSelVariantId}
-                placeholder="Search product by name, company, or SKU..."
-                showStock
-                gojPerCoil={gojPerCoil}
-              />
-            </div>
-            <div className="flex items-center gap-2">
-              {selVariantId && (() => {
-                const selV = variants.find((v) => String(v.id) === selVariantId);
-                return (
-                  <div className="text-xs bg-indigo-50 text-indigo-700 px-3.5 py-2 rounded-xl font-bold tabular-nums">
-                    Current Stock: {formatStockQty(selV?.stock_qty ?? 0, selV?.unit, gojPerCoil)}
-                    {selV && !isCoilUnit(selV.unit) ? ` ${selV.unit}` : ''}
-                  </div>
-                );
-              })()}
-              {moves.length > 0 && (
+      {/* TAB 3: Product Ledger (Complete Kardex: Opening, Purchases, Sales, Returns & Manual Adjustments) */}
+      {tab === 'product_ledger' && (() => {
+        const baseUnit = ledgerProduct?.unit || variants.find((v) => String(v.id) === selVariantId)?.unit || 'Pcs';
+        const kindCounts = {
+          opening: moves.filter((x) => x.kind === 'opening').length,
+          purchase: moves.filter((x) => x.kind === 'purchase').length,
+          sale: moves.filter((x) => x.kind === 'sale').length,
+          return: moves.filter((x) => x.kind === 'return').length,
+          adjust: moves.filter((x) => x.kind === 'adjust').length,
+        };
+        const formatQtyWithUnit = (q: number, u = baseUnit) =>
+          `${formatStockQty(q, u, gojPerCoil)}${!isCoilUnit(u) ? ` ${u}` : ''}`;
+
+        return (
+          <div className="space-y-4">
+            <div className="bg-white rounded-2xl border border-[#eef0f6] shadow-[0_2px_10px_rgba(15,23,42,0.025)] p-4 flex flex-wrap items-end justify-between gap-3">
+              <div className="flex-1 min-w-[260px]">
+                <label className="block text-[11px] font-semibold text-slate-500 mb-1">Select Product</label>
+                <ProductSearchSelect
+                  variants={variants}
+                  value={selVariantId}
+                  onChange={setSelVariantId}
+                  placeholder="Search product by name, company, or SKU..."
+                  showStock
+                  gojPerCoil={gojPerCoil}
+                />
+              </div>
+              {filteredMoves.length > 0 && (
                 <button
                   type="button"
                   onClick={exportMovesCsv}
-                  className="inline-flex items-center gap-1 px-3 py-2 rounded-xl border border-[#eceef5] bg-white hover:bg-slate-50 text-xs font-semibold text-slate-600"
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-[#eceef5] bg-white hover:bg-slate-50 text-xs font-semibold text-slate-600 print:hidden"
                 >
-                  <Download className="w-3.5 h-3.5 text-indigo-500" /> CSV
+                  <Download className="w-3.5 h-3.5 text-indigo-500" /> Export CSV
                 </button>
               )}
             </div>
-          </div>
 
-          <div className="bg-white rounded-2xl border border-[#eef0f6] shadow-[0_2px_10px_rgba(15,23,42,0.025)] overflow-hidden">
-            <div className="overflow-x-auto">
-              <table className="w-full text-[13px] text-left">
-                <thead className="bg-[#f8f9fc] border-b border-[#f1f3f9] text-[10.5px] font-semibold text-slate-400 uppercase tracking-wide">
-                  <tr>
-                    <th className="px-5 py-3">Date</th>
-                    <th className="px-3 py-3">Type</th>
-                    <th className="px-3 py-3">Reference / Party</th>
-                    <th className="px-3 py-3 text-right">In (+)</th>
-                    <th className="px-3 py-3 text-right">Out (−)</th>
-                    <th className="px-5 py-3 text-right">Unit Cost (৳)</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-[#f5f6fa] tabular-nums">
-                  {pagedMoves.map((mv, idx) => (
-                    <tr key={`${mv.date}-${mv.ref}-${idx}`} className="hover:bg-[#f8f9fc]">
-                      <td className="px-5 py-3 text-slate-500 text-xs font-mono whitespace-nowrap">{mv.date}</td>
-                      <td className="px-3 py-3">
-                        <span className="px-2 py-0.5 rounded-lg bg-[#f4f5fb] text-slate-700 text-[10.5px] font-semibold uppercase">
-                          {mv.type}
-                        </span>
-                      </td>
-                      <td className="px-3 py-3 text-slate-700">{mv.ref} ({mv.party})</td>
-                      <td className="px-3 py-3 text-right font-semibold text-emerald-600">{mv.qty_in > 0 ? `+${mv.qty_in} ${mv.unit || ''}` : '—'}</td>
-                      <td className="px-3 py-3 text-right font-semibold text-rose-500">{mv.qty_out > 0 ? `${mv.qty_out} ${mv.unit || ''}` : '—'}</td>
-                      <td className="px-5 py-3 text-right font-semibold text-slate-800">{m(mv.unit_cost)}</td>
-                    </tr>
-                  ))}
-                  {(!selVariantId || pagedMoves.length === 0) && (
-                    <tr>
-                      <td colSpan={6} className="px-5 py-10 text-center text-xs text-slate-400">
-                        {selVariantId ? 'No movements recorded for this product.' : 'Select a product above to view its full purchase, sales & return history.'}
-                      </td>
-                    </tr>
-                  )}
-                </tbody>
-              </table>
-            </div>
-            {moves.length > 0 && (
-              <div className="px-5 py-3 border-t border-[#f1f3f9] flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500">
-                <div className="flex items-center gap-2">
-                  <span>Rows</span>
-                  <select value={movePerPage} onChange={(e) => { setMovePerPage(Number(e.target.value)); setMovePage(1); }} className="px-2 py-1 rounded-lg bg-[#f8f9fc] border border-[#eceef5] text-xs">
-                    <option value={10}>10</option>
-                    <option value={25}>25</option>
-                    <option value={50}>50</option>
-                  </select>
-                  <span>Showing {(safeMovePage - 1) * movePerPage + 1}–{Math.min(safeMovePage * movePerPage, moves.length)} of {moves.length}</span>
+            {/* 4 Clean Product Summary KPI Cards */}
+            {ledgerProduct && (
+              <div className="grid grid-cols-2 xl:grid-cols-4 gap-3.5 tabular-nums">
+                <div className="bg-white rounded-2xl border border-[#eef0f6] shadow-[0_2px_10px_rgba(15,23,42,0.025)] p-4">
+                  <div className="text-[11px] font-semibold text-slate-400">Current Stock</div>
+                  <div
+                    className={`text-xl font-extrabold mt-1 ${
+                      ledgerProduct.stock_qty <= 0
+                        ? 'text-rose-600'
+                        : ledgerProduct.stock_qty <= ledgerProduct.reorder_qty
+                        ? 'text-amber-600'
+                        : 'text-indigo-600'
+                    }`}
+                  >
+                    {formatQtyWithUnit(ledgerProduct.stock_qty, ledgerProduct.unit)}
+                  </div>
+                  <div className="text-[11px] text-slate-400 mt-0.5">Stock Value: {m(ledgerProduct.stock_value)}</div>
                 </div>
-                <div className="flex items-center gap-1.5">
-                  <button type="button" disabled={safeMovePage <= 1} onClick={() => setMovePage(Math.max(1, safeMovePage - 1))} className="px-2.5 py-1 rounded-lg border border-[#eceef5] bg-white disabled:opacity-40 font-semibold">Prev</button>
-                  <span className="px-2 font-semibold text-slate-700">{safeMovePage} / {moveTotalPages}</span>
-                  <button type="button" disabled={safeMovePage >= moveTotalPages} onClick={() => setMovePage(Math.min(moveTotalPages, safeMovePage + 1))} className="px-2.5 py-1 rounded-lg border border-[#eceef5] bg-white disabled:opacity-40 font-semibold">Next</button>
+                <div className="bg-white rounded-2xl border border-[#eef0f6] shadow-[0_2px_10px_rgba(15,23,42,0.025)] p-4">
+                  <div className="text-[11px] font-semibold text-slate-400">Total Stock In</div>
+                  <div className="text-xl font-extrabold text-emerald-600 mt-1">
+                    +{formatQtyWithUnit(ledgerProduct.total_in_qty, ledgerProduct.unit)}
+                  </div>
+                  <div className="text-[11px] text-slate-400 mt-0.5">
+                    Purchased: {m(ledgerProduct.total_purchased_val)}
+                  </div>
+                </div>
+                <div className="bg-white rounded-2xl border border-[#eef0f6] shadow-[0_2px_10px_rgba(15,23,42,0.025)] p-4">
+                  <div className="text-[11px] font-semibold text-slate-400">Total Stock Out</div>
+                  <div className="text-xl font-extrabold text-slate-900 mt-1">
+                    −{formatQtyWithUnit(ledgerProduct.total_out_qty, ledgerProduct.unit)}
+                  </div>
+                  <div className="text-[11px] text-slate-400 mt-0.5">
+                    Sales: {m(ledgerProduct.total_sales_val)}
+                  </div>
+                </div>
+                <div className="bg-white rounded-2xl border border-[#eef0f6] shadow-[0_2px_10px_rgba(15,23,42,0.025)] p-4">
+                  <div className="text-[11px] font-semibold text-slate-400">WAC &amp; Total Profit</div>
+                  <div className={`text-xl font-extrabold mt-1 ${ledgerProduct.total_profit >= 0 ? 'text-emerald-600' : 'text-rose-600'}`}>
+                    {ledgerProduct.total_profit >= 0 ? `+${m(ledgerProduct.total_profit)}` : mSigned(ledgerProduct.total_profit)}
+                  </div>
+                  <div className="text-[11px] text-slate-400 mt-0.5">
+                    WAC {m(ledgerProduct.cost_wac)} · Sale {m(ledgerProduct.sell_price)}
+                  </div>
                 </div>
               </div>
             )}
+
+            <div className="bg-white rounded-2xl border border-[#eef0f6] shadow-[0_2px_10px_rgba(15,23,42,0.025)] overflow-hidden">
+              {selVariantId && (
+                <div className="px-5 py-3.5 border-b border-[#f1f3f9] flex flex-wrap items-center justify-between gap-2.5 print:hidden">
+                  <div className="inline-flex flex-wrap rounded-xl bg-[#f4f5fb] p-1 text-[11px]">
+                    {(
+                      [
+                        { id: 'all', label: `All (${moves.length})` },
+                        { id: 'opening', label: `Opening (${kindCounts.opening})` },
+                        { id: 'purchase', label: `Purchase (${kindCounts.purchase})` },
+                        { id: 'sale', label: `Sale (${kindCounts.sale})` },
+                        { id: 'return', label: `Return (${kindCounts.return})` },
+                        { id: 'adjust', label: `Adjust (${kindCounts.adjust})` },
+                      ] as const
+                    ).map((f) => (
+                      <button
+                        key={f.id}
+                        type="button"
+                        onClick={() => { setMoveKindFilter(f.id); setMovePage(1); }}
+                        className={`px-2.5 py-1 rounded-lg font-semibold transition ${
+                          moveKindFilter === f.id ? 'bg-white text-indigo-600 shadow-xs' : 'text-slate-500 hover:text-slate-900'
+                        }`}
+                      >
+                        {f.label}
+                      </button>
+                    ))}
+                  </div>
+                  <div className="relative">
+                    <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+                    <input
+                      type="text"
+                      placeholder="Search memo, party, date..."
+                      value={moveSearch}
+                      onChange={(e) => { setMoveSearch(e.target.value); setMovePage(1); }}
+                      className="pl-8 pr-3 py-1.5 rounded-xl bg-[#f8f9fc] border border-[#eceef5] text-xs w-48 focus:outline-none focus:bg-white focus:border-indigo-400"
+                    />
+                  </div>
+                </div>
+              )}
+
+              <div className="overflow-x-auto">
+                <table className="w-full text-[13px] text-left">
+                  <thead className="bg-[#f8f9fc] border-b border-[#f1f3f9] text-[10.5px] font-semibold text-slate-400 uppercase tracking-wide">
+                    <tr>
+                      <th className="px-5 py-3">Date</th>
+                      <th className="px-3 py-3">Type</th>
+                      <th className="px-3 py-3">Memo / Party</th>
+                      <th className="px-3 py-3 text-right">In (+)</th>
+                      <th className="px-3 py-3 text-right">Out (−)</th>
+                      <th className="px-3 py-3 text-right">Balance</th>
+                      <th className="px-3 py-3 text-right">Rate (৳)</th>
+                      <th className="px-5 py-3 text-right">Total (৳)</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[#f5f6fa] tabular-nums">
+                    {pagedMoves.map((mv, idx) => {
+                      const badgeCls =
+                        mv.kind === 'purchase'
+                          ? 'bg-indigo-50 text-indigo-600'
+                          : mv.kind === 'sale'
+                          ? 'bg-emerald-50 text-emerald-700'
+                          : mv.kind === 'return'
+                          ? 'bg-amber-50 text-amber-700'
+                          : mv.kind === 'adjust'
+                          ? 'bg-purple-50 text-purple-700'
+                          : 'bg-slate-100 text-slate-600';
+                      const bal = Number(mv.running_balance ?? 0);
+                      return (
+                        <tr key={`${mv.date}-${mv.ref}-${idx}`} className="hover:bg-[#f8f9fc]">
+                          <td className="px-5 py-3 text-slate-500 text-xs font-mono whitespace-nowrap">{mv.date}</td>
+                          <td className="px-3 py-3 whitespace-nowrap">
+                            <span className={`px-2 py-0.5 rounded-lg text-[10.5px] font-semibold ${badgeCls}`}>
+                              {mv.type}
+                            </span>
+                          </td>
+                          <td className="px-3 py-3">
+                            <div className="font-semibold text-slate-800">{mv.ref}</div>
+                            <div className="text-[11px] text-slate-400 truncate max-w-[220px]" title={mv.party}>
+                              {mv.party}
+                            </div>
+                          </td>
+                          <td className="px-3 py-3 text-right font-semibold text-emerald-600 whitespace-nowrap">
+                            {mv.qty_in > 0 ? `+${formatQtyWithUnit(mv.qty_in, mv.unit || baseUnit)}` : '—'}
+                          </td>
+                          <td className="px-3 py-3 text-right font-semibold text-rose-500 whitespace-nowrap">
+                            {mv.qty_out > 0 ? `−${formatQtyWithUnit(mv.qty_out, mv.unit || baseUnit)}` : '—'}
+                          </td>
+                          <td className={`px-3 py-3 text-right font-bold whitespace-nowrap ${bal < 0 ? 'text-rose-600' : 'text-slate-900'}`}>
+                            {formatQtyWithUnit(bal, baseUnit)}
+                          </td>
+                          <td className="px-3 py-3 text-right text-slate-600 whitespace-nowrap">{m(mv.unit_cost)}</td>
+                          <td className="px-5 py-3 text-right whitespace-nowrap">
+                            <div className="font-bold text-slate-900">{m(mv.total)}</div>
+                            {mv.profit !== null && mv.profit !== undefined && (
+                              <div className={`text-[10.5px] font-semibold ${mv.profit >= 0 ? 'text-emerald-600' : 'text-rose-600'}`}>
+                                {mv.profit >= 0 ? `+${m(mv.profit)}` : mSigned(mv.profit)}
+                              </div>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                    {(!selVariantId || ledgerLoading || pagedMoves.length === 0) && (
+                      <tr>
+                        <td colSpan={8} className="px-5 py-10 text-center text-xs text-slate-400">
+                          {ledgerLoading
+                            ? 'Loading product ledger...'
+                            : selVariantId
+                            ? 'No movements match this filter.'
+                            : 'Select a product above (or click any product in Sales Analytics) to view its complete Opening, Purchase, Sale, Return & Adjustment register.'}
+                        </td>
+                      </tr>
+                    )}
+                  </tbody>
+                </table>
+              </div>
+              {filteredMoves.length > 0 && (
+                <div className="px-5 py-3 border-t border-[#f1f3f9] flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 print:hidden">
+                  <div className="flex items-center gap-2">
+                    <span>Rows</span>
+                    <select value={movePerPage} onChange={(e) => { setMovePerPage(Number(e.target.value)); setMovePage(1); }} className="px-2 py-1 rounded-lg bg-[#f8f9fc] border border-[#eceef5] text-xs">
+                      <option value={10}>10</option>
+                      <option value={25}>25</option>
+                      <option value={50}>50</option>
+                    </select>
+                    <span>Showing {(safeMovePage - 1) * movePerPage + 1}–{Math.min(safeMovePage * movePerPage, filteredMoves.length)} of {filteredMoves.length}</span>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <button type="button" disabled={safeMovePage <= 1} onClick={() => setMovePage(Math.max(1, safeMovePage - 1))} className="px-2.5 py-1 rounded-lg border border-[#eceef5] bg-white disabled:opacity-40 font-semibold">Prev</button>
+                    <span className="px-2 font-semibold text-slate-700">{safeMovePage} / {moveTotalPages}</span>
+                    <button type="button" disabled={safeMovePage >= moveTotalPages} onClick={() => setMovePage(Math.min(moveTotalPages, safeMovePage + 1))} className="px-2.5 py-1 rounded-lg border border-[#eceef5] bg-white disabled:opacity-40 font-semibold">Next</button>
+                  </div>
+                </div>
+              )}
+            </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* TAB 4: Opening Audit */}
       {tab === 'opening' && opening && (

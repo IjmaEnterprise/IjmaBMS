@@ -589,7 +589,7 @@ accounting.get('/analytics', async (c) => {
       .bind(from, to)
       .all(),
     c.env.DB.prepare(
-      `SELECT p.name_en as product_name, v.name_en as variant_name, COALESCE(v.unit, 'Pcs') as unit, v.stock_qty, v.reorder_qty,
+      `SELECT v.id as variant_id, p.name_en as product_name, v.name_en as variant_name, COALESCE(v.unit, 'Pcs') as unit, v.stock_qty, v.reorder_qty,
               COALESCE(SUM(si.qty), 0) as qty_sold,
               ROUND(COALESCE(SUM(si.line_total), 0), 2) as revenue,
               ROUND(COALESCE(SUM(si.line_profit), 0), 2) as profit
@@ -629,80 +629,268 @@ accounting.get('/analytics', async (c) => {
   });
 });
 
-// Product Ledger: all Purchases, Sales & Returns for a variant (with proper Goj/Meter/Coil display)
+// Product Ledger (Complete Kardex): Opening, Purchases, Sales, Returns & Manual Adjustments with exact chronological Running Balance
 accounting.get('/product-ledger/:variantId', async (c) => {
   const variantId = Number(c.req.param('variantId'));
   const gojPerCoil = await getGojPerCoil(c.env.DB);
-  const variantRow = await c.env.DB.prepare("SELECT COALESCE(unit, 'Pcs') as unit FROM variants WHERE id = ?")
-    .bind(variantId)
-    .first<{ unit: string }>();
+
+  const [variantRow, moveRes, purRes, salRes, retRes] = await Promise.all([
+    c.env.DB.prepare(
+      `SELECT v.id, COALESCE(v.unit, 'Pcs') as unit, v.stock_qty, v.reorder_qty,
+              COALESCE(NULLIF(v.cost_wac, 0), v.last_purchase_cost, 0) as cost_wac,
+              COALESCE(v.sale_price, 0) as sell_price,
+              v.name_en as variant_en, p.name_en as product_en, COALESCE(b.name_en, '') as brand_en
+       FROM variants v
+       JOIN products p ON p.id = v.product_id
+       LEFT JOIN brands b ON b.id = p.brand_id
+       WHERE v.id = ?`
+    )
+      .bind(variantId)
+      .first<{
+        id: number;
+        unit: string;
+        stock_qty: number;
+        reorder_qty: number;
+        cost_wac: number;
+        sell_price: number;
+        variant_en: string;
+        product_en: string;
+        brand_en: string;
+      }>(),
+    c.env.DB.prepare(
+      `SELECT id, date, type, qty_delta, unit_cost, note
+       FROM stock_moves
+       WHERE variant_id = ? AND type IN ('opening', 'adjust')
+       ORDER BY id ASC`
+    )
+      .bind(variantId)
+      .all<{ id: number; date: string; type: string; qty_delta: number; unit_cost: number; note: string | null }>(),
+    c.env.DB.prepare(
+      `SELECT pi.id, p.date, p.memo_no as ref, COALESCE(p.supplier_name, 'Supplier') as party,
+              pi.qty as base_qty, pi.exact_unit_cost as unit_cost, pi.net_value as total
+       FROM purchase_items pi
+       JOIN purchases p ON p.id = pi.purchase_id
+       WHERE pi.variant_id = ?
+       ORDER BY p.date ASC, pi.id ASC`
+    )
+      .bind(variantId)
+      .all<{ id: number; date: string; ref: string; party: string; base_qty: number; unit_cost: number; total: number }>(),
+    c.env.DB.prepare(
+      `SELECT si.id, s.date, s.memo_no as ref, COALESCE(NULLIF(TRIM(s.customer_name), ''), 'Walk-in') as party,
+              si.qty as base_qty, si.unit_price as base_price, COALESCE(si.sell_unit, '') as sell_unit,
+              si.line_total as total, COALESCE(si.line_profit, 0) as line_profit
+       FROM sale_items si
+       JOIN sales s ON s.id = si.sale_id
+       WHERE si.variant_id = ?
+       ORDER BY s.date ASC, si.id ASC`
+    )
+      .bind(variantId)
+      .all<{
+        id: number;
+        date: string;
+        ref: string;
+        party: string;
+        base_qty: number;
+        base_price: number;
+        sell_unit: string;
+        total: number;
+        line_profit: number;
+      }>(),
+    c.env.DB.prepare(
+      `SELECT id, date, return_type, COALESCE(party_name, '') as party, product_name, qty, unit_price, total_amount
+       FROM returns
+       WHERE variant_id = ?
+       ORDER BY date ASC, id ASC`
+    )
+      .bind(variantId)
+      .all<{
+        id: number;
+        date: string;
+        return_type: string;
+        party: string;
+        product_name: string;
+        qty: number;
+        unit_price: number;
+        total_amount: number;
+      }>()
+      .catch(() => ({ results: [] })),
+  ]);
+
   const baseUnit = variantRow?.unit || 'Pcs';
 
-  const { results: pur } = await c.env.DB.prepare(
-    `SELECT p.date, 'Purchase' as type, p.memo_no as ref, COALESCE(p.supplier_name, 'Supplier') as party,
-            pi.qty as qty_in, 0 as qty_out, pi.exact_unit_cost as unit_cost, pi.net_value as total, ? as unit
-     FROM purchase_items pi
-     JOIN purchases p ON p.id = pi.purchase_id
-     WHERE pi.variant_id = ?`
-  ).bind(baseUnit, variantId).all<Record<string, unknown>>();
+  interface RawLedgerEvent {
+    date: string;
+    priority: number;
+    seqId: number;
+    kind: 'opening' | 'purchase' | 'sale' | 'return' | 'adjust';
+    type: string;
+    ref: string;
+    party: string;
+    qty_in: number;
+    qty_out: number;
+    base_delta: number;
+    unit: string;
+    unit_cost: number;
+    total: number;
+    profit: number | null;
+  }
 
-  const { results: rawSal } = await c.env.DB.prepare(
-    `SELECT s.date, 'Sale' as type, s.memo_no as ref, COALESCE(s.customer_name, 'Walk-in') as party,
-            si.qty as base_qty, si.unit_price as base_price, COALESCE(si.sell_unit, ?) as sell_unit, si.line_total as total
-     FROM sale_items si
-     JOIN sales s ON s.id = si.sale_id
-     WHERE si.variant_id = ?`
-  ).bind(baseUnit, variantId).all<Record<string, unknown>>();
+  const events: RawLedgerEvent[] = [];
 
-  const sal = rawSal.map((r) => {
-    const disp = toDisplaySaleItem(
-      Number(r.base_qty || 0),
-      Number(r.base_price || 0),
-      String(r.sell_unit || ''),
-      baseUnit,
-      gojPerCoil
-    );
-    return {
-      date: r.date,
+  for (const mv of moveRes.results) {
+    const delta = Number(mv.qty_delta || 0);
+    if (Math.abs(delta) < 1e-6) continue;
+    const isOpening = mv.type === 'opening';
+    const isIn = delta > 0;
+    const absQty = Math.abs(delta);
+    const rate = Number(mv.unit_cost || 0);
+    events.push({
+      date: String(mv.date || '').slice(0, 10),
+      priority: isOpening ? 0 : isIn ? 3 : 6,
+      seqId: mv.id,
+      kind: isOpening ? 'opening' : 'adjust',
+      type: isOpening ? 'Opening' : isIn ? 'Adjust (+)' : 'Adjust (−)',
+      ref: isOpening ? 'OPEN' : `ADJ-${mv.id}`,
+      party: (mv.note || '').trim() || (isOpening ? 'Opening stock' : 'Manual stock adjustment'),
+      qty_in: isIn ? +absQty.toFixed(4) : 0,
+      qty_out: isIn ? 0 : +absQty.toFixed(4),
+      base_delta: delta,
+      unit: baseUnit,
+      unit_cost: +rate.toFixed(2),
+      total: +(absQty * rate).toFixed(2),
+      profit: null,
+    });
+  }
+
+  let totalPurchasedVal = 0;
+  for (const p of purRes.results) {
+    const q = Number(p.base_qty || 0);
+    const tot = Number(p.total || 0);
+    totalPurchasedVal += tot;
+    events.push({
+      date: String(p.date || '').slice(0, 10),
+      priority: 1,
+      seqId: p.id,
+      kind: 'purchase',
+      type: 'Purchase',
+      ref: p.ref || `PUR-${p.id}`,
+      party: p.party,
+      qty_in: +q.toFixed(4),
+      qty_out: 0,
+      base_delta: q,
+      unit: baseUnit,
+      unit_cost: +Number(p.unit_cost || 0).toFixed(2),
+      total: +tot.toFixed(2),
+      profit: null,
+    });
+  }
+
+  let totalSalesVal = 0;
+  let totalProfit = 0;
+  for (const s of salRes.results) {
+    const baseQty = Number(s.base_qty || 0);
+    const disp = toDisplaySaleItem(baseQty, Number(s.base_price || 0), s.sell_unit || baseUnit, baseUnit, gojPerCoil);
+    const tot = Number(s.total || 0);
+    const prof = Number(s.line_profit || 0);
+    totalSalesVal += tot;
+    totalProfit += prof;
+    events.push({
+      date: String(s.date || '').slice(0, 10),
+      priority: 4,
+      seqId: s.id,
+      kind: 'sale',
       type: 'Sale',
-      ref: r.ref,
-      party: r.party,
+      ref: `#${s.ref || s.id}`,
+      party: s.party,
       qty_in: 0,
-      qty_out: disp.display_qty,
-      unit: disp.display_unit,
-      unit_cost: disp.display_price,
-      total: r.total,
+      qty_out: +Number(disp.display_qty || 0).toFixed(4),
+      base_delta: -baseQty,
+      unit: disp.display_unit || baseUnit,
+      unit_cost: +Number(disp.display_price || 0).toFixed(2),
+      total: +tot.toFixed(2),
+      profit: +prof.toFixed(2),
+    });
+  }
+
+  for (const r of retRes.results) {
+    const taggedUnit = parseReturnUnitTag(r.product_name || '');
+    const baseQty = Number(r.qty || 0);
+    const disp = toDisplaySaleItem(baseQty, Number(r.unit_price || 0), taggedUnit || baseUnit, baseUnit, gojPerCoil);
+    const isSaleRet = r.return_type === 'sale_return';
+    events.push({
+      date: String(r.date || '').slice(0, 10),
+      priority: isSaleRet ? 2 : 5,
+      seqId: r.id,
+      kind: 'return',
+      type: isSaleRet ? 'Sale Return' : 'Purchase Return',
+      ref: `RET-${r.id}`,
+      party: r.party || 'Return',
+      qty_in: isSaleRet ? +Number(disp.display_qty || 0).toFixed(4) : 0,
+      qty_out: isSaleRet ? 0 : +Number(disp.display_qty || 0).toFixed(4),
+      base_delta: isSaleRet ? baseQty : -baseQty,
+      unit: disp.display_unit || baseUnit,
+      unit_cost: +Number(disp.display_price || 0).toFixed(2),
+      total: +Number(r.total_amount || 0).toFixed(2),
+      profit: null,
+    });
+  }
+
+  events.sort((a, b) => {
+    if (a.date !== b.date) return a.date.localeCompare(b.date);
+    if (a.priority !== b.priority) return a.priority - b.priority;
+    return a.seqId - b.seqId;
+  });
+
+  let running = 0;
+  let totalInBase = 0;
+  let totalOutBase = 0;
+  const withBalance = events.map((ev) => {
+    if (ev.base_delta > 0) totalInBase += ev.base_delta;
+    else totalOutBase += Math.abs(ev.base_delta);
+    running = Math.round((running + ev.base_delta) * 1e6) / 1e6;
+    return {
+      date: ev.date,
+      kind: ev.kind,
+      type: ev.type,
+      ref: ev.ref,
+      party: ev.party,
+      qty_in: ev.qty_in,
+      qty_out: ev.qty_out,
+      unit: ev.unit,
+      unit_cost: ev.unit_cost,
+      total: ev.total,
+      profit: ev.profit,
+      running_balance: running,
     };
   });
 
-  let rets: Record<string, unknown>[] = [];
-  try {
-    const { results: retRows } = await c.env.DB.prepare(
-      `SELECT date, return_type, id, COALESCE(party_name, '') as party, product_name, qty, unit_price, total_amount
-       FROM returns
-       WHERE variant_id = ?`
-    ).bind(variantId).all<{ date: string; return_type: string; id: number; party: string; product_name: string; qty: number; unit_price: number; total_amount: number }>();
-    rets = retRows.map((r) => {
-      const taggedUnit = parseReturnUnitTag(r.product_name);
-      const disp = toDisplaySaleItem(r.qty, r.unit_price, taggedUnit || baseUnit, baseUnit, gojPerCoil);
-      return {
-        date: r.date,
-        type: r.return_type === 'sale_return' ? 'Sale Return' : 'Purchase Return',
-        ref: `RET-${r.id}`,
-        party: r.party || 'Return',
-        qty_in: r.return_type === 'sale_return' ? disp.display_qty : 0,
-        qty_out: r.return_type === 'purchase_return' ? disp.display_qty : 0,
-        unit: disp.display_unit,
-        unit_cost: disp.display_price,
-        total: r.total_amount,
-      };
-    });
-  } catch {
-    // Ignore if returns table missing
-  }
+  const stockQty = Number(variantRow?.stock_qty ?? running);
+  const costWac = Number(variantRow?.cost_wac ?? 0);
 
-  const items = [...pur, ...sal, ...rets].sort((a, b) => String(b.date).localeCompare(String(a.date)));
-  return c.json({ items, base_unit: baseUnit, goj_per_coil: gojPerCoil });
+  return c.json({
+    items: withBalance.reverse(),
+    base_unit: baseUnit,
+    goj_per_coil: gojPerCoil,
+    product: variantRow
+      ? {
+          id: variantRow.id,
+          name: variantRow.product_en,
+          variant: variantRow.variant_en,
+          brand: variantRow.brand_en,
+          unit: baseUnit,
+          stock_qty: stockQty,
+          reorder_qty: Number(variantRow.reorder_qty ?? 5),
+          cost_wac: +costWac.toFixed(2),
+          sell_price: +Number(variantRow.sell_price ?? 0).toFixed(2),
+          stock_value: +(Math.max(0, stockQty) * costWac).toFixed(2),
+          total_in_qty: +totalInBase.toFixed(4),
+          total_out_qty: +totalOutBase.toFixed(4),
+          total_purchased_val: +totalPurchasedVal.toFixed(2),
+          total_sales_val: +totalSalesVal.toFixed(2),
+          total_profit: +totalProfit.toFixed(2),
+        }
+      : null,
+  });
 });
 
 export default accounting;
