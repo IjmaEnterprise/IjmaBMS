@@ -187,6 +187,8 @@ export default function CashBookPage() {
   const [search, setSearch] = useState('');
   const [dayIdx, setDayIdx] = useState(0);
   const [flipDir, setFlipDir] = useState<'next' | 'prev' | null>(null);
+  const [regPage, setRegPage] = useState(1);
+  const [regPerPage, setRegPerPage] = useState(10);
 
   useEffect(() => {
     const v = searchParams.get('view');
@@ -211,6 +213,7 @@ export default function CashBookPage() {
       if (acc) qs.set('account_id', acc);
       const res = await api<CashBookData>(`/api/accounting/cash-book?${qs.toString()}`);
       setData(res);
+      setRegPage(1);
       const active = res.days.filter(
         (d) =>
           d.cash_in.length > 0 ||
@@ -1240,7 +1243,13 @@ export default function CashBookPage() {
       {/* ===================================================================== */}
       {/* TAB 2: RANGE SUMMARY REGISTER + CATEGORY BREAKDOWN                    */}
       {/* ===================================================================== */}
-      {data && viewMode === 'summary' && (
+      {data && viewMode === 'summary' && (() => {
+        const regTotalPages = Math.max(1, Math.ceil(visibleDays.length / regPerPage));
+        const safeRegPage = Math.min(regPage, regTotalPages);
+        const regStart = (safeRegPage - 1) * regPerPage;
+        const pagedVisibleDays = visibleDays.slice(regStart, regStart + regPerPage);
+
+        return (
         <div className="space-y-5">
           <div className="bg-white rounded-2xl border border-[#eef0f6] shadow-[0_2px_10px_rgba(15,23,42,0.025)] overflow-hidden">
             <div className="px-5 py-3.5 border-b border-[#f1f3f9] flex flex-wrap items-center justify-between gap-2">
@@ -1278,7 +1287,8 @@ export default function CashBookPage() {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[#f5f6fa] tabular-nums">
-                  {visibleDays.map((d, idx) => {
+                  {pagedVisibleDays.map((d, i) => {
+                    const origIdx = regStart + i;
                     const lbl = getDayLabels(d.date);
                     return (
                       <tr key={d.date} className="hover:bg-[#f8f9fc] transition-colors">
@@ -1313,7 +1323,7 @@ export default function CashBookPage() {
                           <button
                             type="button"
                             onClick={() => {
-                              setDayIdx(idx);
+                              setDayIdx(origIdx);
                               switchTab('daily');
                             }}
                             className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#f4f5fb] hover:bg-indigo-500 text-indigo-600 hover:text-white text-[11px] font-semibold transition"
@@ -1324,6 +1334,13 @@ export default function CashBookPage() {
                       </tr>
                     );
                   })}
+                  {pagedVisibleDays.length === 0 && (
+                    <tr>
+                      <td colSpan={9} className="px-5 py-8 text-center text-xs text-slate-400">
+                        No active days in this date range.
+                      </td>
+                    </tr>
+                  )}
                 </tbody>
                 <tfoot className="bg-[#f8f9fc] border-t border-[#eef0f6] font-extrabold text-slate-900 tabular-nums">
                   <tr>
@@ -1341,6 +1358,49 @@ export default function CashBookPage() {
                   </tr>
                 </tfoot>
               </table>
+            </div>
+
+            {/* 10-Row Pagination Footer for Day-by-Day Register */}
+            <div className="px-5 py-3 border-t border-[#f1f3f9] flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 print:hidden">
+              <div className="flex items-center gap-2">
+                <span>Rows</span>
+                <select
+                  value={regPerPage}
+                  onChange={(e) => {
+                    setRegPerPage(Number(e.target.value));
+                    setRegPage(1);
+                  }}
+                  className="px-2 py-1 rounded-lg bg-[#f8f9fc] border border-[#eceef5] text-xs"
+                >
+                  <option value={10}>10</option>
+                  <option value={25}>25</option>
+                  <option value={50}>50</option>
+                </select>
+                <span>
+                  Showing {visibleDays.length === 0 ? 0 : regStart + 1}–{Math.min(regStart + regPerPage, visibleDays.length)} of {visibleDays.length}
+                </span>
+              </div>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={safeRegPage <= 1}
+                  onClick={() => setRegPage(Math.max(1, safeRegPage - 1))}
+                  className="px-2.5 py-1 rounded-lg border border-[#eceef5] bg-white disabled:opacity-40 font-semibold hover:bg-[#f8f9fc]"
+                >
+                  Prev
+                </button>
+                <span className="px-2 font-semibold text-slate-700 tabular-nums">
+                  {safeRegPage} / {regTotalPages}
+                </span>
+                <button
+                  type="button"
+                  disabled={safeRegPage >= regTotalPages}
+                  onClick={() => setRegPage(Math.min(regTotalPages, safeRegPage + 1))}
+                  className="px-2.5 py-1 rounded-lg border border-[#eceef5] bg-white disabled:opacity-40 font-semibold hover:bg-[#f8f9fc]"
+                >
+                  Next
+                </button>
+              </div>
             </div>
           </div>
 
@@ -1395,7 +1455,8 @@ export default function CashBookPage() {
             </div>
           </div>
         </div>
-      )}
+        );
+      })()}
 
       {/* ===================================================================== */}
       {/* TAB 3: PROFIT & LOSS STATEMENT (Clean Modern SalesPilot Style)        */}
