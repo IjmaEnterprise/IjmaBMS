@@ -5,7 +5,7 @@
   "compatibility_date": "2024-11-27",
   "vars": {
     "JWT_SECRET": "dev-secret-change-in-production",
-    "CUSTOMER_PORTAL_URL": "http://127.0.0.1:8788",
+    "CUSTOMER_PORTAL_URL": "https://ijma-customer-khata.ijma.workers.dev",
     "PORTAL_SYNC_SECRET": "dev-portal-sync-secret-change-in-production"
   },
   "d1_databases": [
