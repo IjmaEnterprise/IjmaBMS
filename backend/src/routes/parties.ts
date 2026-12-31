@@ -313,6 +313,7 @@ parties.patch('/suppliers/:id', requirePerm('tab_khata_suppliers'), async (c) =>
     await recalculatePartyLedger(c.env.DB, 'supplier', [id]);
   }
   await logAudit(c.env.DB, user.id, 'edit', 'suppliers', id, JSON.stringify(body));
+  triggerPortalShareAutoSync(c.env.DB, c.env, 'supplier', id, c.executionCtx);
 
   return c.json({ ok: true });
 });
@@ -731,6 +732,11 @@ parties.delete('/:type/:id/payments/:payId', requirePerm('edit_delete_records'),
     }
   }
 
+  const oldAllocs = await c.env.DB.prepare('SELECT memo_id FROM payment_allocations WHERE payment_id = ?')
+    .bind(payId)
+    .all<{ memo_id: number }>()
+    .catch(() => ({ results: [] as Array<{ memo_id: number }> }));
+
   await c.env.DB.batch([
     c.env.DB.prepare('DELETE FROM payment_allocations WHERE payment_id = ?').bind(payId),
     c.env.DB.prepare('DELETE FROM party_payments WHERE id = ?').bind(payId),
@@ -748,8 +754,14 @@ parties.delete('/:type/:id/payments/:payId', requirePerm('edit_delete_records'),
   );
   if (type === 'customer') {
     triggerCustomerShareAutoSync(c.env.DB, c.env, id, c.executionCtx);
+    for (const a of oldAllocs.results) {
+      triggerPortalShareAutoSync(c.env.DB, c.env, 'sale_memo', a.memo_id, c.executionCtx);
+    }
   } else {
     triggerPortalShareAutoSync(c.env.DB, c.env, 'supplier', id, c.executionCtx);
+    for (const a of oldAllocs.results) {
+      triggerPortalShareAutoSync(c.env.DB, c.env, 'purchase_memo', a.memo_id, c.executionCtx);
+    }
   }
 
   return c.json({ ok: true, deleted_payment_id: payId });
@@ -787,6 +799,11 @@ parties.post('/:type/:id/payments/:payId/allocate', requireAnyPerm('tab_khata_cu
       ? autoAllocateFifo(Number(pay.amount), openMemos)
       : validateAllocations(Number(pay.amount), body.allocations || [], openMemos);
 
+    const prevAllocs = await c.env.DB.prepare('SELECT memo_id FROM payment_allocations WHERE payment_id = ?')
+      .bind(payId)
+      .all<{ memo_id: number }>()
+      .catch(() => ({ results: [] as Array<{ memo_id: number }> }));
+
     await savePaymentAllocations(c.env.DB, {
       paymentId: payId,
       partyType: type,
@@ -800,8 +817,20 @@ parties.post('/:type/:id/payments/:payId/allocate', requireAnyPerm('tab_khata_cu
       payId,
       JSON.stringify({ party_type: type, party_id: id, allocations: resolved.allocations })
     );
+    const affectedMemoIds = new Set<number>([
+      ...prevAllocs.results.map((r) => Number(r.memo_id)),
+      ...resolved.allocations.map((a) => Number(a.memo_id)),
+    ]);
     if (type === 'customer') {
       triggerCustomerShareAutoSync(c.env.DB, c.env, id, c.executionCtx);
+      for (const mid of affectedMemoIds) {
+        triggerPortalShareAutoSync(c.env.DB, c.env, 'sale_memo', mid, c.executionCtx);
+      }
+    } else {
+      triggerPortalShareAutoSync(c.env.DB, c.env, 'supplier', id, c.executionCtx);
+      for (const mid of affectedMemoIds) {
+        triggerPortalShareAutoSync(c.env.DB, c.env, 'purchase_memo', mid, c.executionCtx);
+      }
     }
 
     return c.json({

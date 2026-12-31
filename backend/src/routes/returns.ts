@@ -10,6 +10,7 @@ import { assertStockAvailable, StockShortageError } from '../lib/stockGuard';
 import { syncAccountBalances } from '../lib/cashflow';
 import { logAudit } from '../lib/audit';
 import { triggerCustomerShareAutoSync } from '../lib/customerShare';
+import { triggerPortalShareAutoSync } from '../lib/portalShare';
 
 const returns = new Hono<{ Bindings: Env; Variables: AppVariables }>();
 returns.use('*', authMiddleware, requirePerm('page_returns'));
@@ -281,10 +282,10 @@ returns.post('/', async (c) => {
     }
   }
 
-  // Stock Guard for Purchase Returns (Shop -> Supplier deducts stock!)
+  // Stock Guard for Purchase Returns (Shop -> Supplier deducts stock; also protects open Cash Counter reservations!)
   if (returnType === 'purchase_return') {
     try {
-      await assertStockAvailable(c.env.DB, [{ variant_id: variantId, qty }]);
+      await assertStockAvailable(c.env.DB, [{ variant_id: variantId, qty }], { includeOpenCounter: true });
     } catch (err) {
       if (err instanceof StockShortageError) {
         return c.json({ error: err.message, shortfalls: err.shortfalls }, 400);
@@ -387,6 +388,12 @@ returns.post('/', async (c) => {
   if (returnType === 'sale_return' && partyId) {
     triggerCustomerShareAutoSync(c.env.DB, c.env, partyId, c.executionCtx);
   }
+  if (returnType === 'purchase_return' && partyId) {
+    triggerPortalShareAutoSync(c.env.DB, c.env, 'supplier', partyId, c.executionCtx);
+  }
+  if (memoId) {
+    triggerPortalShareAutoSync(c.env.DB, c.env, returnType === 'sale_return' ? 'sale_memo' : 'purchase_memo', memoId, c.executionCtx);
+  }
 
   return c.json({ id: returnId, total_amount: totalAmount, party_recalc: partyRecalc }, 201);
 });
@@ -412,6 +419,7 @@ returns.delete('/:id', requirePerm('edit_delete_records'), async (c) => {
       return_type: 'sale_return' | 'purchase_return';
       party_id: number | null;
       party_name: string;
+      memo_id: number | null;
       variant_id: number;
       product_name: string;
       qty: number;
@@ -476,6 +484,12 @@ returns.delete('/:id', requirePerm('edit_delete_records'), async (c) => {
   );
   if (row.return_type === 'sale_return' && row.party_id) {
     triggerCustomerShareAutoSync(c.env.DB, c.env, row.party_id, c.executionCtx);
+  }
+  if (row.return_type === 'purchase_return' && row.party_id) {
+    triggerPortalShareAutoSync(c.env.DB, c.env, 'supplier', row.party_id, c.executionCtx);
+  }
+  if (row.memo_id) {
+    triggerPortalShareAutoSync(c.env.DB, c.env, row.return_type === 'sale_return' ? 'sale_memo' : 'purchase_memo', row.memo_id, c.executionCtx);
   }
 
   return c.json({ ok: true, deleted_id: id, party_recalc: partyRecalc });

@@ -459,24 +459,30 @@ accounting.get('/statements', requireAnyPerm('page_cash', 'page_reports'), async
   const from = c.req.query('from') || today.slice(0, 4) + '-01-01';
   const to = c.req.query('to') || today;
 
-  const salesAgg = await c.env.DB.prepare(
-    'SELECT COALESCE(SUM(net_total), 0) as net_sales, COALESCE(SUM(total_profit), 0) as gross_profit FROM sales WHERE date >= ? AND date <= ?'
-  ).bind(from, to).first<{ net_sales: number; gross_profit: number }>();
+  const [salesAgg, saleRetAgg, mfsAgg, cardAgg, expAgg] = await Promise.all([
+    c.env.DB.prepare(
+      'SELECT COALESCE(SUM(net_total), 0) as net_sales, COALESCE(SUM(total_profit), 0) as gross_profit FROM sales WHERE date >= ? AND date <= ?'
+    ).bind(from, to).first<{ net_sales: number; gross_profit: number }>(),
+    c.env.DB.prepare(
+      `SELECT COALESCE(SUM(r.total_amount), 0) as ret_rev,
+              COALESCE(SUM(r.total_amount - r.qty * COALESCE(NULLIF(v.cost_wac, 0), v.last_purchase_cost, r.unit_price, 0)), 0) as ret_prof
+       FROM returns r
+       LEFT JOIN variants v ON v.id = r.variant_id
+       WHERE r.return_type = 'sale_return' AND r.date >= ? AND r.date <= ?`
+    ).bind(from, to).first<{ ret_rev: number; ret_prof: number }>().catch(() => ({ ret_rev: 0, ret_prof: 0 })),
+    c.env.DB.prepare(
+      "SELECT COALESCE(SUM(profit_amount), 0) as mfs_profit FROM mobile_transactions WHERE date >= ? AND date <= ? AND status = 'completed' AND COALESCE(sub_type, '') != 'reversal'"
+    ).bind(from, to).first<{ mfs_profit: number }>(),
+    c.env.DB.prepare(
+      "SELECT COALESCE(SUM(profit_amount), 0) as card_profit FROM card_transactions WHERE date >= ? AND date <= ? AND tx_type = 'sell'"
+    ).bind(from, to).first<{ card_profit: number }>(),
+    c.env.DB.prepare(
+      "SELECT COALESCE(SUM(amount), 0) as op_exp FROM expenses WHERE date >= ? AND date <= ? AND COALESCE(accounting_type, 'operating_expense') NOT IN ('fixed_asset', 'security_deposit', 'owner_capital', 'owner_drawing')"
+    ).bind(from, to).first<{ op_exp: number }>(),
+  ]);
 
-  const mfsAgg = await c.env.DB.prepare(
-    "SELECT COALESCE(SUM(profit_amount), 0) as mfs_profit FROM mobile_transactions WHERE date >= ? AND date <= ? AND status = 'completed' AND COALESCE(sub_type, '') != 'reversal'"
-  ).bind(from, to).first<{ mfs_profit: number }>();
-
-  const cardAgg = await c.env.DB.prepare(
-    "SELECT COALESCE(SUM(profit_amount), 0) as card_profit FROM card_transactions WHERE date >= ? AND date <= ? AND tx_type = 'sell'"
-  ).bind(from, to).first<{ card_profit: number }>();
-
-  const expAgg = await c.env.DB.prepare(
-    "SELECT COALESCE(SUM(amount), 0) as op_exp FROM expenses WHERE date >= ? AND date <= ? AND accounting_type NOT IN ('fixed_asset', 'security_deposit', 'owner_capital', 'owner_drawing')"
-  ).bind(from, to).first<{ op_exp: number }>();
-
-  const netSales = +(salesAgg?.net_sales ?? 0).toFixed(2);
-  const salesGrossProfit = +(salesAgg?.gross_profit ?? 0).toFixed(2);
+  const netSales = +((salesAgg?.net_sales ?? 0) - (saleRetAgg?.ret_rev ?? 0)).toFixed(2);
+  const salesGrossProfit = +((salesAgg?.gross_profit ?? 0) - (saleRetAgg?.ret_prof ?? 0)).toFixed(2);
   const cogs = +(netSales - salesGrossProfit).toFixed(2);
   const otherIncome = +((mfsAgg?.mfs_profit ?? 0) + (cardAgg?.card_profit ?? 0)).toFixed(2);
   const totalGrossProfit = +(salesGrossProfit + otherIncome).toFixed(2);
@@ -508,22 +514,50 @@ accounting.get('/performance', requirePerm('tab_reports_growth'), async (c) => {
   const whereYear = mode === 'monthly' ? "WHERE substr(date, 1, 4) = ?" : "";
   const bindArgs = mode === 'monthly' ? [year] : [];
 
-  const { results: salesRows } = await c.env.DB.prepare(
-    `SELECT ${groupExpr} as period, COALESCE(SUM(net_total), 0) as net_sales, COALESCE(SUM(total_profit), 0) as gross_profit
-     FROM sales ${whereYear} GROUP BY period ORDER BY period ASC`
-  ).bind(...bindArgs).all<{ period: string; net_sales: number; gross_profit: number }>();
+  const [salesRes, retRes, mfsRes, cardRes, expRes] = await Promise.all([
+    c.env.DB.prepare(
+      `SELECT ${groupExpr} as period, COALESCE(SUM(net_total), 0) as net_sales, COALESCE(SUM(total_profit), 0) as gross_profit
+       FROM sales ${whereYear} GROUP BY period ORDER BY period ASC`
+    ).bind(...bindArgs).all<{ period: string; net_sales: number; gross_profit: number }>(),
+    c.env.DB.prepare(
+      `SELECT ${mode === 'yearly' ? "substr(r.date, 1, 4)" : "substr(r.date, 1, 7)"} as period,
+              COALESCE(SUM(r.total_amount), 0) as ret_rev,
+              COALESCE(SUM(r.total_amount - r.qty * COALESCE(NULLIF(v.cost_wac, 0), v.last_purchase_cost, r.unit_price, 0)), 0) as ret_prof
+       FROM returns r
+       LEFT JOIN variants v ON v.id = r.variant_id
+       WHERE r.return_type = 'sale_return' ${mode === 'monthly' ? "AND substr(r.date, 1, 4) = ?" : ""}
+       GROUP BY period`
+    ).bind(...bindArgs).all<{ period: string; ret_rev: number; ret_prof: number }>().catch(() => ({ results: [] as Array<{ period: string; ret_rev: number; ret_prof: number }> })),
+    c.env.DB.prepare(
+      `SELECT ${groupExpr} as period, COALESCE(SUM(profit_amount), 0) as profit
+       FROM mobile_transactions
+       WHERE status = 'completed' AND COALESCE(sub_type, '') != 'reversal' ${mode === 'monthly' ? "AND substr(date, 1, 4) = ?" : ""}
+       GROUP BY period`
+    ).bind(...bindArgs).all<{ period: string; profit: number }>().catch(() => ({ results: [] as Array<{ period: string; profit: number }> })),
+    c.env.DB.prepare(
+      `SELECT ${groupExpr} as period, COALESCE(SUM(profit_amount), 0) as profit
+       FROM card_transactions
+       WHERE tx_type = 'sell' ${mode === 'monthly' ? "AND substr(date, 1, 4) = ?" : ""}
+       GROUP BY period`
+    ).bind(...bindArgs).all<{ period: string; profit: number }>().catch(() => ({ results: [] as Array<{ period: string; profit: number }> })),
+    c.env.DB.prepare(
+      `SELECT ${groupExpr} as period, COALESCE(SUM(amount), 0) as expenses
+       FROM expenses ${whereYear ? whereYear + " AND" : "WHERE"} COALESCE(accounting_type, 'operating_expense') NOT IN ('fixed_asset', 'security_deposit', 'owner_capital', 'owner_drawing')
+       GROUP BY period ORDER BY period ASC`
+    ).bind(...bindArgs).all<{ period: string; expenses: number }>(),
+  ]);
 
-  const { results: expRows } = await c.env.DB.prepare(
-    `SELECT ${groupExpr} as period, COALESCE(SUM(amount), 0) as expenses
-     FROM expenses ${whereYear ? whereYear + " AND" : "WHERE"} accounting_type NOT IN ('fixed_asset', 'security_deposit', 'owner_capital', 'owner_drawing')
-     GROUP BY period ORDER BY period ASC`
-  ).bind(...bindArgs).all<{ period: string; expenses: number }>();
-
-  const expMap = new Map(expRows.map((r) => [r.period, Number(r.expenses || 0)]));
+  const salesRows = salesRes.results;
+  const retMap = new Map(retRes.results.map((r) => [r.period, r]));
+  const mfsMap = new Map(mfsRes.results.map((r) => [r.period, Number(r.profit || 0)]));
+  const cardMap = new Map(cardRes.results.map((r) => [r.period, Number(r.profit || 0)]));
+  const expMap = new Map(expRes.results.map((r) => [r.period, Number(r.expenses || 0)]));
   const rows = salesRows.map((r, idx) => {
-    const netSales = +Number(r.net_sales || 0).toFixed(2);
-    const grossProfit = +Number(r.gross_profit || 0).toFixed(2);
-    const cogs = +(netSales - grossProfit).toFixed(2);
+    const ret = retMap.get(r.period);
+    const netSales = +(Number(r.net_sales || 0) - Number(ret?.ret_rev || 0)).toFixed(2);
+    const prodProfit = Number(r.gross_profit || 0) - Number(ret?.ret_prof || 0);
+    const grossProfit = +(prodProfit + (mfsMap.get(r.period) || 0) + (cardMap.get(r.period) || 0)).toFixed(2);
+    const cogs = +(netSales - prodProfit).toFixed(2);
     const expenses = +(expMap.get(r.period) || 0).toFixed(2);
     const netProfit = +(grossProfit - expenses).toFixed(2);
     const grossMargin = netSales > 0 ? +((grossProfit / netSales) * 100).toFixed(1) : 0;
@@ -1017,7 +1051,8 @@ accounting.get('/monthly-statement', requirePerm('tab_reports_monthly'), async (
       `SELECT COALESCE(SUM(amount), 0) as total
        FROM party_payments
        WHERE party_type = 'supplier' AND payment_type != 'cash_paid' AND COALESCE(memo_type, '') != 'return'
-         AND substr(paid_at, 1, 10) >= ? AND substr(paid_at, 1, 10) <= ?`
+         AND substr(COALESCE(NULLIF(paid_at, ''), created_at), 1, 10) >= ?
+         AND substr(COALESCE(NULLIF(paid_at, ''), created_at), 1, 10) <= ?`
     )
       .bind(from, to)
       .first<{ total: number }>(),
@@ -1025,7 +1060,8 @@ accounting.get('/monthly-statement', requirePerm('tab_reports_monthly'), async (
       `SELECT COALESCE(SUM(amount), 0) as total
        FROM party_payments
        WHERE party_type = 'customer' AND payment_type != 'cash_paid' AND COALESCE(memo_type, '') != 'return'
-         AND substr(paid_at, 1, 10) >= ? AND substr(paid_at, 1, 10) <= ?`
+         AND substr(COALESCE(NULLIF(paid_at, ''), created_at), 1, 10) >= ?
+         AND substr(COALESCE(NULLIF(paid_at, ''), created_at), 1, 10) <= ?`
     )
       .bind(from, to)
       .first<{ total: number }>(),
@@ -1036,7 +1072,7 @@ accounting.get('/monthly-statement', requirePerm('tab_reports_monthly'), async (
       .bind(to)
       .first<{ total: number }>(),
     c.env.DB.prepare(
-      "SELECT COALESCE(SUM(amount), 0) as total FROM party_payments WHERE party_type = 'supplier' AND payment_type != 'cash_paid' AND substr(paid_at, 1, 10) <= ?"
+      "SELECT COALESCE(SUM(amount), 0) as total FROM party_payments WHERE party_type = 'supplier' AND payment_type != 'cash_paid' AND substr(COALESCE(NULLIF(paid_at, ''), created_at), 1, 10) <= ?"
     )
       .bind(to)
       .first<{ total: number }>(),
@@ -1047,7 +1083,7 @@ accounting.get('/monthly-statement', requirePerm('tab_reports_monthly'), async (
       .bind(to)
       .first<{ total: number }>(),
     c.env.DB.prepare(
-      "SELECT COALESCE(SUM(amount), 0) as total FROM party_payments WHERE party_type = 'customer' AND payment_type != 'cash_paid' AND substr(paid_at, 1, 10) <= ?"
+      "SELECT COALESCE(SUM(amount), 0) as total FROM party_payments WHERE party_type = 'customer' AND payment_type != 'cash_paid' AND substr(COALESCE(NULLIF(paid_at, ''), created_at), 1, 10) <= ?"
     )
       .bind(to)
       .first<{ total: number }>(),
@@ -1113,7 +1149,8 @@ accounting.get('/monthly-statement', requirePerm('tab_reports_monthly'), async (
       .all<{ holder_id: number; name: string; holder_type: string; date: string; direction: 'in' | 'out'; amount: number }>()
       .catch(() => ({ results: [] })),
     c.env.DB.prepare(
-      'SELECT COALESCE(SUM(MAX(0, stock_qty) * COALESCE(NULLIF(cost_wac, 0), last_purchase_cost, 0)), 0) as total FROM variants WHERE is_active = 1'
+      `SELECT COALESCE((SELECT SUM(MAX(0, stock_qty) * COALESCE(NULLIF(cost_wac, 0), last_purchase_cost, 0)) FROM variants WHERE is_active = 1), 0)
+            + COALESCE((SELECT SUM(MAX(0, stock_qty) * COALESCE(avg_cost, 0)) FROM recharge_cards), 0) as total`
     ).first<{ total: number }>(),
   ]);
 
@@ -1271,7 +1308,7 @@ accounting.get('/monthly-statement', requirePerm('tab_reports_monthly'), async (
       total_cash_received: salesTotalCashReceived,
       period_due_sales: salesPeriodDue,
       closing_customer_due: customerDueClosing,
-      memos: saleMemos,
+      memos: hideProfit ? saleMemos.map((m) => ({ ...m, total_profit: 0 })) : saleMemos,
     },
     profit_loss: {
       net_sales: salesNet,

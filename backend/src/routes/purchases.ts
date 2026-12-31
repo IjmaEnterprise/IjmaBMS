@@ -265,6 +265,9 @@ purchases.post('/', requirePerm('page_purchases'), async (c) => {
   }
   const date = body.date || new Date().toISOString().slice(0, 10);
   const payAccountId = paidAmount > 0 ? Number(body.account_id || 1) : (body.account_id ? Number(body.account_id) : null);
+  if (payAccountId && !isAccountAllowed(user, payAccountId)) {
+    return c.json({ error: 'Forbidden: you do not have access to the selected payment account' }, 403);
+  }
 
   let resolvedSupplierName = (body.supplier_name ?? '').trim();
   if (body.supplier_id && !resolvedSupplierName) {
@@ -561,13 +564,6 @@ purchases.put('/:id', requirePerm('page_purchases'), requirePerm('edit_delete_re
   await c.env.DB.prepare("DELETE FROM party_payments WHERE memo_type = 'purchase' AND memo_id = ? AND payment_type = 'cash_paid'").bind(id).run();
   await c.env.DB.prepare('DELETE FROM purchase_items WHERE purchase_id = ?').bind(id).run();
 
-  // Reverse old payment on old account so editing a paid purchase never double-deducts cash/bank
-  if (Number(old.paid_amount || 0) > 0 && old.account_id) {
-    await c.env.DB.prepare('UPDATE accounts SET opening_balance = ROUND(opening_balance + ?, 2) WHERE id = ?')
-      .bind(Number(old.paid_amount), old.account_id)
-      .run();
-  }
-
   // 2. Apply updated purchase
   let subtotal = 0;
   let groupDiscountTotal = 0;
@@ -781,6 +777,20 @@ purchases.delete('/:id', requirePerm('page_purchases'), requirePerm('edit_delete
     return c.json(
       {
         error: `Cannot delete Purchase #${old.memo_no} because ${linked.length} later Khata payment(s) are linked to it. Unlink them in Suppliers first.`,
+      },
+      400
+    );
+  }
+  const linkedReturns = await c.env.DB.prepare(
+    "SELECT COUNT(*) as c FROM returns WHERE return_type = 'purchase_return' AND memo_id = ?"
+  )
+    .bind(id)
+    .first<{ c: number }>()
+    .catch(() => ({ c: 0 }));
+  if (Number(linkedReturns?.c || 0) > 0) {
+    return c.json(
+      {
+        error: `Cannot delete Purchase #${old.memo_no} because ${linkedReturns!.c} Purchase Return(s) are linked to it. Cancel the linked return(s) in Returns first.`,
       },
       400
     );

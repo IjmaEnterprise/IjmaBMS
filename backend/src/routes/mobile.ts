@@ -66,7 +66,7 @@ mobile.get('/', async (c) => {
   const { results: todayRows } = await c.env.DB.prepare(
     `SELECT sub_type, amount, fee_amount, profit_amount, due_amount, status
      FROM mobile_transactions
-     WHERE date = ? AND status = 'completed'`
+     WHERE date = ? AND status = 'completed' AND COALESCE(sub_type, '') != 'reversal'`
   )
     .bind(today)
     .all<{ sub_type: string; amount: number; fee_amount: number; profit_amount: number; due_amount: number; status: string }>();
@@ -152,6 +152,7 @@ mobile.post('/load', async (c) => {
     return c.json({ error: 'Source and destination accounts must be different' }, 400);
   }
 
+  const liveLedger = await syncAccountBalances(c.env.DB);
   const wallet = await c.env.DB.prepare('SELECT id, name, opening_balance, cost_ratio FROM accounts WHERE id = ?')
     .bind(accountId)
     .first<{ id: number; name: string; opening_balance: number; cost_ratio: number }>();
@@ -162,24 +163,19 @@ mobile.post('/load', async (c) => {
   // Weighted average cost ratio for SIMs: (old_bal * old_ratio + cash_paid) / (old_bal + received)
   let newCostRatio = Number(wallet.cost_ratio || 1);
   if (subType === 'sim_load') {
-    const oldBal = Math.max(0, Number(wallet.opening_balance || 0));
+    const oldBal = Math.max(0, Number(liveLedger.balances[accountId] ?? wallet.opening_balance ?? 0));
     const oldRatio = Number(wallet.cost_ratio || 1);
     newCostRatio = round6((oldBal * oldRatio + cashPaid) / (oldBal + receivedAmount));
+    await c.env.DB.prepare('UPDATE accounts SET cost_ratio = ? WHERE id = ?')
+      .bind(newCostRatio, accountId)
+      .run();
   }
-
-  await c.env.DB.prepare('UPDATE accounts SET opening_balance = ROUND(opening_balance - ?, 2) WHERE id = ?')
-    .bind(cashPaid, sourceId)
-    .run();
-
-  await c.env.DB.prepare('UPDATE accounts SET opening_balance = ROUND(opening_balance + ?, 2), cost_ratio = ? WHERE id = ?')
-    .bind(receivedAmount, newCostRatio, accountId)
-    .run();
 
   // Record MFS load charge as Expense (for P&L / Daybook)
   if (subType === 'mfs_load' && feeAmount > 0) {
     await c.env.DB.prepare(
-      `INSERT INTO expenses (date, category, amount, account_id, note, user_id)
-       VALUES (?, 'MFS Load Charge', ?, ?, ?, ?)`
+      `INSERT INTO expenses (date, category, accounting_type, amount, account_id, note, user_id)
+       VALUES (?, 'MFS Load Charge', 'operating_expense', ?, ?, ?, ?)`
     )
       .bind(date, feeAmount, sourceId, `Load charge for ${wallet.name}${body.note ? ` - ${body.note}` : ''}`, user.id)
       .run();
@@ -207,6 +203,7 @@ mobile.post('/load', async (c) => {
     )
     .run();
 
+  await syncAccountBalances(c.env.DB);
   return c.json({ id: res.meta.last_row_id, cost_ratio: newCostRatio }, 201);
 });
 
@@ -248,14 +245,17 @@ mobile.post('/tx', async (c) => {
     return c.json({ error: 'Wallet and amount > 0 are required' }, 400);
   }
 
+  const liveLedger = await syncAccountBalances(c.env.DB);
   const wallet = await c.env.DB.prepare('SELECT id, name, type, opening_balance, cost_ratio FROM accounts WHERE id = ?')
     .bind(accountId)
     .first<{ id: number; name: string; type: string; opening_balance: number; cost_ratio: number }>();
   if (!wallet) return c.json({ error: 'Wallet not found' }, 404);
 
+  const liveWalletBal = round2(liveLedger.balances[accountId] ?? wallet.opening_balance ?? 0);
   // Validate sufficient wallet balance for outgoing wallet transactions
-  if (subType !== 'cash_out' && Number(wallet.opening_balance || 0) < amount) {
-    return c.json({ error: `Insufficient balance in ${wallet.name} (Available: ৳${Number(wallet.opening_balance || 0).toFixed(2)})` }, 400);
+  const netWalletNeeded = subType === 'recharge' ? round2(Math.max(0, amount - simComm)) : amount;
+  if (subType !== 'cash_out' && liveWalletBal < netWalletNeeded) {
+    return c.json({ error: `Insufficient balance in ${wallet.name} (Available: ৳${liveWalletBal.toFixed(2)})` }, 400);
   }
 
   const costRatio = Number(wallet.cost_ratio || 1);
@@ -269,7 +269,7 @@ mobile.post('/tx', async (c) => {
     expectedCash = round2(amount + feeAmount);
     profitAmount = feeAmount;
   } else if (subType === 'cash_out') {
-    // Customer sends `amount` to our MFS; we give customer `amount - feeAmount` cash
+    // Customer sends `amount` to our MFS; we give customer `amount - feeAmount` cash (unless full principal cash is handed out and fee arrived in wallet)
     expectedCash = round2(Math.max(0, amount - feeAmount));
     profitAmount = feeAmount;
   }
@@ -277,24 +277,13 @@ mobile.post('/tx', async (c) => {
   const paidAmount = body.paid_amount !== undefined ? round2(body.paid_amount) : expectedCash;
   const dueAmount = subType === 'cash_out' ? 0 : round2(Math.max(0, expectedCash - paidAmount));
 
-  if (subType === 'cash_out') {
-    await c.env.DB.prepare('UPDATE accounts SET opening_balance = ROUND(opening_balance + ?, 2) WHERE id = ?')
-      .bind(amount, accountId)
-      .run();
-    await c.env.DB.prepare('UPDATE accounts SET opening_balance = ROUND(opening_balance - ?, 2) WHERE id = ?')
-      .bind(expectedCash, cashAccountId)
-      .run();
-  } else {
-    const netWalletDeduct = subType === 'recharge' ? round2(Math.max(0, amount - simComm)) : amount;
-    await c.env.DB.prepare('UPDATE accounts SET opening_balance = ROUND(opening_balance - ?, 2) WHERE id = ?')
-      .bind(netWalletDeduct, accountId)
-      .run();
-    if (paidAmount > 0) {
-      await c.env.DB.prepare('UPDATE accounts SET opening_balance = ROUND(opening_balance + ?, 2) WHERE id = ?')
-        .bind(paidAmount, cashAccountId)
-        .run();
-    }
-  }
+  // For cash_out: only add carrier/customer fee to wallet (`commission`) if extra cash above `amount - feeAmount` was handed out (preventing double-counting fee in both cash & wallet)
+  const storedCommission =
+    subType === 'cash_out'
+      ? round2(Math.max(0, paidAmount - expectedCash))
+      : subType === 'recharge'
+      ? round2(feeAmount + simComm)
+      : feeAmount;
 
   const res = await c.env.DB.prepare(
     `INSERT INTO mobile_transactions
@@ -308,7 +297,7 @@ mobile.post('/tx', async (c) => {
       wallet.name,
       cashAccountId,
       amount,
-      feeAmount,
+      storedCommission,
       feeAmount,
       paidAmount,
       costRatio,
@@ -323,7 +312,15 @@ mobile.post('/tx', async (c) => {
     )
     .run();
 
-  return c.json({ id: res.meta.last_row_id, profit_amount: profitAmount, due_amount: dueAmount }, 201);
+  await syncAccountBalances(c.env.DB);
+  return c.json(
+    {
+      id: res.meta.last_row_id,
+      profit_amount: hasPerm(user, 'view_profit') ? profitAmount : 0,
+      due_amount: dueAmount,
+    },
+    201
+  );
 });
 
 // Edit/Update a completed transaction (reverts old balance impact, applies new)
@@ -385,9 +382,10 @@ mobile.put('/tx/:id', requirePerm('edit_delete_records'), async (c) => {
     newProfit = 0;
     newDue = 0;
   } else if (subType === 'cash_out') {
-    newCash = round2(Math.max(0, newAmt - newFee));
+    const expected = round2(Math.max(0, newAmt - newFee));
+    newCash = b.paid_amount !== undefined && b.paid_amount !== null ? round2(b.paid_amount) : expected;
     newProfit = newFee;
-    newCommission = newFee;
+    newCommission = round2(Math.max(0, newCash - expected));
     newDue = 0;
   } else {
     const expected = round2(newAmt + newFee);
@@ -545,22 +543,23 @@ mobile.post('/tx/:id/collect-due', async (c) => {
     return c.json({ error: 'Forbidden: you do not have access to the selected payment account' }, 403);
   }
 
-  const tx = await c.env.DB.prepare('SELECT id, due_amount, paid_amount FROM mobile_transactions WHERE id = ?')
+  const tx = await c.env.DB.prepare('SELECT id, date, due_amount, paid_amount FROM mobile_transactions WHERE id = ?')
     .bind(id)
-    .first<{ id: number; due_amount: number; paid_amount: number }>();
+    .first<{ id: number; date: string; due_amount: number; paid_amount: number }>();
   if (!tx) return c.json({ error: 'Transaction not found' }, 404);
   if (collectAmt <= 0 || collectAmt > Number(tx.due_amount || 0)) {
     return c.json({ error: 'Invalid collection amount' }, 400);
   }
+  try {
+    await assertPeriodOpen(c.env.DB, String(tx.date || new Date().toISOString()).slice(0, 10));
+  } catch (err) {
+    return c.json({ error: err instanceof Error ? err.message : 'Accounting period is locked' }, 400);
+  }
 
   await c.env.DB.prepare(
-    'UPDATE mobile_transactions SET due_amount = ROUND(due_amount - ?, 2), paid_amount = ROUND(paid_amount + ?, 2), cash_amount = ROUND(cash_amount + ?, 2) WHERE id = ?'
+    'UPDATE mobile_transactions SET due_amount = ROUND(due_amount - ?, 2), paid_amount = ROUND(paid_amount + ?, 2), cash_amount = ROUND(cash_amount + ?, 2), source_account_id = ? WHERE id = ?'
   )
-    .bind(collectAmt, collectAmt, collectAmt, id)
-    .run();
-
-  await c.env.DB.prepare('UPDATE accounts SET opening_balance = ROUND(opening_balance + ?, 2) WHERE id = ?')
-    .bind(collectAmt, cashAccountId)
+    .bind(collectAmt, collectAmt, collectAmt, cashAccountId, id)
     .run();
 
   await syncAccountBalances(c.env.DB);
@@ -599,6 +598,7 @@ mobile.post('/transfer', async (c) => {
     return c.json({ error: 'Valid source, destination, and amount > 0 required' }, 400);
   }
 
+  const liveLedger = await syncAccountBalances(c.env.DB);
   const fromAcc = await c.env.DB.prepare('SELECT id, name, opening_balance FROM accounts WHERE id = ?')
     .bind(fromId)
     .first<{ id: number; name: string; opening_balance: number }>();
@@ -607,21 +607,15 @@ mobile.post('/transfer', async (c) => {
     .first<{ id: number; name: string }>();
 
   if (!fromAcc || !toAcc) return c.json({ error: 'Account not found' }, 404);
-  if (Number(fromAcc.opening_balance || 0) < amount + feeAmount) {
-    return c.json({ error: `Insufficient balance in ${fromAcc.name}` }, 400);
+  const liveFromBal = round2(liveLedger.balances[fromId] ?? fromAcc.opening_balance ?? 0);
+  if (liveFromBal < amount + feeAmount) {
+    return c.json({ error: `Insufficient balance in ${fromAcc.name} (Available: ৳${liveFromBal.toFixed(2)})` }, 400);
   }
-
-  await c.env.DB.prepare('UPDATE accounts SET opening_balance = ROUND(opening_balance - ?, 2) WHERE id = ?')
-    .bind(amount + feeAmount, fromId)
-    .run();
-  await c.env.DB.prepare('UPDATE accounts SET opening_balance = ROUND(opening_balance + ?, 2) WHERE id = ?')
-    .bind(amount, toId)
-    .run();
 
   if (feeAmount > 0) {
     await c.env.DB.prepare(
-      `INSERT INTO expenses (date, category, amount, account_id, note, user_id)
-       VALUES (?, 'Transfer Fee', ?, ?, ?, ?)`
+      `INSERT INTO expenses (date, category, accounting_type, amount, account_id, note, user_id)
+       VALUES (?, 'Transfer Fee', 'operating_expense', ?, ?, ?, ?)`
     )
       .bind(date, feeAmount, fromId, `Transfer ${fromAcc.name} -> ${toAcc.name}`, user.id)
       .run();
@@ -635,6 +629,7 @@ mobile.post('/transfer', async (c) => {
     .bind(date, toId, `${fromAcc.name} → ${toAcc.name}`, fromId, amount, feeAmount, amount, amount, (body.note || '').trim(), user.id)
     .run();
 
+  await syncAccountBalances(c.env.DB);
   return c.json({ id: res.meta.last_row_id }, 201);
 });
 
@@ -665,17 +660,14 @@ mobile.post('/reconcile', requirePerm('page_mobile'), async (c) => {
     return c.json({ error: err instanceof Error ? err.message : 'Accounting period is locked' }, 400);
   }
 
+  const liveLedger = await syncAccountBalances(c.env.DB);
   const acc = await c.env.DB.prepare('SELECT id, name, opening_balance FROM accounts WHERE id = ?')
     .bind(accountId)
     .first<{ id: number; name: string; opening_balance: number }>();
   if (!acc) return c.json({ error: 'Account not found' }, 404);
 
-  const systemBalance = round2(acc.opening_balance);
+  const systemBalance = round2(liveLedger.balances[accountId] ?? acc.opening_balance ?? 0);
   const difference = round2(actualBalance - systemBalance);
-
-  await c.env.DB.prepare('UPDATE accounts SET opening_balance = ? WHERE id = ?')
-    .bind(actualBalance, accountId)
-    .run();
 
   await c.env.DB.prepare(
     `INSERT INTO account_reconciliations (account_id, date, system_balance, actual_balance, difference, reason, user_id)
@@ -684,6 +676,7 @@ mobile.post('/reconcile', requirePerm('page_mobile'), async (c) => {
     .bind(accountId, date, systemBalance, actualBalance, difference, reason, user.id)
     .run();
 
+  await syncAccountBalances(c.env.DB);
   return c.json({ ok: true, difference }, 201);
 });
 

@@ -56,6 +56,7 @@ export interface LedgerEvents {
     source_account_id: number;
     amount: number;
     commission: number;
+    fee_amount?: number;
     cash_amount: number;
   }>;
   cards: Array<{ account_id: number; tx_type: string; paid_amount: number }>;
@@ -191,8 +192,9 @@ export function calculateForwardLedger(events: LedgerEvents): ForwardLedgerResul
         addBal(walletId, amt + comm);
         if (isCashBankAcc(cashId)) b.mobile_cash_out += cashAmt;
       } else {
+        const simCashback = r.sub_type === 'recharge' ? Math.max(0, comm - Number(r.fee_amount || 0)) : 0;
         addBal(cashId, cashAmt);
-        addBal(walletId, -amt);
+        addBal(walletId, -Math.max(0, amt - simCashback));
         if (isCashBankAcc(cashId)) b.mobile_cash_in += cashAmt;
       }
     }
@@ -363,7 +365,7 @@ export async function computeForwardCashLedger(
       .catch(() => ({ results: [] as Array<{ account_id: number; return_type: string; amount: number }> })),
     db
       .prepare(
-        `SELECT tx_type, COALESCE(sub_type, '') as sub_type, COALESCE(account_id, 1) as account_id, COALESCE(source_account_id, 1) as source_account_id, amount, COALESCE(commission, 0) as commission, COALESCE(cash_amount, 0) as cash_amount
+        `SELECT tx_type, COALESCE(sub_type, '') as sub_type, COALESCE(account_id, 1) as account_id, COALESCE(source_account_id, 1) as source_account_id, amount, COALESCE(commission, 0) as commission, COALESCE(fee_amount, 0) as fee_amount, COALESCE(cash_amount, 0) as cash_amount
          FROM mobile_transactions
          WHERE status = 'completed'
            AND COALESCE(sub_type, '') != 'reversal'${dateFilter('date')}`
@@ -376,6 +378,7 @@ export async function computeForwardCashLedger(
         source_account_id: number;
         amount: number;
         commission: number;
+        fee_amount: number;
         cash_amount: number;
       }>()
       .catch(() => ({
@@ -386,6 +389,7 @@ export async function computeForwardCashLedger(
           source_account_id: number;
           amount: number;
           commission: number;
+          fee_amount: number;
           cash_amount: number;
         }>,
       })),
@@ -534,6 +538,7 @@ export async function computeForwardCashLedgerSplit(
                 COALESCE(source_account_id, 1) as source_account_id,
                 SUM(amount) as amount,
                 SUM(COALESCE(commission, 0)) as commission,
+                SUM(COALESCE(fee_amount, 0)) as fee_amount,
                 SUM(COALESCE(cash_amount, 0)) as cash_amount
          FROM mobile_transactions
          WHERE status = 'completed'
@@ -549,6 +554,7 @@ export async function computeForwardCashLedgerSplit(
         source_account_id: number;
         amount: number;
         commission: number;
+        fee_amount: number;
         cash_amount: number;
       }>()
       .catch(() => ({
@@ -560,6 +566,7 @@ export async function computeForwardCashLedgerSplit(
           source_account_id: number;
           amount: number;
           commission: number;
+          fee_amount: number;
           cash_amount: number;
         }>,
       })),

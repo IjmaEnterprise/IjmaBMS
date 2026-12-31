@@ -280,14 +280,21 @@ expenses.post('/staff/:id/pay', requirePerm('page_expenses'), async (c) => {
     .bind(staffId, date, paymentType, amount, accountId, (body.note || '').trim())
     .run();
 
+  const expNote = `${staffName} (${paymentType})${body.note ? ': ' + body.note : ''}`;
   const expRes = await c.env.DB.prepare(
     "INSERT INTO expenses (date, category, accounting_type, amount, account_id, paid_by, note, user_id) VALUES (?, 'Salary', 'operating_expense', ?, ?, ?, ?, ?)"
   )
-    .bind(date, amount, accountId, String(accountId), `${staffName} (${paymentType})${body.note ? ': ' + body.note : ''}`, user.id)
+    .bind(date, amount, accountId, String(accountId), expNote, user.id)
+    .run();
+  const expId = Number(expRes.meta.last_row_id);
+  await c.env.DB.prepare(
+    "INSERT INTO account_transactions (account_id, date, direction, category, amount, ref_type, ref_id, note, user_id) VALUES (?, ?, 'out', 'operating_expense', ?, 'expense', ?, ?, ?)"
+  )
+    .bind(accountId, date, amount, expId, `Salary: ${expNote}`, user.id)
     .run();
 
   await syncAccountBalances(c.env.DB);
-  await logAudit(c.env.DB, user.id, 'staff_pay', 'expenses', Number(expRes.meta.last_row_id), JSON.stringify({ staff_id: staffId, staff_name: staffName, payment_type: paymentType, amount, date }));
+  await logAudit(c.env.DB, user.id, 'staff_pay', 'expenses', expId, JSON.stringify({ staff_id: staffId, staff_name: staffName, payment_type: paymentType, amount, date }));
   return c.json({ ok: true }, 201);
 });
 
@@ -335,15 +342,22 @@ expenses.post('/bills/:id/pay', requirePerm('page_expenses'), async (c) => {
     return c.json({ error: err instanceof Error ? err.message : 'Accounting period is locked' }, 400);
   }
 
+  const billNote = `Monthly bill: ${bill.name} (${month})`;
   const expRes = await c.env.DB.prepare(
     "INSERT INTO expenses (date, category, accounting_type, amount, account_id, paid_by, note, user_id) VALUES (?, ?, 'operating_expense', ?, ?, ?, ?, ?)"
   )
-    .bind(date, bill.category, bill.amount, bill.account_id, String(bill.account_id), `Monthly bill: ${bill.name} (${month})`, user.id)
+    .bind(date, bill.category, bill.amount, bill.account_id, String(bill.account_id), billNote, user.id)
+    .run();
+  const expId = Number(expRes.meta.last_row_id);
+  await c.env.DB.prepare(
+    "INSERT INTO account_transactions (account_id, date, direction, category, amount, ref_type, ref_id, note, user_id) VALUES (?, ?, 'out', 'operating_expense', ?, 'expense', ?, ?, ?)"
+  )
+    .bind(bill.account_id, date, bill.amount, expId, `${bill.category}: ${billNote}`, user.id)
     .run();
   await c.env.DB.prepare('UPDATE recurring_bills SET last_paid_month = ? WHERE id = ?').bind(month, id).run();
 
   await syncAccountBalances(c.env.DB);
-  await logAudit(c.env.DB, user.id, 'bill_pay', 'expenses', Number(expRes.meta.last_row_id), JSON.stringify({ bill_id: id, name: bill.name, amount: bill.amount, month }));
+  await logAudit(c.env.DB, user.id, 'bill_pay', 'expenses', expId, JSON.stringify({ bill_id: id, name: bill.name, amount: bill.amount, month }));
 
   return c.json({ ok: true });
 });
@@ -361,25 +375,56 @@ expenses.get('/pnl', requireAnyPerm('page_expenses', 'page_cash', 'page_reports'
   const from = c.req.query('from') || new Date().toISOString().slice(0, 7) + '-01';
   const to = c.req.query('to') || new Date().toISOString().slice(0, 10);
 
-  const salesRow = await c.env.DB.prepare(
-    `SELECT COALESCE(SUM(net_total), 0) as total_sales, COALESCE(SUM(total_profit), 0) as gross_profit
-     FROM sales WHERE date >= ? AND date <= ?`
-  )
-    .bind(from, to)
-    .first<{ total_sales: number; gross_profit: number }>();
-
-  const { results: expRows } = await c.env.DB.prepare(
-    `SELECT accounting_type, COALESCE(SUM(amount), 0) as total
-     FROM expenses WHERE date >= ? AND date <= ? GROUP BY accounting_type`
-  )
-    .bind(from, to)
-    .all<{ accounting_type: string; total: number }>();
+  const [salesRow, retRow, mfsRow, cardRow, expRes] = await Promise.all([
+    c.env.DB.prepare(
+      `SELECT COALESCE(SUM(net_total), 0) as total_sales, COALESCE(SUM(total_profit), 0) as gross_profit
+       FROM sales WHERE date >= ? AND date <= ?`
+    )
+      .bind(from, to)
+      .first<{ total_sales: number; gross_profit: number }>(),
+    c.env.DB.prepare(
+      `SELECT COALESCE(SUM(r.total_amount), 0) as ret_rev,
+              COALESCE(SUM(r.total_amount - r.qty * COALESCE(NULLIF(v.cost_wac, 0), v.last_purchase_cost, r.unit_price, 0)), 0) as ret_prof
+       FROM returns r
+       LEFT JOIN variants v ON v.id = r.variant_id
+       WHERE r.return_type = 'sale_return' AND r.date >= ? AND date <= ?`
+    )
+      .bind(from, to)
+      .first<{ ret_rev: number; ret_prof: number }>()
+      .catch(() => ({ ret_rev: 0, ret_prof: 0 })),
+    c.env.DB.prepare(
+      `SELECT COALESCE(SUM(profit_amount), 0) as profit
+       FROM mobile_transactions
+       WHERE date >= ? AND date <= ? AND status = 'completed' AND COALESCE(sub_type, '') != 'reversal'`
+    )
+      .bind(from, to)
+      .first<{ profit: number }>()
+      .catch(() => ({ profit: 0 })),
+    c.env.DB.prepare(
+      `SELECT COALESCE(SUM(profit_amount), 0) as profit
+       FROM card_transactions
+       WHERE date >= ? AND date <= ? AND tx_type = 'sell'`
+    )
+      .bind(from, to)
+      .first<{ profit: number }>()
+      .catch(() => ({ profit: 0 })),
+    c.env.DB.prepare(
+      `SELECT COALESCE(accounting_type, 'operating_expense') as accounting_type, COALESCE(SUM(amount), 0) as total
+       FROM expenses WHERE date >= ? AND date <= ? GROUP BY COALESCE(accounting_type, 'operating_expense')`
+    )
+      .bind(from, to)
+      .all<{ accounting_type: string; total: number }>(),
+  ]);
 
   const map: Record<string, number> = {};
-  for (const r of expRows) map[r.accounting_type] = Number(r.total || 0);
+  for (const r of expRes.results) map[r.accounting_type] = Number(r.total || 0);
 
-  const totalSales = Number(salesRow?.total_sales || 0);
-  const grossProfit = Number(salesRow?.gross_profit || 0);
+  const totalSales = Math.max(0, Number(salesRow?.total_sales || 0) - Number(retRow?.ret_rev || 0));
+  const grossProfit =
+    Number(salesRow?.gross_profit || 0) -
+    Number(retRow?.ret_prof || 0) +
+    Number(mfsRow?.profit || 0) +
+    Number(cardRow?.profit || 0);
   const operatingExpenses = map['operating_expense'] || 0;
   const fixedAssets = map['fixed_asset'] || 0;
   const ownerDrawings = map['owner_drawing'] || 0;
@@ -615,6 +660,8 @@ expenses.post('/capital/:id/move-to-liability', requirePerm('tab_capital_sources
   await c.env.DB.prepare('DELETE FROM capital_entries WHERE id = ?').bind(id).run();
   await syncAccountBalances(c.env.DB);
   await logAudit(c.env.DB, user.id, 'move_to_liability', 'capital_entries', id, JSON.stringify({ holder_id: holderId, holder_name: holderName, amount: existing.amount }));
+  triggerPortalShareAutoSync(c.env.DB, c.env, 'capital_source', existing.source, c.executionCtx);
+  triggerPortalShareAutoSync(c.env.DB, c.env, 'fund_holder', holderId, c.executionCtx);
 
   return c.json({ ok: true, holder_id: holderId, holder_name: holderName, amount: existing.amount });
 });
@@ -809,7 +856,12 @@ expenses.get('/balance-sheet', requireAnyPerm('tab_capital_balance', 'tab_capita
   const user = c.get('user');
   const hideProfit = !hasPerm(user, 'view_profit');
   const cashLedger = await syncAccountBalances(c.env.DB);
-  const stockRow = await c.env.DB.prepare('SELECT COALESCE(SUM(MAX(0, stock_qty) * COALESCE(NULLIF(cost_wac, 0), last_purchase_cost, 0)), 0) as total FROM variants').first<{ total: number }>();
+  const [stockRow, cardStockRow, mfsDueRow, cardDueRow] = await Promise.all([
+    c.env.DB.prepare('SELECT COALESCE(SUM(MAX(0, stock_qty) * COALESCE(NULLIF(cost_wac, 0), last_purchase_cost, 0)), 0) as total FROM variants').first<{ total: number }>(),
+    c.env.DB.prepare('SELECT COALESCE(SUM(MAX(0, stock_qty) * COALESCE(avg_cost, 0)), 0) as total FROM recharge_cards').first<{ total: number }>().catch(() => ({ total: 0 })),
+    c.env.DB.prepare("SELECT COALESCE(SUM(due_amount), 0) as total FROM mobile_transactions WHERE status = 'completed' AND due_amount > 0").first<{ total: number }>().catch(() => ({ total: 0 })),
+    c.env.DB.prepare("SELECT COALESCE(SUM(due_amount), 0) as total FROM card_transactions WHERE tx_type = 'sell' AND due_amount > 0").first<{ total: number }>().catch(() => ({ total: 0 })),
+  ]);
   const custDueRow = await c.env.DB.prepare(
     `SELECT COALESCE(SUM(
        COALESCE(c.opening_due, 0)
@@ -909,26 +961,44 @@ expenses.get('/balance-sheet', requireAnyPerm('tab_capital_balance', 'tab_capita
   const totalPayablePool = +(totalPurchasesBilled + totalSupplierOpening).toFixed(2);
   const supplierPaidPct = totalPayablePool > 0 ? Math.min(100, +((totalPurchasesPaid / totalPayablePool) * 100).toFixed(1)) : 0;
 
-  const capRow = await c.env.DB.prepare('SELECT COALESCE(SUM(amount), 0) as total FROM capital_entries').first<{ total: number }>();
-  const fundLiabRow = await c.env.DB.prepare(
-    `SELECT COALESCE(SUM(CASE WHEN direction = 'in' THEN amount ELSE -amount END), 0) as total FROM fund_transactions`
-  )
-    .first<{ total: number }>()
-    .catch(() => ({ total: 0 }));
-  const salesProfitRow = await c.env.DB.prepare('SELECT COALESCE(SUM(total_profit), 0) as total FROM sales').first<{ total: number }>();
-  const mfsProfitRow = await c.env.DB.prepare('SELECT COALESCE(SUM(commission), 0) as total FROM mobile_transactions').first<{ total: number }>();
-
-  const { results: expRows } = await c.env.DB.prepare(
-    'SELECT accounting_type, COALESCE(SUM(amount), 0) as total FROM expenses GROUP BY accounting_type'
-  ).all<{ accounting_type: string; total: number }>();
+  const [capRow, fundLiabRow, salesProfitRow, saleRetProfitRow, mfsProfitRow, cardProfitRow, expRes] = await Promise.all([
+    c.env.DB.prepare('SELECT COALESCE(SUM(amount), 0) as total FROM capital_entries').first<{ total: number }>(),
+    c.env.DB.prepare(
+      `SELECT COALESCE(SUM(CASE WHEN direction = 'in' THEN amount ELSE -amount END), 0) as total FROM fund_transactions`
+    )
+      .first<{ total: number }>()
+      .catch(() => ({ total: 0 })),
+    c.env.DB.prepare('SELECT COALESCE(SUM(total_profit), 0) as total FROM sales').first<{ total: number }>(),
+    c.env.DB.prepare(
+      `SELECT COALESCE(SUM(r.total_amount - r.qty * COALESCE(NULLIF(v.cost_wac, 0), v.last_purchase_cost, r.unit_price, 0)), 0) as total
+       FROM returns r
+       LEFT JOIN variants v ON v.id = r.variant_id
+       WHERE r.return_type = 'sale_return'`
+    )
+      .first<{ total: number }>()
+      .catch(() => ({ total: 0 })),
+    c.env.DB.prepare(
+      "SELECT COALESCE(SUM(profit_amount), 0) as total FROM mobile_transactions WHERE status = 'completed' AND COALESCE(sub_type, '') != 'reversal'"
+    )
+      .first<{ total: number }>()
+      .catch(() => ({ total: 0 })),
+    c.env.DB.prepare(
+      "SELECT COALESCE(SUM(profit_amount), 0) as total FROM card_transactions WHERE tx_type = 'sell'"
+    )
+      .first<{ total: number }>()
+      .catch(() => ({ total: 0 })),
+    c.env.DB.prepare(
+      "SELECT COALESCE(accounting_type, 'operating_expense') as accounting_type, COALESCE(SUM(amount), 0) as total FROM expenses GROUP BY COALESCE(accounting_type, 'operating_expense')"
+    ).all<{ accounting_type: string; total: number }>(),
+  ]);
 
   const expMap: Record<string, number> = {};
-  for (const r of expRows) expMap[r.accounting_type] = Number(r.total || 0);
+  for (const r of expRes.results) expMap[r.accounting_type] = Number(r.total || 0);
 
   // Forward-computed liquid cash & MFS balances (from Capital & Fund Sources + all dated cash transactions)
   const cashAndMfs = cashLedger.all_liquid_total;
-  const stockValue = Number(stockRow?.total || 0);
-  const customerDue = Number(custDueRow?.total || 0);
+  const stockValue = Number(stockRow?.total || 0) + Number(cardStockRow?.total || 0);
+  const customerDue = Number(custDueRow?.total || 0) + Number(mfsDueRow?.total || 0) + Number(cardDueRow?.total || 0);
   const fixedAssets = expMap['fixed_asset'] || 0;
   const securityDeposits = expMap['security_deposit'] || 0;
   const totalAssets = cashAndMfs + stockValue + customerDue + fixedAssets + securityDeposits;
@@ -937,8 +1007,14 @@ expenses.get('/balance-sheet', requireAnyPerm('tab_capital_balance', 'tab_capita
   const memberDepositsPayable = Number(fundLiabRow?.total || 0);
   const totalCapital = Number(capRow?.total || 0) + (expMap['owner_capital'] || 0);
   const operatingExpenses = expMap['operating_expense'] || 0;
-  const netProfit = Number(salesProfitRow?.total || 0) + Number(mfsProfitRow?.total || 0) - operatingExpenses;
+  const netProfit =
+    Number(salesProfitRow?.total || 0) -
+    Number(saleRetProfitRow?.total || 0) +
+    Number(mfsProfitRow?.total || 0) +
+    Number(cardProfitRow?.total || 0) -
+    operatingExpenses;
   const ownerDrawings = expMap['owner_drawing'] || 0;
+  const visibleNetProfit = hideProfit ? 0 : netProfit;
 
   return c.json({
     assets: {
@@ -955,9 +1031,9 @@ expenses.get('/balance-sheet', requireAnyPerm('tab_capital_balance', 'tab_capita
       supplier_due: +supplierDue.toFixed(2),
       member_deposits_payable: +memberDepositsPayable.toFixed(2),
       total_capital: +totalCapital.toFixed(2),
-      net_profit: hideProfit ? 0 : +netProfit.toFixed(2),
+      net_profit: +visibleNetProfit.toFixed(2),
       owner_drawings: +ownerDrawings.toFixed(2),
-      total_liabilities_equity: +(supplierDue + memberDepositsPayable + totalCapital + netProfit - ownerDrawings).toFixed(2),
+      total_liabilities_equity: +(supplierDue + memberDepositsPayable + totalCapital + visibleNetProfit - ownerDrawings).toFixed(2),
     },
     fund_utilization: {
       purchases_paid: totalPurchasesPaid,

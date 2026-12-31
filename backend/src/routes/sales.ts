@@ -6,6 +6,7 @@ import { assertPeriodOpen } from '../lib/journal';
 import { logAudit } from '../lib/audit';
 import { syncAccountBalances } from '../lib/cashflow';
 import { triggerCustomerShareAutoSync } from '../lib/customerShare';
+import { triggerPortalShareAutoSync } from '../lib/portalShare';
 import { getGojPerCoil, getUnitFactor, resolveLinePricing, toDisplaySaleItem } from '../lib/units';
 import { computeAllPartyMemosLedger, getMemoLedgerSnapshot, getPreviousDueForMemo, recalculatePartyLedger } from '../lib/partyLedger';
 import {
@@ -260,17 +261,18 @@ sales.post('/', requirePerm('tab_sales_memo'), async (c) => {
   for (const item of body.items) {
     const baseUnit = unitByVariant.get(Number(item.variant_id)) || 'Pcs';
     const masterPrice = priceByVariant.get(Number(item.variant_id)) || 0;
+    const discPct = canDiscount ? Math.min(100, Math.max(0, Number(item.discount_pct ?? 0))) : 0;
     const effectiveItem =
       !canEditPrice && masterPrice > 0
         ? {
             ...item,
+            discount_pct: discPct,
             unit_price: masterPrice,
             sell_price:
               Math.round((masterPrice / getUnitFactor(item.sell_unit, baseUnit, gojPerCoil)) * 100) / 100,
           }
-        : item;
+        : { ...item, discount_pct: discPct };
     const priced = resolveLinePricing(effectiveItem, baseUnit, gojPerCoil);
-    const discPct = canDiscount ? Math.min(100, Math.max(0, Number(item.discount_pct ?? 0))) : 0;
 
     subtotal += priced.gross;
     itemDiscount += priced.discount_amount;
@@ -295,11 +297,12 @@ sales.post('/', requirePerm('tab_sales_memo'), async (c) => {
     );
   }
 
-  // Strict stock check BEFORE saving sale memo (prevents negative stock!)
+  // Strict stock check BEFORE saving sale memo (prevents negative stock & protects open Cash Counter reservations!)
   try {
     await assertStockAvailable(
       c.env.DB,
-      resolvedLines.map((l) => ({ variant_id: l.variant_id, qty: l.qty }))
+      resolvedLines.map((l) => ({ variant_id: l.variant_id, qty: l.qty })),
+      { includeOpenCounter: true }
     );
   } catch (err) {
     if (err instanceof StockShortageError) {
@@ -1224,17 +1227,18 @@ sales.put('/:id', requirePerm('tab_sales_memo'), requirePerm('edit_delete_record
   for (const item of body.items) {
     const baseUnit = unitByVariant.get(Number(item.variant_id)) || 'Pcs';
     const masterPrice = priceByVariant.get(Number(item.variant_id)) || 0;
+    const discPct = canDiscount ? Math.min(100, Math.max(0, Number(item.discount_pct ?? 0))) : 0;
     const effectiveItem =
       !canEditPrice && masterPrice > 0
         ? {
             ...item,
+            discount_pct: discPct,
             unit_price: masterPrice,
             sell_price:
               Math.round((masterPrice / getUnitFactor(item.sell_unit, baseUnit, gojPerCoil)) * 100) / 100,
           }
-        : item;
+        : { ...item, discount_pct: discPct };
     const priced = resolveLinePricing(effectiveItem, baseUnit, gojPerCoil);
-    const discPct = canDiscount ? Math.min(100, Math.max(0, Number(item.discount_pct ?? 0))) : 0;
     subtotal += priced.gross;
     itemDiscount += priced.discount_amount;
     resolvedLines.push({
@@ -1259,7 +1263,7 @@ sales.put('/:id', requirePerm('tab_sales_memo'), requirePerm('edit_delete_record
     await assertStockAvailable(
       c.env.DB,
       resolvedLines.map((l) => ({ variant_id: l.variant_id, qty: l.qty })),
-      { excludeSaleId: id }
+      { excludeSaleId: id, includeOpenCounter: true }
     );
   } catch (err) {
     if (err instanceof StockShortageError) {
@@ -1398,6 +1402,7 @@ sales.put('/:id', requirePerm('tab_sales_memo'), requirePerm('edit_delete_record
       profit_delta: recalc.profit_delta,
     })
   );
+  triggerPortalShareAutoSync(c.env.DB, c.env, 'sale_memo', id, c.executionCtx);
   if (old.customer_id) triggerCustomerShareAutoSync(c.env.DB, c.env, old.customer_id, c.executionCtx);
   if (body.customer_id && body.customer_id !== old.customer_id) {
     triggerCustomerShareAutoSync(c.env.DB, c.env, body.customer_id, c.executionCtx);
@@ -1448,12 +1453,26 @@ sales.delete('/:id', requirePerm('tab_sales_memo'), requirePerm('edit_delete_rec
     return c.json({ error: err instanceof Error ? err.message : 'Accounting period is locked' }, 400);
   }
 
-  // Block deleting if later Khata payments are allocated to this memo
+  // Block deleting if later Khata payments or Sales Returns are linked to this memo
   const linked = await getLinkedPaymentsForMemo(c.env.DB, 'sale', id);
   if (linked.length > 0) {
     return c.json(
       {
         error: `Cannot delete Memo #${old.memo_no} because ${linked.length} later Khata receipt(s) are linked to it. Remove or unlink those payment(s) in Customers first.`,
+      },
+      400
+    );
+  }
+  const linkedReturns = await c.env.DB.prepare(
+    "SELECT COUNT(*) as c FROM returns WHERE return_type = 'sale_return' AND memo_id = ?"
+  )
+    .bind(id)
+    .first<{ c: number }>()
+    .catch(() => ({ c: 0 }));
+  if (Number(linkedReturns?.c || 0) > 0) {
+    return c.json(
+      {
+        error: `Cannot delete Memo #${old.memo_no} because ${linkedReturns!.c} Sales Return(s) are linked to it. Cancel the linked return(s) in Returns first.`,
       },
       400
     );

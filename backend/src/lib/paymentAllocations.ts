@@ -426,16 +426,44 @@ export async function capAllocationsForMemo(
       .all<{ id: number; payment_id: number; amount: number }>();
 
     let used = 0;
+    const touchedPaymentIds = new Set<number>();
     for (const r of results) {
       const amt = round2(r.amount);
       const room = round2(Math.max(0, maxAllocAllowed - used));
       if (room <= 0.005) {
         await db.prepare('DELETE FROM payment_allocations WHERE id = ?').bind(r.id).run();
+        touchedPaymentIds.add(Number(r.payment_id));
       } else if (amt > room + 0.005) {
         await db.prepare('UPDATE payment_allocations SET amount = ? WHERE id = ?').bind(room, r.id).run();
+        touchedPaymentIds.add(Number(r.payment_id));
         used = round2(used + room);
       } else {
         used = round2(used + amt);
+      }
+    }
+
+    // Re-sync party_payments summary fields for any payment whose allocation was trimmed/deleted
+    for (const pid of touchedPaymentIds) {
+      const { results: rem } = await db
+        .prepare('SELECT memo_id, COALESCE(memo_no, \'\') as memo_no FROM payment_allocations WHERE payment_id = ? ORDER BY id ASC')
+        .bind(pid)
+        .all<{ memo_id: number; memo_no: string }>();
+      if (rem.length === 1) {
+        await db
+          .prepare('UPDATE party_payments SET memo_type = ?, memo_id = ?, memo_no = ? WHERE id = ?')
+          .bind(memoType, rem[0].memo_id, rem[0].memo_no, pid)
+          .run();
+      } else if (rem.length > 1) {
+        const label = rem.map((a) => a.memo_no).filter(Boolean).join(', ');
+        await db
+          .prepare('UPDATE party_payments SET memo_type = ?, memo_id = NULL, memo_no = ? WHERE id = ?')
+          .bind(memoType, label, pid)
+          .run();
+      } else {
+        await db
+          .prepare('UPDATE party_payments SET memo_type = NULL, memo_id = NULL, memo_no = NULL WHERE id = ?')
+          .bind(pid)
+          .run();
       }
     }
   } catch {

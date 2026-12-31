@@ -593,7 +593,8 @@ export async function recalculateAllInventory(
       date: r.date,
       id: r.id,
       qty: Number(r.qty || 0),
-      unit_cost: Number(r.unit_price || 0),
+      // Sale returns must re-enter FIFO inventory at historical purchase cost (0 -> lastKnownCost), never at selling price
+      unit_cost: r.return_type === 'sale_return' ? 0 : Number(r.unit_price || 0),
     });
   }
 

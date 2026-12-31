@@ -5,6 +5,7 @@ import { recalculateAllInventory } from '../lib/inventory';
 import { syncAccountBalances } from '../lib/cashflow';
 import { logAudit } from '../lib/audit';
 import { ensureLiabilityFundTables } from '../lib/liabilityFunds';
+import { ensurePaymentAllocationsTable } from '../lib/paymentAllocations';
 import { ensureDraftAndCounterTables } from '../lib/salesDrafts';
 import { ensureReferrerTables } from '../lib/referrers';
 import { buildRawSqlDump, computeBackupDigest, type SqlDumpTable } from '../lib/backupSql';
@@ -233,19 +234,7 @@ async function ensureAllExtensionTables(db: D1Database): Promise<void> {
   await ensureLiabilityFundTables(db);
   await ensureDraftAndCounterTables(db);
   await ensureReferrerTables(db, true);
-  await db
-    .prepare(
-      `CREATE TABLE IF NOT EXISTS payment_allocations (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        payment_id INTEGER NOT NULL REFERENCES party_payments(id) ON DELETE CASCADE,
-        party_type TEXT NOT NULL CHECK(party_type IN ('customer', 'supplier')),
-        memo_id INTEGER NOT NULL,
-        memo_no TEXT NOT NULL DEFAULT '',
-        amount REAL NOT NULL,
-        created_at TEXT NOT NULL DEFAULT (datetime('now'))
-      )`
-    )
-    .run();
+  await ensurePaymentAllocationsTable(db);
 }
 
 settings.get('/backup', requirePerm('tab_settings_controls'), async (c) => {

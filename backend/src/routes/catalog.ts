@@ -884,6 +884,7 @@ catalog.post('/import', requirePerm('page_products'), async (c) => {
   }
 
   let imported = 0;
+  const importedVariantIdsWithStock: number[] = [];
   for (const r of rows) {
     if (!r.product_name?.trim()) continue;
 
@@ -953,13 +954,19 @@ catalog.post('/import', requirePerm('page_products'), async (c) => {
       .run();
 
     if (qty !== 0) {
+      const newVid = Number(vRes.meta.last_row_id);
       await c.env.DB.prepare(
         "INSERT INTO stock_moves (variant_id, type, qty_delta, unit_cost, ref_type, note) VALUES (?, 'opening', ?, ?, 'csv_import', 'CSV Import')"
       )
-        .bind(vRes.meta.last_row_id, qty, cost)
+        .bind(newVid, qty, cost)
         .run();
+      importedVariantIdsWithStock.push(newVid);
     }
     imported++;
+  }
+
+  if (importedVariantIdsWithStock.length > 0) {
+    await recalculateVariants(c.env.DB, importedVariantIdsWithStock);
   }
 
   return c.json({ imported });
