@@ -13,6 +13,7 @@ export interface CashBreakdown {
   sales_cash_in: number;
   customer_due_in: number;
   purchase_return_in: number;
+  supplier_commission_in: number;
   mobile_cash_in: number;
   card_cash_in: number;
   fund_deposit_in: number;
@@ -63,6 +64,7 @@ export interface LedgerEvents {
   transfers: Array<{ account_id: number; direction: string; amount: number }>;
   reconciliations: Array<{ account_id: number; difference: number }>;
   fund_transactions?: Array<{ account_id: number; direction: string; amount: number }>;
+  supplier_commissions?: Array<{ account_id: number; amount: number }>;
 }
 
 const isCashOrBank = (type: string) => type === 'cash' || type === 'bank';
@@ -94,6 +96,7 @@ export function calculateForwardLedger(events: LedgerEvents): ForwardLedgerResul
     sales_cash_in: 0,
     customer_due_in: 0,
     purchase_return_in: 0,
+    supplier_commission_in: 0,
     mobile_cash_in: 0,
     card_cash_in: 0,
     fund_deposit_in: 0,
@@ -223,6 +226,13 @@ export function calculateForwardLedger(events: LedgerEvents): ForwardLedgerResul
     if (isCashBankAcc(r.account_id)) b.reconciliation_adj += diff;
   }
 
+  for (const r of events.supplier_commissions || []) {
+    const amt = Number(r.amount || 0);
+    if (amt <= 0) continue;
+    addBal(r.account_id, amt);
+    if (isCashBankAcc(r.account_id)) b.supplier_commission_in += amt;
+  }
+
   for (const r of events.fund_transactions || []) {
     const amt = Number(r.amount || 0);
     if (amt <= 0) continue;
@@ -253,6 +263,7 @@ export function calculateForwardLedger(events: LedgerEvents): ForwardLedgerResul
   b.sales_cash_in = round2(b.sales_cash_in);
   b.customer_due_in = round2(b.customer_due_in);
   b.purchase_return_in = round2(b.purchase_return_in);
+  b.supplier_commission_in = round2(b.supplier_commission_in);
   b.mobile_cash_in = round2(b.mobile_cash_in);
   b.card_cash_in = round2(b.card_cash_in);
   b.fund_deposit_in = round2(b.fund_deposit_in);
@@ -273,6 +284,7 @@ export function calculateForwardLedger(events: LedgerEvents): ForwardLedgerResul
       b.sales_cash_in +
       b.customer_due_in +
       b.purchase_return_in +
+      b.supplier_commission_in +
       b.mobile_cash_in +
       b.card_cash_in +
       b.fund_deposit_in
@@ -328,6 +340,7 @@ export async function computeForwardCashLedger(
     trRes,
     recRes,
     fundRes,
+    supCommRes,
   ] = await Promise.all([
     db
       .prepare('SELECT id, name, type, is_active, opening_date FROM accounts ORDER BY id ASC')
@@ -354,7 +367,7 @@ export async function computeForwardCashLedger(
         `SELECT COALESCE(account_id, 1) as account_id, party_type, amount
          FROM party_payments
          WHERE payment_type != 'cash_paid'
-           AND COALESCE(memo_type, '') != 'return'${dateFilter("substr(COALESCE(NULLIF(paid_at, ''), created_at), 1, 10)")}`
+           AND COALESCE(memo_type, '') NOT IN ('return', 'commission')${dateFilter("substr(COALESCE(NULLIF(paid_at, ''), created_at), 1, 10)")}`
       )
       .bind(...bindOpt)
       .all<{ account_id: number; party_type: string; amount: number }>(),
@@ -413,6 +426,15 @@ export async function computeForwardCashLedger(
       .bind(...bindOpt)
       .all<{ account_id: number; direction: string; amount: number }>()
       .catch(() => ({ results: [] as Array<{ account_id: number; direction: string; amount: number }> })),
+    db
+      .prepare(
+        `SELECT COALESCE(account_id, 1) as account_id, amount
+         FROM supplier_commissions
+         WHERE settlement_mode = 'cash_received'${dateFilter('date')}`
+      )
+      .bind(...bindOpt)
+      .all<{ account_id: number; amount: number }>()
+      .catch(() => ({ results: [] as Array<{ account_id: number; amount: number }> })),
   ]);
 
   return calculateForwardLedger({
@@ -428,6 +450,7 @@ export async function computeForwardCashLedger(
     transfers: trRes.results,
     reconciliations: recRes.results,
     fund_transactions: fundRes.results,
+    supplier_commissions: supCommRes.results,
   });
 }
 
@@ -455,6 +478,7 @@ export async function computeForwardCashLedgerSplit(
     trRes,
     recRes,
     fundRes,
+    supCommRes,
   ] = await Promise.all([
     db
       .prepare('SELECT id, name, type, is_active, opening_date FROM accounts ORDER BY id ASC')
@@ -511,7 +535,7 @@ export async function computeForwardCashLedgerSplit(
                 SUM(amount) as amount
          FROM party_payments
          WHERE payment_type != 'cash_paid'
-           AND COALESCE(memo_type, '') != 'return'
+           AND COALESCE(memo_type, '') NOT IN ('return', 'commission')
          GROUP BY is_before, COALESCE(account_id, 1), party_type`
       )
       .bind(splitDate)
@@ -620,6 +644,18 @@ export async function computeForwardCashLedgerSplit(
       .bind(splitDate)
       .all<{ is_before: number; account_id: number; direction: string; amount: number }>()
       .catch(() => ({ results: [] as Array<{ is_before: number; account_id: number; direction: string; amount: number }> })),
+    db
+      .prepare(
+        `SELECT CASE WHEN date < ? THEN 1 ELSE 0 END as is_before,
+                COALESCE(account_id, 1) as account_id,
+                SUM(amount) as amount
+         FROM supplier_commissions
+         WHERE settlement_mode = 'cash_received' AND amount > 0
+         GROUP BY is_before, COALESCE(account_id, 1)`
+      )
+      .bind(splitDate)
+      .all<{ is_before: number; account_id: number; amount: number }>()
+      .catch(() => ({ results: [] as Array<{ is_before: number; account_id: number; amount: number }> })),
   ]);
 
   const onlyBefore = <T extends { is_before: number }>(arr: T[]) => arr.filter((r) => r.is_before === 1);
@@ -637,6 +673,7 @@ export async function computeForwardCashLedgerSplit(
     transfers: trRes.results,
     reconciliations: recRes.results,
     fund_transactions: fundRes.results,
+    supplier_commissions: supCommRes.results,
   });
 
   const before = calculateForwardLedger({
@@ -652,6 +689,7 @@ export async function computeForwardCashLedgerSplit(
     transfers: onlyBefore(trRes.results),
     reconciliations: onlyBefore(recRes.results),
     fund_transactions: onlyBefore(fundRes.results),
+    supplier_commissions: onlyBefore(supCommRes.results),
   });
 
   return { before, all };

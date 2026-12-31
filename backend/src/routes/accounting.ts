@@ -5,6 +5,8 @@ import { postJournalEntry, reverseJournalEntry, toPaisa } from '../lib/journal';
 import { getGojPerCoil, parseReturnUnitTag, toDisplaySaleItem } from '../lib/units';
 import { computeForwardCashLedger } from '../lib/cashflow';
 import { getCashBookData } from '../lib/cashBook';
+import { ensureSupplierCommissionsTable, STOCK_VALUE_SQL } from '../lib/supplierCommissions';
+import { ensureFreeGiftColumns } from '../lib/inventory';
 import type { AppVariables, Env } from '../types';
 
 const accounting = new Hono<{ Bindings: Env; Variables: AppVariables }>();
@@ -347,9 +349,15 @@ accounting.get('/t-ledger', requirePerm('page_cash'), async (c) => {
      WHERE substr(COALESCE(NULLIF(paid_at, ''), created_at), 1, 10) >= ?
        AND substr(COALESCE(NULLIF(paid_at, ''), created_at), 1, 10) <= ?
        AND payment_type != 'cash_paid'
-       AND COALESCE(memo_type, '') != 'return'
+       AND COALESCE(memo_type, '') NOT IN ('return', 'commission')
      ORDER BY id ASC`
   ).bind(from, to).all<{ id: number; date: string; party_type: string; amount: number; payment_type: string; memo_no: string | null; note: string; account_id: number }>();
+  const { results: supCommCashRows } = await c.env.DB.prepare(
+    `SELECT id, date, title, amount, note, COALESCE(account_id, 1) as account_id
+     FROM supplier_commissions
+     WHERE settlement_mode = 'cash_received' AND date >= ? AND date <= ?
+     ORDER BY date ASC, id ASC`
+  ).bind(from, to).all<{ id: number; date: string; title: string; amount: number; note: string; account_id: number }>().catch(() => ({ results: [] as Array<{ id: number; date: string; title: string; amount: number; note: string; account_id: number }> }));
   const { results: retRows } = await c.env.DB.prepare(
     "SELECT id, date, return_type, party_name, product_name, total_amount, COALESCE(account_id, 1) as account_id FROM returns WHERE date >= ? AND date <= ? AND refund_method = 'cash_refund' ORDER BY date ASC"
   ).bind(from, to).all<{ id: number; date: string; return_type: string; party_name: string; product_name: string; total_amount: number; account_id: number }>().catch(() => ({ results: [] as Array<{ id: number; date: string; return_type: string; party_name: string; product_name: string; total_amount: number; account_id: number }> }));
@@ -423,6 +431,10 @@ accounting.get('/t-ledger', requirePerm('page_cash'), async (c) => {
       periodCr.push({ date: r.date, voucher: `FRT-${r.id}`, particulars: `Deposit Return: ${r.holder_name}${r.note ? ` - ${r.note}` : ''}`, amount: r.amount });
     }
   }
+  for (const r of supCommCashRows) {
+    if (!isCashBank(r.account_id) || Number(r.amount) <= 0) continue;
+    periodDr.push({ date: r.date, voucher: `COM-${r.id}`, particulars: `${r.title}${r.note ? ` - ${r.note}` : ''}`, amount: r.amount });
+  }
 
   const openingBal = openingLedger.cash_and_bank_total;
   const periodDrSum = periodDr.reduce((s, x) => s + Number(x.amount || 0), 0);
@@ -459,7 +471,8 @@ accounting.get('/statements', requireAnyPerm('page_cash', 'page_reports'), async
   const from = c.req.query('from') || today.slice(0, 4) + '-01-01';
   const to = c.req.query('to') || today;
 
-  const [salesAgg, saleRetAgg, mfsAgg, cardAgg, expAgg] = await Promise.all([
+  await ensureSupplierCommissionsTable(c.env.DB);
+  const [salesAgg, saleRetAgg, mfsAgg, cardAgg, supCommAgg, expAgg] = await Promise.all([
     c.env.DB.prepare(
       'SELECT COALESCE(SUM(net_total), 0) as net_sales, COALESCE(SUM(total_profit), 0) as gross_profit FROM sales WHERE date >= ? AND date <= ?'
     ).bind(from, to).first<{ net_sales: number; gross_profit: number }>(),
@@ -477,6 +490,9 @@ accounting.get('/statements', requireAnyPerm('page_cash', 'page_reports'), async
       "SELECT COALESCE(SUM(profit_amount), 0) as card_profit FROM card_transactions WHERE date >= ? AND date <= ? AND tx_type = 'sell'"
     ).bind(from, to).first<{ card_profit: number }>(),
     c.env.DB.prepare(
+      'SELECT COALESCE(SUM(amount), 0) as sup_comm_profit FROM supplier_commissions WHERE earned_date >= ? AND earned_date <= ?'
+    ).bind(from, to).first<{ sup_comm_profit: number }>().catch(() => ({ sup_comm_profit: 0 })),
+    c.env.DB.prepare(
       "SELECT COALESCE(SUM(amount), 0) as op_exp FROM expenses WHERE date >= ? AND date <= ? AND COALESCE(accounting_type, 'operating_expense') NOT IN ('fixed_asset', 'security_deposit', 'owner_capital', 'owner_drawing')"
     ).bind(from, to).first<{ op_exp: number }>(),
   ]);
@@ -485,7 +501,8 @@ accounting.get('/statements', requireAnyPerm('page_cash', 'page_reports'), async
   const salesGrossProfit = +((salesAgg?.gross_profit ?? 0) - (saleRetAgg?.ret_prof ?? 0)).toFixed(2);
   const cogs = +(netSales - salesGrossProfit).toFixed(2);
   const otherIncome = +((mfsAgg?.mfs_profit ?? 0) + (cardAgg?.card_profit ?? 0)).toFixed(2);
-  const totalGrossProfit = +(salesGrossProfit + otherIncome).toFixed(2);
+  const supplierCommissionProfit = +(supCommAgg?.sup_comm_profit ?? 0).toFixed(2);
+  const totalGrossProfit = +(salesGrossProfit + otherIncome + supplierCommissionProfit).toFixed(2);
   const operatingExpenses = +(expAgg?.op_exp ?? 0).toFixed(2);
   const netProfit = +(totalGrossProfit - operatingExpenses).toFixed(2);
 
@@ -497,6 +514,7 @@ accounting.get('/statements', requireAnyPerm('page_cash', 'page_reports'), async
       cogs: hideProfit ? 0 : cogs,
       sales_gross_profit: hideProfit ? 0 : salesGrossProfit,
       mfs_card_profit: hideProfit ? 0 : otherIncome,
+      supplier_commission_profit: hideProfit ? 0 : supplierCommissionProfit,
       total_gross_profit: hideProfit ? 0 : totalGrossProfit,
       operating_expenses: operatingExpenses,
       net_profit: hideProfit ? 0 : netProfit,
@@ -514,7 +532,8 @@ accounting.get('/performance', requirePerm('tab_reports_growth'), async (c) => {
   const whereYear = mode === 'monthly' ? "WHERE substr(date, 1, 4) = ?" : "";
   const bindArgs = mode === 'monthly' ? [year] : [];
 
-  const [salesRes, retRes, mfsRes, cardRes, expRes] = await Promise.all([
+  await ensureSupplierCommissionsTable(c.env.DB);
+  const [salesRes, retRes, mfsRes, cardRes, supCommRes, expRes] = await Promise.all([
     c.env.DB.prepare(
       `SELECT ${groupExpr} as period, COALESCE(SUM(net_total), 0) as net_sales, COALESCE(SUM(total_profit), 0) as gross_profit
        FROM sales ${whereYear} GROUP BY period ORDER BY period ASC`
@@ -541,6 +560,12 @@ accounting.get('/performance', requirePerm('tab_reports_growth'), async (c) => {
        GROUP BY period`
     ).bind(...bindArgs).all<{ period: string; profit: number }>().catch(() => ({ results: [] as Array<{ period: string; profit: number }> })),
     c.env.DB.prepare(
+      `SELECT ${mode === 'yearly' ? "substr(earned_date, 1, 4)" : "target_month"} as period, COALESCE(SUM(amount), 0) as profit
+       FROM supplier_commissions
+       ${mode === 'monthly' ? "WHERE substr(earned_date, 1, 4) = ?" : ""}
+       GROUP BY period`
+    ).bind(...bindArgs).all<{ period: string; profit: number }>().catch(() => ({ results: [] as Array<{ period: string; profit: number }> })),
+    c.env.DB.prepare(
       `SELECT ${groupExpr} as period, COALESCE(SUM(amount), 0) as expenses
        FROM expenses ${whereYear ? whereYear + " AND" : "WHERE"} COALESCE(accounting_type, 'operating_expense') NOT IN ('fixed_asset', 'security_deposit', 'owner_capital', 'owner_drawing')
        GROUP BY period ORDER BY period ASC`
@@ -551,12 +576,13 @@ accounting.get('/performance', requirePerm('tab_reports_growth'), async (c) => {
   const retMap = new Map(retRes.results.map((r) => [r.period, r]));
   const mfsMap = new Map(mfsRes.results.map((r) => [r.period, Number(r.profit || 0)]));
   const cardMap = new Map(cardRes.results.map((r) => [r.period, Number(r.profit || 0)]));
+  const supCommMap = new Map(supCommRes.results.map((r) => [r.period, Number(r.profit || 0)]));
   const expMap = new Map(expRes.results.map((r) => [r.period, Number(r.expenses || 0)]));
   const rows = salesRows.map((r, idx) => {
     const ret = retMap.get(r.period);
     const netSales = +(Number(r.net_sales || 0) - Number(ret?.ret_rev || 0)).toFixed(2);
     const prodProfit = Number(r.gross_profit || 0) - Number(ret?.ret_prof || 0);
-    const grossProfit = +(prodProfit + (mfsMap.get(r.period) || 0) + (cardMap.get(r.period) || 0)).toFixed(2);
+    const grossProfit = +(prodProfit + (mfsMap.get(r.period) || 0) + (cardMap.get(r.period) || 0) + (supCommMap.get(r.period) || 0)).toFixed(2);
     const cogs = +(netSales - prodProfit).toFixed(2);
     const expenses = +(expMap.get(r.period) || 0).toFixed(2);
     const netProfit = +(grossProfit - expenses).toFixed(2);
@@ -728,14 +754,15 @@ accounting.get('/product-ledger/:variantId', requirePerm('tab_reports_ledger'), 
       .all<{ id: number; date: string; type: string; qty_delta: number; unit_cost: number; note: string | null }>(),
     c.env.DB.prepare(
       `SELECT pi.id, p.date, p.memo_no as ref, COALESCE(p.supplier_name, 'Supplier') as party,
-              pi.qty as base_qty, pi.exact_unit_cost as unit_cost, pi.net_value as total
+              pi.qty as base_qty, pi.exact_unit_cost as unit_cost, pi.net_value as total,
+              COALESCE(pi.is_free_gift, 0) as is_free_gift
        FROM purchase_items pi
        JOIN purchases p ON p.id = pi.purchase_id
        WHERE pi.variant_id = ?
        ORDER BY p.date ASC, pi.id ASC`
     )
       .bind(variantId)
-      .all<{ id: number; date: string; ref: string; party: string; base_qty: number; unit_cost: number; total: number }>(),
+      .all<{ id: number; date: string; ref: string; party: string; base_qty: number; unit_cost: number; total: number; is_free_gift: number }>(),
     c.env.DB.prepare(
       `SELECT si.id, s.date, s.memo_no as ref, COALESCE(NULLIF(TRIM(s.customer_name), ''), 'Walk-in') as party,
               si.qty as base_qty, si.unit_price as base_price, COALESCE(si.sell_unit, '') as sell_unit,
@@ -826,21 +853,22 @@ accounting.get('/product-ledger/:variantId', requirePerm('tab_reports_ledger'), 
   let totalPurchasedVal = 0;
   for (const p of purRes.results) {
     const q = Number(p.base_qty || 0);
-    const tot = Number(p.total || 0);
+    const isGift = Number(p.is_free_gift || 0) === 1;
+    const tot = isGift ? 0 : Number(p.total || 0);
     totalPurchasedVal += tot;
     events.push({
       date: String(p.date || '').slice(0, 10),
       priority: 1,
       seqId: p.id,
       kind: 'purchase',
-      type: 'Purchase',
+      type: isGift ? '🎁 Free Gift' : 'Purchase',
       ref: p.ref || `PUR-${p.id}`,
-      party: p.party,
+      party: isGift ? `${p.party} (Company Gift)` : p.party,
       qty_in: +q.toFixed(4),
       qty_out: 0,
       base_delta: q,
       unit: baseUnit,
-      unit_cost: +Number(p.unit_cost || 0).toFixed(2),
+      unit_cost: isGift ? 0 : +Number(p.unit_cost || 0).toFixed(2),
       total: +tot.toFixed(2),
       profit: null,
     });
@@ -962,6 +990,7 @@ accounting.get('/product-ledger/:variantId', requirePerm('tab_reports_ledger'), 
 
 // Corporate Monthly / Period Financial Statement (5 Reconciled Accounting Schedules: IAS 1 + IAS 7 + Position)
 accounting.get('/monthly-statement', requirePerm('tab_reports_monthly'), async (c) => {
+  await Promise.all([ensureSupplierCommissionsTable(c.env.DB), ensureFreeGiftColumns(c.env.DB)]);
   const user = c.get('user');
   const hideProfit = !hasPerm(user, 'view_profit');
   const today = new Date().toISOString().slice(0, 10);
@@ -994,6 +1023,7 @@ accounting.get('/monthly-statement', requirePerm('tab_reports_monthly'), async (
     nonOpexUpToRes,
     mfsProfitRow,
     cardProfitRow,
+    supCommEarnedRes,
     capPeriodRow,
     capUpToRow,
     fundTxUpToRes,
@@ -1131,6 +1161,33 @@ accounting.get('/monthly-statement', requirePerm('tab_reports_monthly'), async (
       .bind(from, to)
       .first<{ profit: number }>()
       .catch(() => ({ profit: 0 })),
+    c.env.DB.prepare(
+      `SELECT sc.id, sc.supplier_id, COALESCE(s.name, 'Supplier') as supplier_name,
+              sc.date, sc.target_month, sc.earned_date, sc.title, sc.memo_nos_summary,
+              ROUND(sc.amount, 2) as amount, sc.settlement_mode,
+              COALESCE(a.name, '') as account_name, COALESCE(sc.note, '') as note
+       FROM supplier_commissions sc
+       LEFT JOIN suppliers s ON s.id = sc.supplier_id
+       LEFT JOIN accounts a ON a.id = sc.account_id
+       WHERE sc.earned_date >= ? AND sc.earned_date <= ?
+       ORDER BY sc.earned_date ASC, sc.id ASC`
+    )
+      .bind(from, to)
+      .all<{
+        id: number;
+        supplier_id: number;
+        supplier_name: string;
+        date: string;
+        target_month: string;
+        earned_date: string;
+        title: string;
+        memo_nos_summary: string;
+        amount: number;
+        settlement_mode: string;
+        account_name: string;
+        note: string;
+      }>()
+      .catch(() => ({ results: [] })),
     c.env.DB.prepare('SELECT COALESCE(SUM(amount), 0) as total FROM capital_entries WHERE date >= ? AND date <= ?')
       .bind(from, to)
       .first<{ total: number }>(),
@@ -1149,7 +1206,7 @@ accounting.get('/monthly-statement', requirePerm('tab_reports_monthly'), async (
       .all<{ holder_id: number; name: string; holder_type: string; date: string; direction: 'in' | 'out'; amount: number }>()
       .catch(() => ({ results: [] })),
     c.env.DB.prepare(
-      `SELECT COALESCE((SELECT SUM(MAX(0, stock_qty) * COALESCE(NULLIF(cost_wac, 0), last_purchase_cost, 0)) FROM variants WHERE is_active = 1), 0)
+      `SELECT ${STOCK_VALUE_SQL}
             + COALESCE((SELECT SUM(MAX(0, stock_qty) * COALESCE(avg_cost, 0)) FROM recharge_cards), 0) as total`
     ).first<{ total: number }>(),
   ]);
@@ -1194,7 +1251,9 @@ accounting.get('/monthly-statement', requirePerm('tab_reports_monthly'), async (
   const cogs = r2(salesNet - productGrossProfit);
   const grossMarginPct = salesNet > 0.005 ? +((productGrossProfit / salesNet) * 100).toFixed(1) : 0;
   const mfsCardProfit = r2(Number(mfsProfitRow?.profit || 0) + Number(cardProfitRow?.profit || 0));
-  const totalGrossIncome = r2(productGrossProfit + mfsCardProfit);
+  const supplierCommissionsList = supCommEarnedRes.results;
+  const supplierCommissionProfit = r2(supplierCommissionsList.reduce((s, r) => s + Number(r.amount || 0), 0));
+  const totalGrossIncome = r2(productGrossProfit + mfsCardProfit + supplierCommissionProfit);
   const expenseCategories = opexCatRes.results;
   const totalOpex = r2(expenseCategories.reduce((s, e) => s + Number(e.total || 0), 0));
   const netProfit = r2(totalGrossIncome - totalOpex);
@@ -1316,6 +1375,8 @@ accounting.get('/monthly-statement', requirePerm('tab_reports_monthly'), async (
       product_gross_profit: hideProfit ? 0 : productGrossProfit,
       gross_margin_pct: hideProfit ? 0 : grossMarginPct,
       mfs_card_profit: hideProfit ? 0 : mfsCardProfit,
+      supplier_commission_profit: hideProfit ? 0 : supplierCommissionProfit,
+      supplier_commissions: hideProfit ? [] : supplierCommissionsList,
       total_gross_income: hideProfit ? 0 : totalGrossIncome,
       operating_expenses: totalOpex,
       net_profit: hideProfit ? 0 : netProfit,
@@ -1355,6 +1416,7 @@ accounting.get('/monthly-statement', requirePerm('tab_reports_monthly'), async (
         customer_due: diffB('customer_due_in'),
         capital_in: diffB('capital_in'),
         loans_deposits_in: diffB('fund_deposit_in'),
+        supplier_commission_in: diffB('supplier_commission_in'),
         mobile_mfs_in: diffB('mobile_cash_in'),
         card_sales_in: diffB('card_cash_in'),
         purchase_return_in: diffB('purchase_return_in'),

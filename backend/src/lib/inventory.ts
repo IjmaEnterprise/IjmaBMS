@@ -4,6 +4,7 @@ export interface InventoryEvent {
   id: number;
   qty: number; // Always positive magnitude
   unit_cost: number;
+  is_free_gift?: boolean;
   purchase_id?: number | null;
   sale_id?: number;
   sale_item_id?: number;
@@ -18,6 +19,7 @@ export interface ReplayedBatch {
   unit_cost: number;
   qty_initial: number;
   qty_remaining: number;
+  is_free_gift?: boolean;
 }
 
 export interface ReplayedSaleItem {
@@ -69,6 +71,30 @@ const round2 = (n: number) => Math.round((Number(n || 0) + Number.EPSILON) * 100
 const round6 = (n: number) => Math.round((Number(n || 0) + Number.EPSILON) * 1e6) / 1e6;
 const normDate = (d: string) => String(d || '').slice(0, 10) || '1970-01-01';
 
+let giftColsEnsured = false;
+export async function ensureFreeGiftColumns(db: D1Database): Promise<void> {
+  if (giftColsEnsured) return;
+  try {
+    const [piInfo, smInfo, sbInfo] = await Promise.all([
+      db.prepare('PRAGMA table_info(purchase_items)').all<{ name: string }>(),
+      db.prepare('PRAGMA table_info(stock_moves)').all<{ name: string }>(),
+      db.prepare('PRAGMA table_info(stock_batches)').all<{ name: string }>(),
+    ]);
+    if (!piInfo.results.some((c) => c.name === 'is_free_gift')) {
+      await db.prepare('ALTER TABLE purchase_items ADD COLUMN is_free_gift INTEGER NOT NULL DEFAULT 0').run();
+    }
+    if (!smInfo.results.some((c) => c.name === 'is_free_gift')) {
+      await db.prepare('ALTER TABLE stock_moves ADD COLUMN is_free_gift INTEGER NOT NULL DEFAULT 0').run();
+    }
+    if (!sbInfo.results.some((c) => c.name === 'is_free_gift')) {
+      await db.prepare('ALTER TABLE stock_batches ADD COLUMN is_free_gift INTEGER NOT NULL DEFAULT 0').run();
+    }
+    giftColsEnsured = true;
+  } catch {
+    giftColsEnsured = true;
+  }
+}
+
 /**
  * Pure, deterministic chronological FIFO replay for a single variant.
  * Ensures historical sales always keep the FIFO batch cost available on their sale date,
@@ -85,10 +111,14 @@ export function replayVariantFifo(events: InventoryEvent[], fallbackCost = 0): F
     return a.id - b.id;
   });
 
-  // Fallback for rare case where a sale was recorded before the very first purchase
-  const firstPurchaseCost =
-    sorted.find((e) => (e.type === 'purchase' || e.type === 'opening') && e.unit_cost > 0)?.unit_cost ??
-    fallbackCost;
+  // Fallback for rare case where a sale was recorded before the very first paid purchase
+  const hasOnlyFreeGifts =
+    sorted.some((e) => Boolean(e.is_free_gift)) &&
+    !sorted.some((e) => (e.type === 'purchase' || e.type === 'opening' || e.type === 'adjust_in') && !e.is_free_gift && e.unit_cost > 0);
+  const firstPurchaseCost = hasOnlyFreeGifts
+    ? 0
+    : sorted.find((e) => (e.type === 'purchase' || e.type === 'opening') && !e.is_free_gift && e.unit_cost > 0)?.unit_cost ??
+      fallbackCost;
 
   const batches: ReplayedBatch[] = [];
   const saleItems: ReplayedSaleItem[] = [];
@@ -103,10 +133,12 @@ export function replayVariantFifo(events: InventoryEvent[], fallbackCost = 0): F
     const evDate = normDate(ev.date);
 
     if (ev.type === 'opening' || ev.type === 'purchase' || ev.type === 'sale_return' || ev.type === 'adjust_in') {
-      const unitCost =
-        ev.unit_cost > 0
-          ? Number(ev.unit_cost)
-          : (lastKnownCost > 0 ? lastKnownCost : firstPurchaseCost);
+      const isGift = Boolean(ev.is_free_gift);
+      const unitCost = isGift
+        ? 0
+        : ev.unit_cost > 0
+        ? Number(ev.unit_cost)
+        : (lastKnownCost > 0 ? lastKnownCost : firstPurchaseCost);
 
       batches.push({
         purchase_id: ev.type === 'purchase' ? (ev.purchase_id ?? null) : null,
@@ -114,11 +146,13 @@ export function replayVariantFifo(events: InventoryEvent[], fallbackCost = 0): F
         unit_cost: round2(unitCost),
         qty_initial: round6(qty),
         qty_remaining: round6(qty),
+        is_free_gift: isGift,
       });
 
       runningStock = round6(runningStock + qty);
-      if (unitCost > 0) lastKnownCost = unitCost;
-      if (ev.type === 'purchase') lastPurchaseCost = round2(unitCost);
+      // Never let a ৳0 Free Gift overwrite the product's normal paid purchase cost!
+      if (!isGift && unitCost > 0) lastKnownCost = unitCost;
+      if (ev.type === 'purchase' && !isGift) lastPurchaseCost = round2(unitCost);
     } else {
       // Stock-out: sale, purchase_return, or adjust_out
       let remaining = qty;
@@ -165,19 +199,31 @@ export function replayVariantFifo(events: InventoryEvent[], fallbackCost = 0): F
     }
   }
 
-  let remQty = 0;
-  let remVal = 0;
+  // Compute displayed cost_wac strictly from PAID batches so Free Gift units never distort the product's normal purchase rate!
+  let paidRemQty = 0;
+  let paidRemVal = 0;
+  let hasGiftBatch = false;
   for (const b of batches) {
+    if (b.is_free_gift) {
+      hasGiftBatch = true;
+      continue;
+    }
     if (b.qty_remaining > 1e-9) {
-      remQty += b.qty_remaining;
-      remVal += b.qty_remaining * b.unit_cost;
+      paidRemQty += b.qty_remaining;
+      paidRemVal += b.qty_remaining * b.unit_cost;
     }
   }
 
   const costWac =
-    remQty > 1e-9
-      ? round2(remVal / remQty)
-      : round2(lastPurchaseCost ?? (lastKnownCost > 0 ? lastKnownCost : fallbackCost));
+    paidRemQty > 1e-9
+      ? round2(paidRemVal / paidRemQty)
+      : lastPurchaseCost !== null
+      ? round2(lastPurchaseCost)
+      : lastKnownCost > 0
+      ? round2(lastKnownCost)
+      : hasGiftBatch
+      ? 0
+      : round2(fallbackCost);
 
   const changedSaleItems = saleItems.filter((s) => s.changed);
   const affectedSaleIds = Array.from(new Set(changedSaleItems.map((s) => s.sale_id)));
@@ -210,6 +256,7 @@ export async function recalculateVariantInventory(
   variantId: number,
   options?: { dryRun?: boolean }
 ): Promise<VariantRecalcResult> {
+  await ensureFreeGiftColumns(db);
   const dryRun = Boolean(options?.dryRun);
 
   const variant = await db
@@ -236,24 +283,26 @@ export async function recalculateVariantInventory(
   // 1. Opening & manual adjustments from stock_moves
   const { results: moves } = await db
     .prepare(
-      `SELECT id, date, type, qty_delta, unit_cost
+      `SELECT id, date, type, qty_delta, unit_cost, COALESCE(is_free_gift, 0) as is_free_gift
        FROM stock_moves
        WHERE variant_id = ? AND type IN ('opening', 'adjust')
        ORDER BY id ASC`
     )
     .bind(variantId)
-    .all<{ id: number; date: string; type: string; qty_delta: number; unit_cost: number }>();
+    .all<{ id: number; date: string; type: string; qty_delta: number; unit_cost: number; is_free_gift: number }>();
 
   for (const m of moves) {
     const delta = Number(m.qty_delta || 0);
     if (Math.abs(delta) < 1e-9) continue;
+    const isGift = Number(m.is_free_gift || 0) === 1;
     if (m.type === 'opening' && delta > 0) {
       events.push({
         type: 'opening',
         date: m.date,
         id: m.id,
         qty: delta,
-        unit_cost: Number(m.unit_cost || 0),
+        unit_cost: isGift ? 0 : Number(m.unit_cost || 0),
+        is_free_gift: isGift,
       });
     } else if (delta > 0) {
       events.push({
@@ -261,7 +310,8 @@ export async function recalculateVariantInventory(
         date: m.date,
         id: m.id,
         qty: delta,
-        unit_cost: Number(m.unit_cost || 0),
+        unit_cost: isGift ? 0 : Number(m.unit_cost || 0),
+        is_free_gift: isGift,
       });
     } else {
       events.push({
@@ -277,22 +327,24 @@ export async function recalculateVariantInventory(
   // 2. Purchases
   const { results: purchases } = await db
     .prepare(
-      `SELECT pi.id, pi.purchase_id, p.date, pi.qty, pi.exact_unit_cost
+      `SELECT pi.id, pi.purchase_id, p.date, pi.qty, pi.exact_unit_cost, COALESCE(pi.is_free_gift, 0) as is_free_gift
        FROM purchase_items pi
        JOIN purchases p ON p.id = pi.purchase_id
        WHERE pi.variant_id = ?
        ORDER BY p.date ASC, pi.id ASC`
     )
     .bind(variantId)
-    .all<{ id: number; purchase_id: number; date: string; qty: number; exact_unit_cost: number }>();
+    .all<{ id: number; purchase_id: number; date: string; qty: number; exact_unit_cost: number; is_free_gift: number }>();
 
   for (const p of purchases) {
+    const isGift = Number(p.is_free_gift || 0) === 1;
     events.push({
       type: 'purchase',
       date: p.date,
       id: p.id,
       qty: Number(p.qty || 0),
-      unit_cost: Number(p.exact_unit_cost || 0),
+      unit_cost: isGift ? 0 : Number(p.exact_unit_cost || 0),
+      is_free_gift: isGift,
       purchase_id: p.purchase_id,
     });
   }
@@ -368,14 +420,14 @@ export async function recalculateVariantInventory(
     // Rebuild stock_batches for this variant cleanly
     stmts.push(db.prepare('DELETE FROM stock_batches WHERE variant_id = ?').bind(variantId));
     for (const b of replay.batches) {
-      // Keep all purchase batches plus any non-purchase batch that still has remaining qty
+      // Keep all purchase batches plus any non-purchase/gift batch that still has remaining qty
       if (b.purchase_id !== null || b.qty_remaining > 1e-9) {
         stmts.push(
           db
             .prepare(
-              'INSERT INTO stock_batches (variant_id, purchase_id, unit_cost, qty_initial, qty_remaining, batch_date) VALUES (?, ?, ?, ?, ?, ?)'
+              'INSERT INTO stock_batches (variant_id, purchase_id, unit_cost, qty_initial, qty_remaining, batch_date, is_free_gift) VALUES (?, ?, ?, ?, ?, ?, ?)'
             )
-            .bind(variantId, b.purchase_id, b.unit_cost, b.qty_initial, b.qty_remaining, b.batch_date)
+            .bind(variantId, b.purchase_id, b.unit_cost, b.qty_initial, b.qty_remaining, b.batch_date, b.is_free_gift ? 1 : 0)
         );
       }
     }
@@ -485,6 +537,7 @@ export async function recalculateAllInventory(
   estimated_sales_count: number;
   details: VariantRecalcResult[];
 }> {
+  await ensureFreeGiftColumns(db);
   const dryRun = Boolean(options?.dryRun);
 
   const [variantsRes, movesRes, purchasesRes, salesRes] = await Promise.all([
@@ -496,20 +549,20 @@ export async function recalculateAllInventory(
     }>(),
     db
       .prepare(
-        `SELECT id, variant_id, date, type, qty_delta, unit_cost
+        `SELECT id, variant_id, date, type, qty_delta, unit_cost, COALESCE(is_free_gift, 0) as is_free_gift
          FROM stock_moves
          WHERE type IN ('opening', 'adjust')
          ORDER BY id ASC`
       )
-      .all<{ id: number; variant_id: number; date: string; type: string; qty_delta: number; unit_cost: number }>(),
+      .all<{ id: number; variant_id: number; date: string; type: string; qty_delta: number; unit_cost: number; is_free_gift: number }>(),
     db
       .prepare(
-        `SELECT pi.id, pi.variant_id, pi.purchase_id, p.date, pi.qty, pi.exact_unit_cost
+        `SELECT pi.id, pi.variant_id, pi.purchase_id, p.date, pi.qty, pi.exact_unit_cost, COALESCE(pi.is_free_gift, 0) as is_free_gift
          FROM purchase_items pi
          JOIN purchases p ON p.id = pi.purchase_id
          ORDER BY p.date ASC, pi.id ASC`
       )
-      .all<{ id: number; variant_id: number; purchase_id: number; date: string; qty: number; exact_unit_cost: number }>(),
+      .all<{ id: number; variant_id: number; purchase_id: number; date: string; qty: number; exact_unit_cost: number; is_free_gift: number }>(),
     db
       .prepare(
         `SELECT si.id as sale_item_id, si.variant_id, si.sale_id, s.date, si.qty, si.line_total, si.cost_snapshot, si.line_profit
@@ -552,22 +605,25 @@ export async function recalculateAllInventory(
   for (const m of movesRes.results) {
     const delta = Number(m.qty_delta || 0);
     if (Math.abs(delta) < 1e-9) continue;
+    const isGift = Number(m.is_free_gift || 0) === 1;
     if (m.type === 'opening' && delta > 0) {
-      pushEvent(m.variant_id, { type: 'opening', date: m.date, id: m.id, qty: delta, unit_cost: Number(m.unit_cost || 0) });
+      pushEvent(m.variant_id, { type: 'opening', date: m.date, id: m.id, qty: delta, unit_cost: isGift ? 0 : Number(m.unit_cost || 0), is_free_gift: isGift });
     } else if (delta > 0) {
-      pushEvent(m.variant_id, { type: 'adjust_in', date: m.date, id: m.id, qty: delta, unit_cost: Number(m.unit_cost || 0) });
+      pushEvent(m.variant_id, { type: 'adjust_in', date: m.date, id: m.id, qty: delta, unit_cost: isGift ? 0 : Number(m.unit_cost || 0), is_free_gift: isGift });
     } else {
       pushEvent(m.variant_id, { type: 'adjust_out', date: m.date, id: m.id, qty: Math.abs(delta), unit_cost: Number(m.unit_cost || 0) });
     }
   }
 
   for (const p of purchasesRes.results) {
+    const isGift = Number(p.is_free_gift || 0) === 1;
     pushEvent(p.variant_id, {
       type: 'purchase',
       date: p.date,
       id: p.id,
       qty: Number(p.qty || 0),
-      unit_cost: Number(p.exact_unit_cost || 0),
+      unit_cost: isGift ? 0 : Number(p.exact_unit_cost || 0),
+      is_free_gift: isGift,
       purchase_id: p.purchase_id,
     });
   }
@@ -640,9 +696,9 @@ export async function recalculateAllInventory(
           stmts.push(
             db
               .prepare(
-                'INSERT INTO stock_batches (variant_id, purchase_id, unit_cost, qty_initial, qty_remaining, batch_date) VALUES (?, ?, ?, ?, ?, ?)'
+                'INSERT INTO stock_batches (variant_id, purchase_id, unit_cost, qty_initial, qty_remaining, batch_date, is_free_gift) VALUES (?, ?, ?, ?, ?, ?, ?)'
               )
-              .bind(v.id, b.purchase_id, b.unit_cost, b.qty_initial, b.qty_remaining, b.batch_date)
+              .bind(v.id, b.purchase_id, b.unit_cost, b.qty_initial, b.qty_remaining, b.batch_date, b.is_free_gift ? 1 : 0)
           );
         }
       }

@@ -402,6 +402,7 @@ export async function buildSupplierKhataSnapshot(
     const { results: rawItems } = await db
       .prepare(
         `SELECT pi.purchase_id, pi.qty, pi.unit_price, pi.discount_pct, pi.net_value, pi.line_final_cost,
+                COALESCE(pi.is_free_gift, 0) as is_free_gift,
                 v.name_en as variant_en, v.unit as base_unit, p.name_en as product_en
          FROM purchase_items pi
          JOIN variants v ON v.id = pi.variant_id
@@ -417,14 +418,16 @@ export async function buildSupplierKhataSnapshot(
         discount_pct: number;
         net_value: number;
         line_final_cost: number;
+        is_free_gift: number;
         variant_en: string;
         base_unit: string;
         product_en: string;
       }>();
 
     for (const it of rawItems) {
-      const label =
+      const baseLabel =
         it.variant_en && it.variant_en !== 'Standard' ? `${it.product_en} — ${it.variant_en}` : it.product_en;
+      const label = Number(it.is_free_gift || 0) === 1 ? `${baseLabel} (FREE GIFT)` : baseLabel;
       const list = itemsByPurId.get(it.purchase_id) || [];
       list.push({
         product_name: label,
@@ -433,7 +436,7 @@ export async function buildSupplierKhataSnapshot(
         unit_price: r2(it.unit_price),
         discount_pct: r2(it.discount_pct),
         net_value: r2(it.net_value),
-        line_final_cost: r2(it.line_final_cost || it.net_value),
+        line_final_cost: Number(it.is_free_gift || 0) === 1 ? 0 : r2(it.line_final_cost || it.net_value),
       });
       itemsByPurId.set(it.purchase_id, list);
     }
@@ -514,15 +517,22 @@ export async function buildSupplierKhataSnapshot(
   for (const pay of payRes.results) {
     if (pay.payment_type === 'cash_paid') continue;
     const isReturn = pay.memo_type === 'return';
+    const isCommission = pay.memo_type === 'commission';
     const allocs = allocByPay.get(pay.id) || [];
     const allocNote = allocs.length > 0 ? `Applied to ${allocs.map((a) => a.memo_no).join(', ')}` : '';
-    const detailParts = [pay.account_name ? `Via ${pay.account_name}` : '', allocNote, pay.note || ''].filter(Boolean);
+    const detailParts = [
+      !isCommission && pay.account_name ? `Via ${pay.account_name}` : '',
+      allocNote,
+      pay.note || '',
+    ].filter(Boolean);
     rawTx.push({
       date: String(pay.paid_at || '').slice(0, 10),
       sortTs: `${String(pay.paid_at || '')} ${String(pay.id).padStart(6, '0')}`,
       kind: isReturn ? 'return' : 'payment',
-      ref: isReturn ? 'Purchase Return' : pay.account_name || 'Payment',
-      detail: detailParts.join(' · ') || (isReturn ? 'Returned goods adjustment' : 'Supplier payment'),
+      ref: isReturn ? 'Purchase Return' : isCommission ? 'Commission Credit' : pay.account_name || 'Payment',
+      detail:
+        detailParts.join(' · ') ||
+        (isReturn ? 'Returned goods adjustment' : isCommission ? 'Company commission adjustment' : 'Supplier payment'),
       billed: 0,
       paid: r2(pay.amount),
     });
@@ -786,6 +796,7 @@ export async function buildPurchaseMemoSnapshot(
   const { results: rawItems } = await db
     .prepare(
       `SELECT pi.qty, pi.unit_price, pi.discount_pct, pi.net_value, pi.line_final_cost,
+              COALESCE(pi.is_free_gift, 0) as is_free_gift,
               v.name_en as variant_en, v.unit as base_unit, pr.name_en as product_en
        FROM purchase_items pi
        JOIN variants v ON v.id = pi.variant_id
@@ -800,14 +811,16 @@ export async function buildPurchaseMemoSnapshot(
       discount_pct: number;
       net_value: number;
       line_final_cost: number;
+      is_free_gift: number;
       variant_en: string;
       base_unit: string;
       product_en: string;
     }>();
 
   const items = rawItems.map((it) => {
-    const label =
+    const baseLabel =
       it.variant_en && it.variant_en !== 'Standard' ? `${it.product_en} — ${it.variant_en}` : it.product_en;
+    const label = Number(it.is_free_gift || 0) === 1 ? `${baseLabel} (FREE GIFT)` : baseLabel;
     return {
       product_name: label,
       qty: Math.round(Number(it.qty || 0) * 1000) / 1000,
@@ -815,7 +828,7 @@ export async function buildPurchaseMemoSnapshot(
       unit_price: r2(it.unit_price),
       discount_pct: r2(it.discount_pct),
       net_value: r2(it.net_value),
-      line_final_cost: r2(it.line_final_cost || it.net_value),
+      line_final_cost: Number(it.is_free_gift || 0) === 1 ? 0 : r2(it.line_final_cost || it.net_value),
     };
   });
 

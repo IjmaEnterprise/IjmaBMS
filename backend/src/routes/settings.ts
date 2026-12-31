@@ -6,6 +6,8 @@ import { syncAccountBalances } from '../lib/cashflow';
 import { logAudit } from '../lib/audit';
 import { ensureLiabilityFundTables } from '../lib/liabilityFunds';
 import { ensurePaymentAllocationsTable } from '../lib/paymentAllocations';
+import { ensureSupplierCommissionsTable } from '../lib/supplierCommissions';
+import { ensureFreeGiftColumns } from '../lib/inventory';
 import { ensureDraftAndCounterTables } from '../lib/salesDrafts';
 import { ensureReferrerTables } from '../lib/referrers';
 import { buildRawSqlDump, computeBackupDigest, type SqlDumpTable } from '../lib/backupSql';
@@ -222,6 +224,7 @@ const BACKUP_TABLES_INSERT_ORDER = [
   'stock_moves',
   'party_payments',
   'payment_allocations',
+  'supplier_commissions',
   'account_transactions',
   'returns',
   'chart_of_accounts',
@@ -231,6 +234,8 @@ const BACKUP_TABLES_INSERT_ORDER = [
 ];
 
 async function ensureAllExtensionTables(db: D1Database): Promise<void> {
+  await ensureFreeGiftColumns(db);
+  await ensureSupplierCommissionsTable(db);
   await ensureLiabilityFundTables(db);
   await ensureDraftAndCounterTables(db);
   await ensureReferrerTables(db, true);

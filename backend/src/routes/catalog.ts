@@ -1,7 +1,7 @@
 import { Hono } from 'hono';
 import { authMiddleware, requireAnyPerm, requirePerm } from '../middleware/auth';
 import { hasPerm } from '../lib/permissions';
-import { recalculateVariants } from '../lib/inventory';
+import { ensureFreeGiftColumns, recalculateVariants } from '../lib/inventory';
 import { assertPeriodOpen } from '../lib/journal';
 import { assertStockAvailable, StockShortageError } from '../lib/stockGuard';
 import { getGojPerCoil, parseReturnUnitTag, toDisplaySaleItem } from '../lib/units';
@@ -196,6 +196,7 @@ catalog.patch('/discount-groups/:id', requireAnyPerm('tab_settings_catalog', 'pa
 
 // --- Products & Variants ---
 catalog.get('/variants', async (c) => {
+  await ensureFreeGiftColumns(c.env.DB);
   const user = c.get('user');
   const hideCost = !hasPerm(user, 'view_cost');
   const includeArchived = c.req.query('include_archived') === '1';
@@ -227,13 +228,14 @@ catalog.get('/variants', async (c) => {
 
   const [batchesRes, lastPurRes, purHist, saleHist, retHist, ctrHist, moveHist, batchHist] = await Promise.all([
     c.env.DB.prepare(
-      'SELECT variant_id, unit_cost, qty_remaining, batch_date FROM stock_batches WHERE qty_remaining > 0 ORDER BY id ASC'
-    ).all<{ variant_id: number; unit_cost: number; qty_remaining: number; batch_date: string }>(),
+      'SELECT variant_id, unit_cost, qty_remaining, batch_date, COALESCE(is_free_gift, 0) as is_free_gift FROM stock_batches WHERE qty_remaining > 0 ORDER BY id ASC'
+    ).all<{ variant_id: number; unit_cost: number; qty_remaining: number; batch_date: string; is_free_gift: number }>(),
     !hideCost
       ? c.env.DB.prepare(
           `SELECT pi.variant_id, pi.unit_price, pi.discount_pct, pi.basic_pct, pi.spec1_pct, pi.spec2_pct, pi.exact_unit_cost
            FROM purchase_items pi
            JOIN purchases p ON p.id = pi.purchase_id
+           WHERE COALESCE(pi.is_free_gift, 0) = 0
            ORDER BY p.date DESC, p.id DESC, pi.id DESC`
         ).all<{
           variant_id: number;
@@ -277,10 +279,14 @@ catalog.get('/variants', async (c) => {
 
   const batches = batchesRes.results;
   const batchMap = new Map<number, typeof batches>();
+  const giftRemMap = new Map<number, number>();
   for (const b of batches) {
     const arr = batchMap.get(b.variant_id) || [];
     arr.push(b);
     batchMap.set(b.variant_id, arr);
+    if (Number(b.is_free_gift || 0) === 1 && Number(b.qty_remaining || 0) > 0) {
+      giftRemMap.set(b.variant_id, Math.round(((giftRemMap.get(b.variant_id) || 0) + Number(b.qty_remaining)) * 1e6) / 1e6);
+    }
   }
 
   const lastPurMap = new Map<number, (typeof lastPurRes.results)[number]>();
@@ -303,6 +309,7 @@ catalog.get('/variants', async (c) => {
     if (hideCost) {
       return {
         ...r,
+        gift_stock_qty: giftRemMap.get(vid) || 0,
         cost_wac: undefined,
         last_purchase_cost: undefined,
         ...(includeArchived ? { history_count: histCount, has_history: (histCount || 0) > 0 } : {}),
@@ -311,6 +318,7 @@ catalog.get('/variants', async (c) => {
     const lp = lastPurMap.get(vid);
     return {
       ...r,
+      gift_stock_qty: giftRemMap.get(vid) || 0,
       batches: batchMap.get(vid) || [],
       last_list_price: lp ? Number(lp.unit_price) : null,
       last_discount_pct: lp ? Number(lp.discount_pct ?? 0) : null,
@@ -578,6 +586,7 @@ catalog.patch('/variants/:id/price', requirePerm('edit_price_margin'), async (c)
 
 // Dedicated Admin Stock Adjustment Voucher (mandatory reason + Period Lock + audit trail + FIFO replay)
 catalog.post('/variants/:id/adjust', requirePerm('edit_delete_records'), async (c) => {
+  await ensureFreeGiftColumns(c.env.DB);
   const id = Number(c.req.param('id'));
   const user = c.get('user');
   const body = await c.req.json<{
@@ -586,6 +595,7 @@ catalog.post('/variants/:id/adjust', requirePerm('edit_delete_records'), async (
     reason: string;
     note?: string;
     unit_cost?: number;
+    is_free_gift?: boolean;
     date?: string;
   }>();
 
@@ -617,17 +627,22 @@ catalog.post('/variants/:id/adjust', requirePerm('edit_delete_records'), async (
     return c.json({ error: err instanceof Error ? err.message : 'Accounting period is locked' }, 400);
   }
 
-  const rawCost = body.unit_cost !== undefined && body.unit_cost !== null ? Number(body.unit_cost) : Number(existing.cost_wac || existing.last_purchase_cost || 0);
+  const isFreeGift = delta > 0 && (Boolean(body.is_free_gift) || /free gift/i.test(reason));
+  const rawCost = isFreeGift
+    ? 0
+    : body.unit_cost !== undefined && body.unit_cost !== null
+    ? Number(body.unit_cost)
+    : Number(existing.cost_wac || existing.last_purchase_cost || 0);
   if (!Number.isFinite(rawCost) || rawCost < 0) {
     return c.json({ error: 'Unit cost cannot be negative' }, 400);
   }
-  const unitCost = Math.round(rawCost * 100) / 100;
+  const unitCost = isFreeGift ? 0 : Math.round(rawCost * 100) / 100;
   const fullNote = body.note?.trim() ? `${reason} — ${body.note.trim()} (by ${user.name})` : `${reason} (by ${user.name})`;
 
   const ins = await c.env.DB.prepare(
-    "INSERT INTO stock_moves (variant_id, date, type, qty_delta, unit_cost, ref_type, note) VALUES (?, ?, 'adjust', ?, ?, 'stock_adjustment', ?)"
+    "INSERT INTO stock_moves (variant_id, date, type, qty_delta, unit_cost, ref_type, note, is_free_gift) VALUES (?, ?, 'adjust', ?, ?, 'stock_adjustment', ?, ?)"
   )
-    .bind(id, adjDate, delta, unitCost, fullNote)
+    .bind(id, adjDate, delta, unitCost, fullNote, isFreeGift ? 1 : 0)
     .run();
 
   await recalculateVariants(c.env.DB, [id]);
@@ -974,6 +989,7 @@ catalog.post('/import', requirePerm('page_products'), async (c) => {
 
 // 360° Product Stock, Purchase & Sales History (enriched with Supplier, Customer, Memo #, Discount %, Running Stock)
 catalog.get('/variants/:id/history', requireAnyPerm('page_products', 'page_sales', 'page_purchases'), async (c) => {
+  await ensureFreeGiftColumns(c.env.DB);
   const id = Number(c.req.param('id'));
   const user = c.get('user');
   const hideCost = !hasPerm(user, 'view_cost');
@@ -1009,6 +1025,7 @@ catalog.get('/variants/:id/history', requireAnyPerm('page_products', 'page_sales
           `SELECT pi.id, p.id as purchase_id, p.date, p.memo_no,
                   COALESCE(NULLIF(p.supplier_name, ''), sup.name, 'Cash Supplier') as supplier_name,
                   pi.qty, pi.unit_price, pi.discount_pct, pi.exact_unit_cost, pi.net_value,
+                  COALESCE(pi.is_free_gift, 0) as is_free_gift,
                   COALESCE((SELECT SUM(sb.qty_remaining) FROM stock_batches sb WHERE sb.purchase_id = p.id AND sb.variant_id = pi.variant_id), 0) as qty_remaining
            FROM purchase_items pi
            JOIN purchases p ON p.id = pi.purchase_id
@@ -1034,7 +1051,7 @@ catalog.get('/variants/:id/history', requireAnyPerm('page_products', 'page_sales
     hideCost
       ? Promise.resolve({ results: [] as Record<string, unknown>[] })
       : c.env.DB.prepare(
-          'SELECT id, purchase_id, batch_date, unit_cost, qty_initial, qty_remaining FROM stock_batches WHERE variant_id = ? AND qty_remaining > 0 ORDER BY batch_date ASC, id ASC'
+          'SELECT id, purchase_id, batch_date, unit_cost, qty_initial, qty_remaining, COALESCE(is_free_gift, 0) as is_free_gift FROM stock_batches WHERE variant_id = ? AND qty_remaining > 0 ORDER BY batch_date ASC, id ASC'
         )
           .bind(id)
           .all<Record<string, unknown>>(),

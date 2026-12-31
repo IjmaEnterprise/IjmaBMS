@@ -36,6 +36,7 @@ interface VariantRow {
   last_purchase_cost?: number;
   sale_price: number;
   stock_qty: number;
+  gift_stock_qty?: number;
   reorder_qty: number;
   main_category_en: string;
   sub_category_id: number;
@@ -72,6 +73,7 @@ interface StockMove {
   display_qty_delta?: number;
   display_unit?: string;
   display_unit_cost?: number;
+  is_free_gift?: number;
 }
 
 interface PurchaseHistoryRow {
@@ -86,6 +88,7 @@ interface PurchaseHistoryRow {
   exact_unit_cost: number;
   net_value: number;
   qty_remaining: number;
+  is_free_gift?: number;
 }
 
 interface SaleHistoryRow {
@@ -124,7 +127,9 @@ interface ShopAdjustmentRow {
   brand_en: string;
 }
 
+const GIFT_ADJUST_REASON = '🎁 Company Free Gift / Bonus (৳0 Cost)';
 const ADJUST_REASONS = [
+  GIFT_ADJUST_REASON,
   'Opening Stock Correction',
   'Physical Count Audit',
   'Damaged / Defective',
@@ -348,13 +353,19 @@ export default function ProductsPage() {
         return;
       }
     }
+    const isGiftReason = adjForm.reason === GIFT_ADJUST_REASON;
+    if (isGiftReason && delta < 0) {
+      alert('Free Gift / Bonus adjustment can only ADD stock (New Stock must be greater than Current Stock).');
+      return;
+    }
     setAdjSaving(true);
     try {
       const res = await api<{ stock_qty?: number }>(`/api/catalog/variants/${adjusting.id}/adjust`, {
         method: 'POST',
         body: JSON.stringify({
           new_stock_qty: targetQty,
-          unit_cost: delta > 0 ? Number(adjForm.unit_cost || 0) : undefined,
+          unit_cost: delta > 0 ? (isGiftReason ? 0 : Number(adjForm.unit_cost || 0)) : undefined,
+          is_free_gift: isGiftReason && delta > 0,
           reason: adjForm.reason,
           note: adjForm.note,
           date: adjForm.date,
@@ -1612,7 +1623,14 @@ export default function ProductsPage() {
                       )}
                     </td>
                     <td className={`px-3 py-3 text-right font-bold ${v.stock_qty < -0.0001 ? 'text-rose-600' : 'text-slate-900'}`} title={isCoilUnit(v.unit) ? `${v.stock_qty} Coil` : undefined}>
-                      {formatStockQty(v.stock_qty, v.unit, gojPerCoil)}
+                      <div>{formatStockQty(v.stock_qty, v.unit, gojPerCoil)}</div>
+                      {Number(v.gift_stock_qty || 0) > 0.0001 && (
+                        <div className="mt-0.5">
+                          <span className="inline-flex items-center px-1.5 py-0.2 rounded-md bg-emerald-50 border border-emerald-200 text-emerald-700 text-[10px] font-bold whitespace-nowrap">
+                            +{formatStockQty(Number(v.gift_stock_qty || 0), v.unit, gojPerCoil)} 🎁 Gift
+                          </span>
+                        </div>
+                      )}
                     </td>
                     {isAdmin && (
                       <td className="px-3 py-3 text-right font-semibold text-slate-700">
@@ -1867,7 +1885,9 @@ export default function ProductsPage() {
                 </div>
               )}
 
-              {delta > 1e-6 && (
+              {delta > 1e-6 && (() => {
+                const isGift = adjForm.reason === GIFT_ADJUST_REASON;
+                return (
                 <div>
                   <label className="block text-[11px] font-semibold text-slate-500 mb-1">
                     Unit Cost for Added Stock (৳ / {adjusting.unit})
@@ -1876,22 +1896,42 @@ export default function ProductsPage() {
                     type="number"
                     step="0.01"
                     min="0"
-                    value={adjForm.unit_cost}
+                    disabled={isGift}
+                    value={isGift ? '0' : adjForm.unit_cost}
                     onChange={(e) => setAdjForm({ ...adjForm, unit_cost: e.target.value })}
-                    className={inputCls}
+                    className={
+                      isGift
+                        ? 'w-full px-3 py-2 rounded-xl bg-emerald-50 border border-emerald-200 text-sm text-emerald-800 font-bold cursor-not-allowed'
+                        : inputCls
+                    }
                   />
-                  <p className="text-[10px] text-slate-400 mt-0.5">
-                    Used to value this added stock in FIFO &amp; Balance Sheet (defaults to current WAC).
+                  <p className={`text-[10px] mt-0.5 ${isGift ? 'text-emerald-700 font-medium' : 'text-slate-400'}`}>
+                    {isGift
+                      ? 'Free Gift batch is stored at ৳0 cost — does NOT change your product purchase rate or stock value! Selling it records 100% profit.'
+                      : 'Used to value this added stock in FIFO & Balance Sheet (defaults to current WAC).'}
                   </p>
                 </div>
-              )}
+                );
+              })()}
 
               <div>
                 <label className="block text-[11px] font-semibold text-slate-500 mb-1">Reason *</label>
                 <select
                   required
                   value={adjForm.reason}
-                  onChange={(e) => setAdjForm({ ...adjForm, reason: e.target.value })}
+                  onChange={(e) => {
+                    const nextReason = e.target.value;
+                    setAdjForm((prev) => ({
+                      ...prev,
+                      reason: nextReason,
+                      unit_cost:
+                        nextReason === GIFT_ADJUST_REASON
+                          ? '0'
+                          : prev.reason === GIFT_ADJUST_REASON
+                          ? String(Number(adjusting.cost_wac || adjusting.last_purchase_cost || 0))
+                          : prev.unit_cost,
+                    }));
+                  }}
                   className={inputCls}
                 >
                   {ADJUST_REASONS.map((r) => (
@@ -2060,8 +2100,8 @@ export default function ProductsPage() {
                         <tr key={m.id} className="hover:bg-[#f8f9fc]">
                           <td className="px-3 py-2 text-slate-500 whitespace-nowrap">{m.date}</td>
                           <td className="px-3 py-2">
-                            <span className={`px-2 py-0.5 rounded-md text-[10px] font-bold uppercase ${badgeCls}`}>
-                              {m.type}
+                            <span className={`px-2 py-0.5 rounded-md text-[10px] font-bold uppercase ${m.is_free_gift === 1 ? 'bg-emerald-100 text-emerald-700' : badgeCls}`}>
+                              {m.is_free_gift === 1 ? '🎁 Gift' : m.type}
                             </span>
                           </td>
                           <td className="px-3 py-2">
@@ -2185,16 +2225,25 @@ export default function ProductsPage() {
                   </thead>
                   <tbody className="divide-y divide-[#f5f6fa] tabular-nums">
                     {historyPurchases.map((p) => (
-                      <tr key={p.id} className="hover:bg-[#f8f9fc]">
+                      <tr key={p.id} className={`hover:bg-[#f8f9fc] ${p.is_free_gift === 1 ? 'bg-emerald-50/35' : ''}`}>
                         <td className="px-3 py-2 text-slate-500 whitespace-nowrap">{p.date}</td>
-                        <td className="px-3 py-2 font-semibold text-indigo-600 whitespace-nowrap">{p.memo_no}</td>
+                        <td className="px-3 py-2 font-semibold text-indigo-600 whitespace-nowrap">
+                          <span>{p.memo_no}</span>
+                          {p.is_free_gift === 1 && (
+                            <span className="ml-1.5 px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-700 text-[9.5px] font-bold">
+                              🎁 Gift
+                            </span>
+                          )}
+                        </td>
                         <td className="px-3 py-2 font-medium text-slate-800">{p.supplier_name}</td>
                         <td className="px-3 py-2 text-right font-bold text-emerald-600 whitespace-nowrap">
                           {formatStockQty(p.qty, historyFor.unit, gojPerCoil)}
                         </td>
-                        <td className="px-3 py-2 text-right text-slate-600">৳ {Number(p.unit_price || 0).toFixed(2)}</td>
+                        <td className="px-3 py-2 text-right text-slate-600">
+                          {p.is_free_gift === 1 ? 'FREE' : `৳ ${Number(p.unit_price || 0).toFixed(2)}`}
+                        </td>
                         <td className="px-3 py-2 text-right text-slate-500">
-                          {Number(p.discount_pct || 0) > 0 ? `${Number(p.discount_pct).toFixed(1)}%` : '—'}
+                          {p.is_free_gift === 1 ? '—' : Number(p.discount_pct || 0) > 0 ? `${Number(p.discount_pct).toFixed(1)}%` : '—'}
                         </td>
                         <td className="px-3 py-2 text-right font-semibold text-slate-800">
                           ৳ {Number(p.exact_unit_cost || 0).toFixed(2)}

@@ -3,12 +3,14 @@ import { authMiddleware, requirePerm } from '../middleware/auth';
 import { hasPerm, isAccountAllowed } from '../lib/permissions';
 import { getGojPerCoil, toDisplaySaleItem } from '../lib/units';
 import { computeForwardCashLedger, computeForwardCashLedgerSplit, syncAccountBalances } from '../lib/cashflow';
+import { ensureSupplierCommissionsTable, STOCK_VALUE_SQL } from '../lib/supplierCommissions';
 import type { AppVariables, Env } from '../types';
 
 const dashboard = new Hono<{ Bindings: Env; Variables: AppVariables }>();
 dashboard.use('*', authMiddleware);
 
 dashboard.get('/', requirePerm('page_dashboard'), async (c) => {
+  await ensureSupplierCommissionsTable(c.env.DB);
   // Single parallel wave: SQL-aggregated Forward Cash Ledger + single-pass GROUP BY dues (zero DB writes!)
   const nowDt = new Date();
   const today = nowDt.toISOString().slice(0, 10);
@@ -35,6 +37,7 @@ dashboard.get('/', requirePerm('page_dashboard'), async (c) => {
     monthRetRow,
     monthMfsRow,
     monthCardRow,
+    monthSupCommRow,
     monthOpexRow,
     todaySalesRow,
     yesterdaySalesRow,
@@ -58,7 +61,7 @@ dashboard.get('/', requirePerm('page_dashboard'), async (c) => {
   ] = await Promise.all([
     c.env.DB.prepare(
       `SELECT COUNT(*) as total_items,
-              COALESCE(SUM(MAX(0, stock_qty) * COALESCE(NULLIF(cost_wac, 0), last_purchase_cost, 0)), 0) as total_stock_value,
+              ${STOCK_VALUE_SQL} as total_stock_value,
               COALESCE(SUM(CASE WHEN stock_qty <= reorder_qty THEN 1 ELSE 0 END), 0) as low_stock_count
        FROM variants WHERE is_active = 1`
     ).first<{ total_items: number; total_stock_value: number; low_stock_count: number }>(),
@@ -134,6 +137,14 @@ dashboard.get('/', requirePerm('page_dashboard'), async (c) => {
       `SELECT COALESCE(SUM(profit_amount), 0) as profit
        FROM card_transactions
        WHERE date >= ? AND date <= ? AND tx_type = 'sell'`
+    )
+      .bind(monthStart, today)
+      .first<{ profit: number }>()
+      .catch(() => ({ profit: 0 })),
+    c.env.DB.prepare(
+      `SELECT COALESCE(SUM(amount), 0) as profit
+       FROM supplier_commissions
+       WHERE earned_date >= ? AND earned_date <= ?`
     )
       .bind(monthStart, today)
       .first<{ profit: number }>()
@@ -410,7 +421,8 @@ dashboard.get('/', requirePerm('page_dashboard'), async (c) => {
     Number(monthSalesRow?.profit || 0) -
     Number(monthRetRow?.ret_prof || 0) +
     Number(monthMfsRow?.profit || 0) +
-    Number(monthCardRow?.profit || 0)
+    Number(monthCardRow?.profit || 0) +
+    Number(monthSupCommRow?.profit || 0)
   ).toFixed(2);
   const mOpex = +Number(monthOpexRow?.opex || 0).toFixed(2);
   const mNetProfit = +(mGrossProfit - mOpex).toFixed(2);
@@ -608,8 +620,14 @@ dashboard.get('/daybook', requirePerm('page_cash'), async (c) => {
      WHERE substr(COALESCE(NULLIF(paid_at, ''), created_at), 1, 10) >= ?
        AND substr(COALESCE(NULLIF(paid_at, ''), created_at), 1, 10) <= ?
        AND payment_type != 'cash_paid'
-       AND COALESCE(memo_type, '') != 'return'`
+       AND COALESCE(memo_type, '') NOT IN ('return', 'commission')`
   ).bind(from, to).all<{ id: number; date: string; party_type: string; payment_type: string; memo_no: string | null; amount: number; note: string }>();
+
+  const { results: supCommCashRows } = await c.env.DB.prepare(
+    `SELECT id, date, title, amount, COALESCE(note, '') as note
+     FROM supplier_commissions
+     WHERE settlement_mode = 'cash_received' AND date >= ? AND date <= ?`
+  ).bind(from, to).all<{ id: number; date: string; title: string; amount: number; note: string }>().catch(() => ({ results: [] as Array<{ id: number; date: string; title: string; amount: number; note: string }> }));
 
   const { results: capRows } = await c.env.DB.prepare(
     'SELECT id, date, source, amount, note FROM capital_entries WHERE date >= ? AND date <= ?'
@@ -776,7 +794,12 @@ dashboard.get('/daybook', requirePerm('page_cash'), async (c) => {
     }
   );
 
-  const totalCashIn = totals.sales_cash + totals.customer_due_recv + totals.owner_capital + totals.mfs_in + returnCashIn + fundCashIn;
+  let supCommCashIn = 0;
+  for (const r of supCommCashRows) {
+    getDay(r.date);
+    supCommCashIn += Number(r.amount || 0);
+  }
+  const totalCashIn = totals.sales_cash + totals.customer_due_recv + totals.owner_capital + totals.mfs_in + returnCashIn + fundCashIn + supCommCashIn;
   const totalCashOut =
     totals.purchases_paid +
     totals.supplier_due_paid +
@@ -803,6 +826,7 @@ dashboard.get('/daybook', requirePerm('page_cash'), async (c) => {
     ...mobRows.map((r) => ({ id: r.date + '-' + r.id, date: r.date, type: r.sub_type === 'cash_out' ? 'MFS Cash-Out' : r.tx_type === 'sale' ? 'MFS Sale' : 'MFS Load', ref_no: r.account_name, details: r.note || r.account_name, total: r.amount, cash_flow: (r.tx_type === 'sale' && r.sub_type !== 'cash_out') ? r.cash_amount : -r.cash_amount, route: '/mobile-services' })),
     ...cardRows.map((r) => ({ id: 'card-' + r.id, date: r.date, type: r.tx_type === 'sell' ? 'Card Sale' : 'Card Buy', ref_no: `${r.operator} ${r.card_name}`, details: `${r.qty} pcs${r.note ? ` - ${r.note}` : ''}`, total: r.total_amount, cash_flow: r.tx_type === 'sell' ? r.paid_amount : -r.paid_amount, route: '/mobile-services' })),
     ...fundRows.map((r) => ({ id: 'fund-' + r.id, date: r.date, type: r.direction === 'in' ? 'Member Deposit' : 'Deposit Return', ref_no: `${r.direction === 'in' ? 'FND' : 'FRT'}-${r.id}`, details: `${r.holder_name}${r.note ? ` - ${r.note}` : ''}`, total: r.amount, cash_flow: r.direction === 'in' ? r.amount : -r.amount, route: '/balance-sheet' })),
+    ...supCommCashRows.map((r) => ({ id: 'scomm-' + r.id, date: r.date, type: 'Supplier Commission', ref_no: `COM-${r.id}`, details: `${r.title}${r.note ? ` - ${r.note}` : ''}`, total: r.amount, cash_flow: r.amount, route: '/customers?tab=suppliers' })),
   ].sort((a, b) => String(b.date).localeCompare(String(a.date)));
 
   const { results: cardByOpRows } = await c.env.DB.prepare(

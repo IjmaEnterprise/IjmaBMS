@@ -18,6 +18,7 @@ interface VariantOption {
   cost_wac?: number;
   sale_price: number;
   stock_qty: number;
+  gift_stock_qty?: number;
   discount_pct: number | null;
   batches?: Array<{ unit_cost: number; qty_remaining: number; batch_date: string }>;
 }
@@ -1813,24 +1814,41 @@ export default function SalesPage() {
                           extraCreditByVariant={editingId ? editOrigQtyByVariant : undefined}
                         />
                         {/* Live Cost Price badge for Admin & Managers granted view_cost (hidden on print) */}
-                        {canSeeCost && !showProfit && v && cost > 0 && (
-                          <div className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-indigo-50 text-indigo-700 border border-indigo-200/80 text-[11px] font-semibold mt-1 print:hidden tabular-nums">
-                            <span>Cost: ৳{cost.toFixed(2)}/{isCoilUnit(v.unit) ? (l.sell_unit || 'Coil') : (v.unit || 'Pcs')}</span>
+                        {canSeeCost && !showProfit && v && (cost > 0 || Number(v.gift_stock_qty || 0) > 0) && (
+                          <div className="inline-flex flex-wrap items-center gap-1.5 mt-1 print:hidden tabular-nums">
+                            {cost > 0 && (
+                              <span className="px-2 py-0.5 rounded-md bg-indigo-50 text-indigo-700 border border-indigo-200/80 text-[11px] font-semibold">
+                                Cost: ৳{cost.toFixed(2)}/{isCoilUnit(v.unit) ? (l.sell_unit || 'Coil') : (v.unit || 'Pcs')}
+                              </span>
+                            )}
+                            {Number(v.gift_stock_qty || 0) > 0.0001 && (
+                              <span className="px-2 py-0.5 rounded-md bg-emerald-50 text-emerald-700 border border-emerald-200 text-[11px] font-bold">
+                                +{formatStockQty(Number(v.gift_stock_qty || 0), v.unit, gojPerCoil)} 🎁 Free
+                              </span>
+                            )}
                           </div>
                         )}
                         {showProfit && v && netUnit > 0 && (
-                          <div className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[11px] font-medium mt-1 print:hidden ${
-                            marginPct < 0
-                              ? 'bg-rose-50 text-rose-700 border-rose-200'
-                              : isLowMargin
-                              ? 'bg-amber-50 text-amber-700 border-amber-200'
-                              : 'bg-emerald-50 text-emerald-700 border-emerald-200'
-                          }`}>
-                            {marginPct < 0
-                              ? `Loss: -৳${Math.abs(netUnit - cost).toFixed(2)}/unit · Cost: ৳${cost.toFixed(2)}`
-                              : isLowMargin
-                              ? `Low Margin: ${marginPct.toFixed(1)}% (+৳${(netUnit - cost).toFixed(2)}/unit · Cost: ৳${cost.toFixed(2)})`
-                              : `Margin: ${marginPct.toFixed(1)}% (+৳${(netUnit - cost).toFixed(2)}/unit · Cost: ৳${cost.toFixed(2)})`}    </div>
+                          <div className="flex flex-wrap items-center gap-1.5 mt-1 print:hidden">
+                            <div className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[11px] font-medium ${
+                              marginPct < 0
+                                ? 'bg-rose-50 text-rose-700 border-rose-200'
+                                : isLowMargin
+                                ? 'bg-amber-50 text-amber-700 border-amber-200'
+                                : 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                            }`}>
+                              {marginPct < 0
+                                ? `Loss: -৳${Math.abs(netUnit - cost).toFixed(2)}/unit · Cost: ৳${cost.toFixed(2)}`
+                                : isLowMargin
+                                ? `Low Margin: ${marginPct.toFixed(1)}% (+৳${(netUnit - cost).toFixed(2)}/unit · Cost: ৳${cost.toFixed(2)})`
+                                : `Margin: ${marginPct.toFixed(1)}% (+৳${(netUnit - cost).toFixed(2)}/unit · Cost: ৳${cost.toFixed(2)})`}
+                            </div>
+                            {Number(v.gift_stock_qty || 0) > 0.0001 && (
+                              <span className="px-2 py-0.5 rounded-md bg-emerald-50 text-emerald-700 border border-emerald-200 text-[11px] font-bold">
+                                +{formatStockQty(Number(v.gift_stock_qty || 0), v.unit, gojPerCoil)} 🎁 Free (৳0 Cost)
+                              </span>
+                            )}
+                          </div>
                         )}
                         {showProfit && v?.batches && v.batches.length > 1 && (
                           <div className="text-[11px] text-blue-600 mt-0.5">

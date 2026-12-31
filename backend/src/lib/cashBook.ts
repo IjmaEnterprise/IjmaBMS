@@ -36,6 +36,7 @@ export interface DayProfitSummary {
   product_gross_profit: number;
   mfs_profit: number;
   card_profit: number;
+  supplier_commission_profit: number;
   total_gross_profit: number;
   operating_expenses: number;
   net_profit: number;
@@ -56,6 +57,7 @@ export interface ProfitEventInput {
   sale_returns?: Array<{ date: string; total_amount: number; qty: number; unit_cost: number }>;
   mfs?: Array<{ date: string; profit_amount: number }>;
   cards?: Array<{ date: string; profit_amount: number }>;
+  supplier_commissions?: Array<{ date: string; amount: number; title?: string }>;
   expenses?: Array<{ date: string; category: string; accounting_type: string; amount: number }>;
 }
 
@@ -138,6 +140,7 @@ export function buildCashBookDays(opts: {
   const profitRetByDate = new Map<string, Array<{ total_amount: number; qty: number; unit_cost: number }>>();
   const profitMfsByDate = new Map<string, number>();
   const profitCardByDate = new Map<string, number>();
+  const profitSupCommByDate = new Map<string, number>();
   const profitOpexByDate = new Map<string, number>();
   const opexByCategory: Record<string, number> = {};
   let excludedFixedAssets = 0;
@@ -177,6 +180,9 @@ export function buildCashBookDays(opts: {
     for (const c of pe.cards || []) {
       profitCardByDate.set(c.date, round2((profitCardByDate.get(c.date) || 0) + Number(c.profit_amount || 0)));
     }
+    for (const sc of pe.supplier_commissions || []) {
+      profitSupCommByDate.set(sc.date, round2((profitSupCommByDate.get(sc.date) || 0) + Number(sc.amount || 0)));
+    }
     for (const e of pe.expenses || []) {
       const amt = round2(e.amount);
       if (amt <= 0) continue;
@@ -213,6 +219,7 @@ export function buildCashBookDays(opts: {
   let pProdGp = 0;
   let pMfsProf = 0;
   let pCardProf = 0;
+  let pSupCommProf = 0;
   let pTotGp = 0;
   let pOpex = 0;
   let pNetProf = 0;
@@ -256,7 +263,8 @@ export function buildCashBookDays(opts: {
     const dProdGp = round2(dSalesGrossProf - dRetProf);
     const dMfsProf = round2(profitMfsByDate.get(date) || 0);
     const dCardProf = round2(profitCardByDate.get(date) || 0);
-    const dTotGp = round2(dProdGp + dMfsProf + dCardProf);
+    const dSupCommProf = round2(profitSupCommByDate.get(date) || 0);
+    const dTotGp = round2(dProdGp + dMfsProf + dCardProf + dSupCommProf);
     const dOpex = round2(profitOpexByDate.get(date) || 0);
     const dNetProf = round2(dTotGp - dOpex);
 
@@ -269,6 +277,7 @@ export function buildCashBookDays(opts: {
       product_gross_profit: dProdGp,
       mfs_profit: dMfsProf,
       card_profit: dCardProf,
+      supplier_commission_profit: dSupCommProf,
       total_gross_profit: dTotGp,
       operating_expenses: dOpex,
       net_profit: dNetProf,
@@ -309,6 +318,7 @@ export function buildCashBookDays(opts: {
     pProdGp = round2(pProdGp + dProdGp);
     pMfsProf = round2(pMfsProf + dMfsProf);
     pCardProf = round2(pCardProf + dCardProf);
+    pSupCommProf = round2(pSupCommProf + dSupCommProf);
     pTotGp = round2(pTotGp + dTotGp);
     pOpex = round2(pOpex + dOpex);
     pNetProf = round2(pNetProf + dNetProf);
@@ -339,6 +349,7 @@ export function buildCashBookDays(opts: {
       product_gross_profit: pProdGp,
       mfs_profit: pMfsProf,
       card_profit: pCardProf,
+      supplier_commission_profit: pSupCommProf,
       total_gross_profit: pTotGp,
       operating_expenses: pOpex,
       net_profit: pNetProf,
@@ -372,7 +383,7 @@ export async function getCashBookData(
   const filterAccId = opts.accountId && opts.accountId > 0 ? opts.accountId : null;
   const { openingLedger, closingLedger } = opts;
 
-  const [salesRes, purRes, expRes, capRes, payRes, retRes, mobRes, cardRes, trRes, recRes, fundRes] =
+  const [salesRes, purRes, expRes, capRes, payRes, retRes, mobRes, cardRes, trRes, recRes, fundRes, supCommCashRes, supCommEarnedRes] =
     await Promise.all([
       db
         .prepare(
@@ -432,7 +443,7 @@ export async function getCashBookData(
            WHERE substr(COALESCE(NULLIF(pp.paid_at, ''), pp.created_at), 1, 10) >= ?
              AND substr(COALESCE(NULLIF(pp.paid_at, ''), pp.created_at), 1, 10) <= ?
              AND pp.payment_type != 'cash_paid'
-             AND COALESCE(pp.memo_type, '') != 'return'
+             AND COALESCE(pp.memo_type, '') NOT IN ('return', 'commission')
            ORDER BY date ASC, pp.id ASC`
         )
         .bind(from, to)
@@ -512,6 +523,26 @@ export async function getCashBookData(
         .bind(from, to)
         .all<{ id: number; date: string; direction: string; amount: number; account_id: number; note: string; holder_name: string }>()
         .catch(() => ({ results: [] as Array<{ id: number; date: string; direction: string; amount: number; account_id: number; note: string; holder_name: string }> })),
+      db
+        .prepare(
+          `SELECT sc.id, sc.date, sc.title, sc.amount, COALESCE(sc.account_id, 1) as account_id, COALESCE(sc.note, '') as note
+           FROM supplier_commissions sc
+           WHERE sc.settlement_mode = 'cash_received' AND sc.date >= ? AND sc.date <= ?
+           ORDER BY sc.date ASC, sc.id ASC`
+        )
+        .bind(from, to)
+        .all<{ id: number; date: string; title: string; amount: number; account_id: number; note: string }>()
+        .catch(() => ({ results: [] as Array<{ id: number; date: string; title: string; amount: number; account_id: number; note: string }> })),
+      db
+        .prepare(
+          `SELECT sc.id, sc.earned_date as date, sc.title, sc.amount
+           FROM supplier_commissions sc
+           WHERE sc.earned_date >= ? AND sc.earned_date <= ?
+           ORDER BY sc.earned_date ASC, sc.id ASC`
+        )
+        .bind(from, to)
+        .all<{ id: number; date: string; title: string; amount: number }>()
+        .catch(() => ({ results: [] as Array<{ id: number; date: string; title: string; amount: number }> })),
     ]);
 
   const accNameMap = new Map<number, string>();
@@ -916,6 +947,22 @@ export async function getCashBookData(
     }
   }
 
+  // 12. Supplier Commissions / Rebates (Cash / Bank / MFS Received)
+  for (const r of supCommCashRes.results) {
+    if (!inScope(r.account_id) || Number(r.amount) <= 0) continue;
+    cashInEntries.push({
+      id: `scomm-${r.id}`,
+      date: r.date,
+      category: 'Supplier Commission',
+      ref: `COM-${r.id}`,
+      particulars: `${r.title}${r.note ? ` — ${r.note}` : ''}`,
+      account_id: r.account_id,
+      account_name: accLabel(r.account_id),
+      amount: round2(r.amount),
+      route: '/customers?tab=suppliers',
+    });
+  }
+
   const initialOpening = filterAccId
     ? round2(openingLedger.balances[filterAccId] ?? 0)
     : openingLedger.cash_and_bank_total;
@@ -952,6 +999,11 @@ export async function getCashBookData(
       cards: cardRes.results
         .filter((r) => r.tx_type === 'sell' && Number(r.profit_amount || 0) !== 0)
         .map((r) => ({ date: r.date, profit_amount: Number(r.profit_amount || 0) })),
+      supplier_commissions: supCommEarnedRes.results.map((r) => ({
+        date: r.date,
+        amount: Number(r.amount || 0),
+        title: r.title,
+      })),
       expenses: expRes.results.map((r) => ({
         date: r.date,
         category: r.category,

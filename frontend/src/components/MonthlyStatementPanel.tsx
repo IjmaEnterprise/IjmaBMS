@@ -66,6 +66,19 @@ interface MonthlyStatementData {
     product_gross_profit: number;
     gross_margin_pct: number;
     mfs_card_profit: number;
+    supplier_commission_profit?: number;
+    supplier_commissions?: Array<{
+      id: number;
+      supplier_name: string;
+      date: string;
+      target_month: string;
+      title: string;
+      memo_nos_summary: string;
+      amount: number;
+      settlement_mode: string;
+      account_name: string;
+      note: string;
+    }>;
     total_gross_income: number;
     operating_expenses: number;
     net_profit: number;
@@ -115,6 +128,7 @@ interface MonthlyStatementData {
       mobile_mfs_in: number;
       card_sales_in: number;
       purchase_return_in: number;
+      supplier_commission_in?: number;
     };
     outflows: {
       purchases_paid: number;
@@ -269,6 +283,12 @@ export default function MonthlyStatementPanel({ privacyMode }: { privacyMode: bo
       ['3. Profit & Loss', 'Less: Cost of Goods Sold (FIFO COGS)', (-data.profit_loss.cogs).toFixed(2)],
       ['3. Profit & Loss', `Gross Profit on Products (${data.profit_loss.gross_margin_pct}%)`, data.profit_loss.product_gross_profit.toFixed(2)],
       ['3. Profit & Loss', 'Add: Flexiload / MFS & Card Profit', data.profit_loss.mfs_card_profit.toFixed(2)],
+      ['3. Profit & Loss', 'Add: Supplier Commissions / Rebates Earned', (data.profit_loss.supplier_commission_profit || 0).toFixed(2)],
+      ...(data.profit_loss.supplier_commissions || []).map((sc) => [
+        '3. Profit & Loss',
+        `  - ${sc.title}`,
+        Number(sc.amount || 0).toFixed(2),
+      ] as [string, string, string]),
       ['3. Profit & Loss', 'Total Gross Income', data.profit_loss.total_gross_income.toFixed(2)],
       ['3. Profit & Loss', 'Less: Operating Expenses', (-data.profit_loss.operating_expenses).toFixed(2)],
       ['3. Profit & Loss', `Net Profit / (Loss) (${data.profit_loss.net_margin_pct}%)`, data.profit_loss.net_profit.toFixed(2)],
@@ -279,6 +299,7 @@ export default function MonthlyStatementPanel({ privacyMode }: { privacyMode: bo
       ['4. Funding Memo', 'Capital Outflows (Fixed Assets + Deposits + Drawings)', data.liabilities_funding.capital_outflows_period.toFixed(2)],
       ['5. Cash & Final Balance', `Opening Cash & Bank (before ${data.from})`, data.cash_flow.opening_cash_bank.toFixed(2)],
       ['5. Cash & Final Balance', 'Total Cash Inflows in Period', data.cash_flow.total_in.toFixed(2)],
+      ['5. Cash & Final Balance', '  - Supplier Commissions Received (Cash)', (data.cash_flow.inflows.supplier_commission_in || 0).toFixed(2)],
       ['5. Cash & Final Balance', 'Total Cash Outflows in Period', (-data.cash_flow.total_out).toFixed(2)],
       ['5. Cash & Final Balance', 'Net Cash Movement', data.cash_flow.net_cash_change.toFixed(2)],
       ['5. Cash & Final Balance', `Final Closing Cash & Bank (as of ${data.to})`, data.cash_flow.closing_cash_bank.toFixed(2)],
@@ -812,9 +833,33 @@ export default function MonthlyStatementPanel({ privacyMode }: { privacyMode: bo
                         <td className="px-4 py-2 text-xs text-slate-400">Service commission income earned in period</td>
                         <td className="px-4 py-2 text-right font-semibold text-indigo-600">+{m(data.profit_loss.mfs_card_profit)}</td>
                       </tr>
+                      {(Number(data.profit_loss.supplier_commission_profit || 0) > 0.005 || (data.profit_loss.supplier_commissions?.length ?? 0) > 0) && (
+                        <>
+                          <tr className="bg-emerald-50/30">
+                            <td className="px-4 py-2 text-emerald-800 font-semibold pl-7">
+                              Add: Supplier Commissions / Rebates ({data.profit_loss.supplier_commissions?.length || 0})
+                            </td>
+                            <td className="px-4 py-2 text-xs text-emerald-700">Earned-month supplier target bonuses &amp; rebates</td>
+                            <td className="px-4 py-2 text-right font-bold text-emerald-700">
+                              +{m(Number(data.profit_loss.supplier_commission_profit || 0))}
+                            </td>
+                          </tr>
+                          {(data.profit_loss.supplier_commissions || []).map((sc) => (
+                            <tr key={sc.id} className="bg-emerald-50/15 text-xs">
+                              <td className="px-4 py-1.5 pl-10 text-slate-700 font-medium">
+                                ↳ {sc.title}
+                              </td>
+                              <td className="px-4 py-1.5 text-slate-400">
+                                Received {sc.date} · {sc.settlement_mode === 'cash_received' ? `Cash (${sc.account_name || 'Cash'})` : 'Due Credit'}
+                              </td>
+                              <td className="px-4 py-1.5 text-right text-emerald-700 font-semibold">+{m(Number(sc.amount || 0))}</td>
+                            </tr>
+                          ))}
+                        </>
+                      )}
                       <tr className="bg-[#fafbff]">
                         <td className="px-4 py-2.5 font-bold text-slate-900">Total Gross Income</td>
-                        <td className="px-4 py-2.5 text-xs text-slate-500">Product Gross Profit + MFS / Card Profit</td>
+                        <td className="px-4 py-2.5 text-xs text-slate-500">Product Gross Profit + MFS / Card + Supplier Commissions</td>
                         <td className="px-4 py-2.5 text-right font-extrabold text-slate-900">{m(data.profit_loss.total_gross_income)}</td>
                       </tr>
                       <tr>
@@ -987,6 +1032,7 @@ export default function MonthlyStatementPanel({ privacyMode }: { privacyMode: bo
                           { label: 'Loans / Member Deposits In', val: data.cash_flow.inflows.loans_deposits_in },
                           { label: 'MFS / Flexiload Cash In', val: data.cash_flow.inflows.mobile_mfs_in },
                           { label: 'Recharge Card Sales In', val: data.cash_flow.inflows.card_sales_in },
+                          { label: 'Supplier Commissions Received (Cash)', val: Number(data.cash_flow.inflows.supplier_commission_in || 0) },
                           { label: 'Purchase Return Refunds', val: data.cash_flow.inflows.purchase_return_in },
                         ]
                           .filter((x) => x.val > 0.005)

@@ -83,6 +83,7 @@ interface Line {
   spec2_pct: number;
   selling_price?: number;
   sell_price_touched?: boolean;
+  is_free_gift?: boolean;
 }
 
 const emptyLine = (): Line => ({
@@ -95,6 +96,7 @@ const emptyLine = (): Line => ({
   spec2_pct: 0,
   selling_price: undefined,
   sell_price_touched: false,
+  is_free_gift: false,
 });
 
 const UNSAVED_PUR_KEY = 'ijma_purchases_unsaved_v1';
@@ -178,7 +180,7 @@ export default function PurchasesPage() {
   const [histPerPage, setHistPerPage] = useState(10);
   const [viewMemo, setViewMemo] = useState<{
     purchase: PurchaseRow & { subtotal: number; group_discount_total: number; net_amount: number; extra_deduction_1_label: string; extra_deduction_1_amount: number; extra_deduction_2_label: string; extra_deduction_2_amount: number; previous_balance?: number; total_payable?: number; closing_balance?: number; notes: string };
-    items: Array<{ id: number; product_en: string; variant_en: string; unit: string; qty: number; unit_price: number; discount_pct: number; net_value: number; exact_unit_cost: number }>;
+    items: Array<{ id: number; product_en: string; variant_en: string; unit: string; qty: number; unit_price: number; discount_pct: number; net_value: number; exact_unit_cost: number; is_free_gift?: number }>;
     linked_payments?: LinkedPaymentItem[];
   } | null>(null);
 
@@ -292,6 +294,31 @@ export default function PurchasesPage() {
         if (patch.selling_price !== undefined) {
           next.sell_price_touched = true;
         }
+        if (patch.is_free_gift === true) {
+          next.unit_price = 0;
+          next.basic_pct = 0;
+          next.spec_pct = 0;
+          next.spec2_pct = 0;
+        } else if (patch.is_free_gift === false && next.variant_id) {
+          const v = variants.find((x) => x.id === Number(next.variant_id));
+          if (v) {
+            const hasLastInvoice = v.last_list_price !== null && v.last_list_price !== undefined && v.last_list_price > 0;
+            if (hasLastInvoice) {
+              next.unit_price = Number(v.last_list_price);
+              next.basic_pct =
+                v.last_basic_pct !== null && v.last_basic_pct !== undefined
+                  ? Number(v.last_basic_pct)
+                  : Number(v.last_discount_pct ?? v.discount_pct ?? 0);
+              next.spec_pct = v.last_spec1_pct !== null && v.last_spec1_pct !== undefined ? Number(v.last_spec1_pct) : 0;
+              next.spec2_pct = v.last_spec2_pct !== null && v.last_spec2_pct !== undefined ? Number(v.last_spec2_pct) : 0;
+            } else {
+              next.unit_price = v.cost_wac ?? 0;
+              next.basic_pct = v.discount_pct ?? 0;
+              next.spec_pct = v.discount_spec1_pct ?? 0;
+              next.spec2_pct = v.discount_spec2_pct ?? 0;
+            }
+          }
+        }
         if (patch.variant_id === '') {
           next.qty = 0;
           next.unit_price = 0;
@@ -300,6 +327,7 @@ export default function PurchasesPage() {
           next.spec2_pct = 0;
           next.selling_price = undefined;
           next.sell_price_touched = false;
+          next.is_free_gift = false;
         } else if (patch.variant_id) {
           const v = variants.find((x) => x.id === Number(patch.variant_id));
           if (v) {
@@ -343,11 +371,13 @@ export default function PurchasesPage() {
   };
 
   const lineNet = (l: Line) =>
-    l.qty *
-    l.unit_price *
-    (1 - l.basic_pct / 100) *
-    (1 - l.spec_pct / 100) *
-    (1 - l.spec2_pct / 100);
+    l.is_free_gift
+      ? 0
+      : l.qty *
+        l.unit_price *
+        (1 - l.basic_pct / 100) *
+        (1 - l.spec_pct / 100) *
+        (1 - l.spec2_pct / 100);
 
   const subtotal = lines.reduce((s, l) => s + lineNet(l), 0);
   const disc = Number(extraDiscount || 0);
@@ -452,6 +482,7 @@ export default function PurchasesPage() {
         unit_price: number;
         discount_pct: number;
         selling_price: number;
+        is_free_gift?: number;
       }>;
       linked_payments?: LinkedPaymentItem[];
     }>(`/api/purchases/${id}`);
@@ -484,17 +515,19 @@ export default function PurchasesPage() {
     setLines(
       res.items.length > 0
         ? res.items.map((it) => {
-            const raw = it as typeof it & { basic_pct?: number | null; spec1_pct?: number | null; spec2_pct?: number | null };
+            const raw = it as typeof it & { basic_pct?: number | null; spec1_pct?: number | null; spec2_pct?: number | null; is_free_gift?: number };
+            const isGift = Boolean(raw.is_free_gift);
             return {
               variant_id: String(it.variant_id),
               unit: it.unit || 'Pcs',
               qty: it.qty,
-              unit_price: it.unit_price,
-              basic_pct: raw.basic_pct !== null && raw.basic_pct !== undefined ? Number(raw.basic_pct) : it.discount_pct,
-              spec_pct: raw.spec1_pct !== null && raw.spec1_pct !== undefined ? Number(raw.spec1_pct) : 0,
-              spec2_pct: raw.spec2_pct !== null && raw.spec2_pct !== undefined ? Number(raw.spec2_pct) : 0,
+              unit_price: isGift ? 0 : it.unit_price,
+              basic_pct: isGift ? 0 : raw.basic_pct !== null && raw.basic_pct !== undefined ? Number(raw.basic_pct) : it.discount_pct,
+              spec_pct: isGift ? 0 : raw.spec1_pct !== null && raw.spec1_pct !== undefined ? Number(raw.spec1_pct) : 0,
+              spec2_pct: isGift ? 0 : raw.spec2_pct !== null && raw.spec2_pct !== undefined ? Number(raw.spec2_pct) : 0,
               selling_price: it.selling_price || undefined,
               sell_price_touched: false,
+              is_free_gift: isGift,
             };
           })
         : Array.from({ length: 5 }, emptyLine)
@@ -511,8 +544,8 @@ export default function PurchasesPage() {
       return;
     }
 
-    // Mistake Guards before saving!
-    const zeroPriceLines = valid.filter((l) => Number(l.unit_price || 0) <= 0);
+    // Mistake Guards before saving! (Skip ৳0 price prompt for explicit Free Gift items)
+    const zeroPriceLines = valid.filter((l) => !l.is_free_gift && Number(l.unit_price || 0) <= 0);
     if (zeroPriceLines.length > 0) {
       if (!confirm(`${zeroPriceLines.length} item(s) have Price = ৳0. Are you sure you want to save with ৳0 purchase price?`)) {
         return;
@@ -559,24 +592,27 @@ export default function PurchasesPage() {
         account_id: accountId ? Number(accountId) : 1,
         notes: reference ? `${reference}${notes ? ' | ' + notes : ''}` : notes,
         items: valid.map((l) => {
-          const combinedPct =
-            (1 -
-              (1 - l.basic_pct / 100) *
-                (1 - l.spec_pct / 100) *
-                (1 - l.spec2_pct / 100)) *
-            100;
-          const exactCost = l.qty > 0 ? (lineNet(l) * allocationFactor) / l.qty : 0;
+          const isGift = Boolean(l.is_free_gift);
+          const combinedPct = isGift
+            ? 0
+            : (1 -
+                (1 - l.basic_pct / 100) *
+                  (1 - l.spec_pct / 100) *
+                  (1 - l.spec2_pct / 100)) *
+              100;
+          const exactCost = !isGift && l.qty > 0 ? (lineNet(l) * allocationFactor) / l.qty : 0;
           const autoSell = Number((exactCost * (1 + marginPct / 100)).toFixed(2));
           return {
             variant_id: Number(l.variant_id),
             qty: Number(l.qty),
-            unit_price: Number(l.unit_price),
+            unit_price: isGift ? 0 : Number(l.unit_price),
             discount_pct: Number(combinedPct.toFixed(2)),
-            basic_pct: Number(l.basic_pct || 0),
-            spec1_pct: Number(l.spec_pct || 0),
-            spec2_pct: Number(l.spec2_pct || 0),
+            basic_pct: isGift ? 0 : Number(l.basic_pct || 0),
+            spec1_pct: isGift ? 0 : Number(l.spec_pct || 0),
+            spec2_pct: isGift ? 0 : Number(l.spec2_pct || 0),
             selling_price: l.selling_price ?? autoSell,
             update_sale_price: Boolean(l.sell_price_touched),
+            is_free_gift: isGift,
           };
         }),
       }),
@@ -819,7 +855,7 @@ export default function PurchasesPage() {
                 {lines.map((l, idx) => {
                   const selV = l.variant_id ? variants.find((x) => x.id === Number(l.variant_id)) : undefined;
                   return (
-                  <tr key={idx}>
+                  <tr key={idx} className={l.is_free_gift ? 'bg-emerald-50/45' : undefined}>
                     <td className="py-2 text-slate-400">{idx + 1}</td>
                     <td className="py-2 pr-2">
                       <ProductSearchSelect
@@ -828,17 +864,42 @@ export default function PurchasesPage() {
                         onChange={(variantId) => updateLine(idx, { variant_id: variantId })}
                         placeholder="Search product..."
                       />
-                      {selV && selV.last_list_price != null && selV.last_list_price > 0 && (
-                        <div className="text-[10.5px] text-slate-400 mt-0.5 tabular-nums">
-                          Last bill: <span className="font-semibold text-slate-600">৳{Number(selV.last_list_price).toFixed(2)}</span>
-                          {Number(selV.last_discount_pct || 0) > 0 && (
-                            <> − <span className="font-semibold text-indigo-600">{Number(selV.last_discount_pct)}%</span></>
-                          )}
-                          {selV.last_exact_cost != null && (
-                            <> (Net ৳{Number(selV.last_exact_cost).toFixed(2)})</>
-                          )}
-                        </div>
-                      )}
+                      <div className="flex flex-wrap items-center gap-1.5 mt-1">
+                        {l.variant_id && (
+                          <button
+                            type="button"
+                            onClick={() => updateLine(idx, { is_free_gift: !l.is_free_gift })}
+                            title={
+                              l.is_free_gift
+                                ? 'Marked as Company Free Gift (৳0 cost — does NOT change purchase rate!)'
+                                : 'Click to mark as Company Free Gift / Bonus (৳0 cost)'
+                            }
+                            className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold border transition print:hidden ${
+                              l.is_free_gift
+                                ? 'bg-emerald-600 text-white border-emerald-700 shadow-xs'
+                                : 'bg-white text-slate-500 border-slate-200 hover:border-emerald-300 hover:text-emerald-700'
+                            }`}
+                          >
+                            <span>🎁 {l.is_free_gift ? 'FREE GIFT · ৳0' : 'Gift'}</span>
+                          </button>
+                        )}
+                        {selV && !l.is_free_gift && selV.last_list_price != null && selV.last_list_price > 0 && (
+                          <div className="text-[10.5px] text-slate-400 tabular-nums">
+                            Last bill: <span className="font-semibold text-slate-600">৳{Number(selV.last_list_price).toFixed(2)}</span>
+                            {Number(selV.last_discount_pct || 0) > 0 && (
+                              <> − <span className="font-semibold text-indigo-600">{Number(selV.last_discount_pct)}%</span></>
+                            )}
+                            {selV.last_exact_cost != null && (
+                              <> (Net ৳{Number(selV.last_exact_cost).toFixed(2)})</>
+                            )}
+                          </div>
+                        )}
+                        {l.is_free_gift && (
+                          <span className="text-[10px] font-medium text-emerald-700">
+                            100% profit on sale · Rate stays unchanged
+                          </span>
+                        )}
+                      </div>
                     </td>
                     <td className="py-2 pr-2 text-xs text-slate-500">{l.unit}</td>
                     <td className="py-2 pr-2">
@@ -850,41 +911,52 @@ export default function PurchasesPage() {
                       />
                     </td>
                     <td className="py-2 pr-2">
-                      <NumInput
-                        min={0}
-                        value={l.unit_price}
-                        onChange={(val) => updateLine(idx, { unit_price: val })}
-                        className="w-full px-2 py-1.5 rounded-lg border border-slate-300 text-sm"
-                      />
+                      {l.is_free_gift ? (
+                        <div className="w-full px-2 py-1.5 rounded-lg border border-emerald-200 bg-emerald-100/70 text-emerald-800 text-xs font-bold text-center">
+                          FREE
+                        </div>
+                      ) : (
+                        <NumInput
+                          min={0}
+                          value={l.unit_price}
+                          onChange={(val) => updateLine(idx, { unit_price: val })}
+                          className="w-full px-2 py-1.5 rounded-lg border border-slate-300 text-sm"
+                        />
+                      )}
                     </td>
                     <td className="py-2 pr-2">
                       <input
                         type="number"
                         step="0.1"
-                        value={l.basic_pct}
+                        disabled={Boolean(l.is_free_gift)}
+                        value={l.is_free_gift ? 0 : l.basic_pct}
                         onChange={(e) => updateLine(idx, { basic_pct: Number(e.target.value) })}
-                        className="w-full px-2 py-1.5 rounded-lg border border-slate-300 text-sm"
+                        className="w-full px-2 py-1.5 rounded-lg border border-slate-300 disabled:bg-slate-100 disabled:text-slate-400 text-sm"
                       />
                     </td>
                     <td className="py-2 pr-2">
                       <input
                         type="number"
                         step="0.1"
-                        value={l.spec_pct}
+                        disabled={Boolean(l.is_free_gift)}
+                        value={l.is_free_gift ? 0 : l.spec_pct}
                         onChange={(e) => updateLine(idx, { spec_pct: Number(e.target.value) })}
-                        className="w-full px-2 py-1.5 rounded-lg border border-slate-300 text-sm"
+                        className="w-full px-2 py-1.5 rounded-lg border border-slate-300 disabled:bg-slate-100 disabled:text-slate-400 text-sm"
                       />
                     </td>
                     <td className="py-2 pr-2">
                       <input
                         type="number"
                         step="0.1"
-                        value={l.spec2_pct}
+                        disabled={Boolean(l.is_free_gift)}
+                        value={l.is_free_gift ? 0 : l.spec2_pct}
                         onChange={(e) => updateLine(idx, { spec2_pct: Number(e.target.value) })}
-                        className="w-full px-2 py-1.5 rounded-lg border border-slate-300 text-sm"
+                        className="w-full px-2 py-1.5 rounded-lg border border-slate-300 disabled:bg-slate-100 disabled:text-slate-400 text-sm"
                       />
                     </td>
-                    <td className="py-2 text-right font-semibold">{lineNet(l).toFixed(2)}</td>
+                    <td className={`py-2 text-right font-semibold ${l.is_free_gift ? 'text-emerald-700' : ''}`}>
+                      {l.is_free_gift ? '0.00' : lineNet(l).toFixed(2)}
+                    </td>
                     <td className="py-2 pl-2">
                       <input
                         type="number"
@@ -1689,11 +1761,18 @@ export default function PurchasesPage() {
                 </thead>
                 <tbody className="divide-y divide-slate-100">
                   {viewMemo.items.map((it) => (
-                    <tr key={it.id}>
-                      <td className="px-3 py-2 font-medium text-slate-800">{it.product_en}</td>
+                    <tr key={it.id} className={it.is_free_gift ? 'bg-emerald-50/40' : undefined}>
+                      <td className="px-3 py-2 font-medium text-slate-800">
+                        <span>{it.product_en}</span>
+                        {it.is_free_gift === 1 && (
+                          <span className="ml-2 px-1.5 py-0.5 rounded-md bg-emerald-100 text-emerald-700 text-[10px] font-bold">
+                            🎁 FREE GIFT
+                          </span>
+                        )}
+                      </td>
                       <td className="px-3 py-2 text-right">{it.qty} {it.unit}</td>
-                      <td className="px-3 py-2 text-right">৳ {it.unit_price.toFixed(2)}</td>
-                      <td className="px-3 py-2 text-right">{it.discount_pct}%</td>
+                      <td className="px-3 py-2 text-right">{it.is_free_gift === 1 ? 'FREE' : `৳ ${it.unit_price.toFixed(2)}`}</td>
+                      <td className="px-3 py-2 text-right">{it.is_free_gift === 1 ? '—' : `${it.discount_pct}%`}</td>
                       <td className="px-3 py-2 text-right">৳ {it.net_value.toFixed(2)}</td>
                       <td className="px-3 py-2 text-right font-semibold text-emerald-700">৳ {it.exact_unit_cost.toFixed(2)}</td>
                     </tr>

@@ -14,6 +14,11 @@ import {
 } from '../lib/customerShare';
 import { triggerPortalShareAutoSync } from '../lib/portalShare';
 import {
+  buildSupplierCommissionTitle,
+  ensureSupplierCommissionsTable,
+  getEarnedDateForMonth,
+} from '../lib/supplierCommissions';
+import {
   autoAllocateFifo,
   computeMemoAllocationSummary,
   getAllocationsByPaymentForParty,
@@ -430,7 +435,7 @@ parties.get('/:type/:id/payments', async (c) => {
     const pid = Number(p.id);
     const amt = Number(p.amount || 0);
     const allocs = allocByPay.get(pid) || [];
-    const isDay1OrReturn = p.payment_type === 'cash_paid' || p.memo_type === 'return';
+    const isDay1OrReturn = p.payment_type === 'cash_paid' || p.memo_type === 'return' || p.memo_type === 'commission';
     const allocTotal = isDay1OrReturn
       ? amt
       : Math.round(allocs.reduce((s, a) => s + Number(a.amount || 0), 0) * 100) / 100;
@@ -500,6 +505,16 @@ parties.get('/:type/:id/payments', async (c) => {
       ? 0
       : null;
 
+  const commRow =
+    type === 'supplier'
+      ? await c.env.DB.prepare(
+          'SELECT COALESCE(SUM(amount), 0) as total, COUNT(*) as cnt FROM supplier_commissions WHERE supplier_id = ?'
+        )
+          .bind(id)
+          .first<{ total: number; cnt: number }>()
+          .catch(() => ({ total: 0, cnt: 0 }))
+      : { total: 0, cnt: 0 };
+
   return c.json({
     items: enrichedPayments,
     memos: enrichedMemos,
@@ -511,6 +526,8 @@ parties.get('/:type/:id/payments', async (c) => {
       total_paid: totalPaid,
       returns_total: returnsTotal,
       returns_count: returnsCount,
+      total_commissions: type === 'supplier' ? Math.round(Number(commRow?.total || 0) * 100) / 100 : 0,
+      commissions_count: type === 'supplier' ? Number(commRow?.cnt || 0) : 0,
       current_due: currentDue,
       advance_amount: advanceAmount,
       memo_count: enrichedMemos.length,
@@ -716,9 +733,9 @@ parties.delete('/:type/:id/payments/:payId', requirePerm('edit_delete_records'),
       note: string;
     }>();
   if (!pay) return c.json({ error: 'Payment not found' }, 404);
-  if (pay.payment_type === 'cash_paid' || pay.memo_type === 'return') {
+  if (pay.payment_type === 'cash_paid' || pay.memo_type === 'return' || pay.memo_type === 'commission') {
     return c.json(
-      { error: 'Day-1 memo cash and return adjustments cannot be deleted here. Edit or cancel the original Sale, Purchase, or Return instead.' },
+      { error: 'Day-1 memo cash, returns, and commission credits cannot be deleted here. Manage them from their original section.' },
       400
     );
   }
@@ -784,8 +801,8 @@ parties.post('/:type/:id/payments/:payId/allocate', requireAnyPerm('tab_khata_cu
     .first<{ id: number; amount: number; payment_type: string; memo_type: string | null }>();
 
   if (!pay) return c.json({ error: 'Payment not found' }, 404);
-  if (pay.payment_type === 'cash_paid' || pay.memo_type === 'return') {
-    return c.json({ error: 'Cannot re-allocate Day-1 memo cash or return adjustments' }, 400);
+  if (pay.payment_type === 'cash_paid' || pay.memo_type === 'return' || pay.memo_type === 'commission') {
+    return c.json({ error: 'Cannot re-allocate Day-1 memo cash, return adjustments, or commission credits' }, 400);
   }
 
   const body = await c.req.json<{
@@ -843,6 +860,208 @@ parties.post('/:type/:id/payments/:payId/allocate', requireAnyPerm('tab_khata_cu
   } catch (err) {
     return c.json({ error: err instanceof Error ? err.message : 'Allocation failed' }, 400);
   }
+});
+
+// --- Post-Month Supplier Commissions / Target Rebates ---
+parties.get('/supplier/:id/commissions', requireAnyPerm('tab_khata_suppliers', 'page_purchases'), async (c) => {
+  await ensureSupplierCommissionsTable(c.env.DB);
+  const id = Number(c.req.param('id'));
+  if (!id) return c.json({ error: 'Invalid supplier id' }, 400);
+  const user = c.get('user');
+  const hideProfit = !hasPerm(user, 'view_profit');
+
+  const { results } = await c.env.DB.prepare(
+    `SELECT sc.*, COALESCE(a.name, '') as account_name, COALESCE(s.name, 'Supplier') as supplier_name
+     FROM supplier_commissions sc
+     LEFT JOIN accounts a ON a.id = sc.account_id
+     LEFT JOIN suppliers s ON s.id = sc.supplier_id
+     WHERE sc.supplier_id = ?
+     ORDER BY sc.target_month DESC, sc.date DESC, sc.id DESC`
+  )
+    .bind(id)
+    .all<Record<string, unknown>>();
+
+  const total = Math.round(results.reduce((s, r) => s + Number(r.amount || 0), 0) * 100) / 100;
+  return c.json({
+    items: hideProfit ? results.map((r) => ({ ...r, amount: 0 })) : results,
+    total: hideProfit ? 0 : total,
+  });
+});
+
+parties.post('/supplier/:id/commissions', requirePerm('tab_khata_suppliers'), async (c) => {
+  await ensureSupplierCommissionsTable(c.env.DB);
+  const user = c.get('user');
+  const supplierId = Number(c.req.param('id'));
+  if (!supplierId) return c.json({ error: 'Invalid supplier id' }, 400);
+
+  const supplier = await c.env.DB.prepare('SELECT id, name FROM suppliers WHERE id = ?')
+    .bind(supplierId)
+    .first<{ id: number; name: string }>();
+  if (!supplier) return c.json({ error: 'Supplier not found' }, 404);
+
+  const body = await c.req.json<{
+    client_request_id?: string;
+    date?: string;
+    target_month: string;
+    memo_ids?: number[];
+    amount: number;
+    settlement_mode: 'due_adjust' | 'cash_received';
+    account_id?: number | null;
+    note?: string;
+  }>();
+
+  const clientReqId = (body.client_request_id || '').trim().slice(0, 80) || null;
+  if (clientReqId) {
+    const dup = await c.env.DB.prepare('SELECT id, title, amount FROM supplier_commissions WHERE client_request_id = ?')
+      .bind(clientReqId)
+      .first<{ id: number; title: string; amount: number }>();
+    if (dup) return c.json({ ...dup, deduplicated: true }, 200);
+  }
+
+  const amount = Math.round(Number(body.amount || 0) * 100) / 100;
+  if (!Number.isFinite(amount) || amount <= 0) {
+    return c.json({ error: 'Commission amount must be greater than 0' }, 400);
+  }
+
+  const targetMonth = String(body.target_month || '').trim().slice(0, 7);
+  if (!/^\d{4}-\d{2}$/.test(targetMonth)) {
+    return c.json({ error: 'Target earned month must be YYYY-MM' }, 400);
+  }
+
+  const date = (body.date || new Date().toISOString().slice(0, 10)).slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+    return c.json({ error: 'Invalid received date format (YYYY-MM-DD)' }, 400);
+  }
+
+  const settlementMode = body.settlement_mode === 'cash_received' ? 'cash_received' : 'due_adjust';
+  const accountId = settlementMode === 'cash_received' ? Number(body.account_id || 1) : null;
+  if (settlementMode === 'cash_received' && accountId) {
+    if (!isAccountAllowed(user, accountId)) {
+      return c.json({ error: 'Forbidden: you do not have access to the selected account' }, 403);
+    }
+    const acc = await c.env.DB.prepare('SELECT id FROM accounts WHERE id = ?').bind(accountId).first();
+    if (!acc) return c.json({ error: 'Selected account not found' }, 400);
+  }
+
+  const earnedDate = getEarnedDateForMonth(targetMonth);
+  try {
+    await assertPeriodOpen(c.env.DB, date);
+  } catch (err) {
+    return c.json({ error: err instanceof Error ? err.message : 'Accounting period is locked' }, 400);
+  }
+
+  const reqMemoIds = Array.isArray(body.memo_ids)
+    ? Array.from(new Set(body.memo_ids.map(Number).filter((n) => n > 0)))
+    : [];
+  let validMemoIds: number[] = [];
+  let memoNosSummary = '';
+  if (reqMemoIds.length > 0) {
+    const ph = reqMemoIds.map(() => '?').join(', ');
+    const { results: memoRows } = await c.env.DB.prepare(
+      `SELECT id, memo_no FROM purchases WHERE supplier_id = ? AND id IN (${ph}) ORDER BY date ASC, id ASC`
+    )
+      .bind(supplierId, ...reqMemoIds)
+      .all<{ id: number; memo_no: string }>();
+    validMemoIds = memoRows.map((m) => Number(m.id));
+    memoNosSummary = memoRows.map((m) => m.memo_no).join(', ');
+  }
+
+  const title = buildSupplierCommissionTitle(supplier.name, targetMonth, memoNosSummary);
+  const note = (body.note || '').trim();
+
+  let partyPaymentId: number | null = null;
+  if (settlementMode === 'due_adjust') {
+    const ppRes = await c.env.DB.prepare(
+      `INSERT INTO party_payments
+         (party_type, party_id, memo_type, memo_id, memo_no, payment_type, amount, account_id, paid_at, note)
+       VALUES ('supplier', ?, 'commission', NULL, ?, 'due_payment', ?, NULL, ?, ?)`
+    )
+      .bind(
+        supplierId,
+        memoNosSummary ? `COM (${targetMonth}) · ${memoNosSummary}` : `COM (${targetMonth})`,
+        amount,
+        `${date} 12:00`,
+        `${title}${note ? ` — ${note}` : ''}`
+      )
+      .run();
+    partyPaymentId = Number(ppRes.meta.last_row_id);
+  }
+
+  const res = await c.env.DB.prepare(
+    `INSERT INTO supplier_commissions
+       (supplier_id, date, target_month, earned_date, title, memo_ids_json, memo_nos_summary,
+        amount, settlement_mode, account_id, party_payment_id, note, user_id, client_request_id)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  )
+    .bind(
+      supplierId,
+      date,
+      targetMonth,
+      earnedDate,
+      title,
+      JSON.stringify(validMemoIds),
+      memoNosSummary,
+      amount,
+      settlementMode,
+      accountId,
+      partyPaymentId,
+      note,
+      user.id,
+      clientReqId
+    )
+    .run();
+
+  const commId = Number(res.meta.last_row_id);
+  if (settlementMode === 'due_adjust') {
+    await recalculatePartyLedger(c.env.DB, 'supplier', [supplierId]);
+  }
+  await syncAccountBalances(c.env.DB);
+  await logAudit(
+    c.env.DB,
+    user.id,
+    'create',
+    'supplier_commissions',
+    commId,
+    JSON.stringify({ supplier_id: supplierId, supplier_name: supplier.name, target_month: targetMonth, date, amount, settlement_mode: settlementMode, memo_nos_summary: memoNosSummary })
+  );
+  triggerPortalShareAutoSync(c.env.DB, c.env, 'supplier', supplierId, c.executionCtx);
+
+  return c.json({ id: commId, title, amount, target_month: targetMonth, earned_date: earnedDate }, 201);
+});
+
+parties.delete('/supplier/:id/commissions/:commId', requirePerm('tab_khata_suppliers'), requirePerm('edit_delete_records'), async (c) => {
+  await ensureSupplierCommissionsTable(c.env.DB);
+  const user = c.get('user');
+  const supplierId = Number(c.req.param('id'));
+  const commId = Number(c.req.param('commId'));
+
+  const row = await c.env.DB.prepare(
+    'SELECT * FROM supplier_commissions WHERE id = ? AND supplier_id = ?'
+  )
+    .bind(commId, supplierId)
+    .first<{ id: number; date: string; title: string; amount: number; settlement_mode: string; party_payment_id: number | null }>();
+  if (!row) return c.json({ error: 'Commission record not found' }, 404);
+
+  try {
+    await assertPeriodOpen(c.env.DB, String(row.date || '').slice(0, 10));
+  } catch (err) {
+    return c.json({ error: err instanceof Error ? err.message : 'Accounting period is locked' }, 400);
+  }
+
+  const stmts = [c.env.DB.prepare('DELETE FROM supplier_commissions WHERE id = ?').bind(commId)];
+  if (row.party_payment_id) {
+    stmts.push(c.env.DB.prepare('DELETE FROM party_payments WHERE id = ?').bind(row.party_payment_id));
+  }
+  await c.env.DB.batch(stmts);
+
+  if (row.settlement_mode === 'due_adjust') {
+    await recalculatePartyLedger(c.env.DB, 'supplier', [supplierId]);
+  }
+  await syncAccountBalances(c.env.DB);
+  await logAudit(c.env.DB, user.id, 'delete', 'supplier_commissions', commId, JSON.stringify(row));
+  triggerPortalShareAutoSync(c.env.DB, c.env, 'supplier', supplierId, c.executionCtx);
+
+  return c.json({ ok: true, deleted_id: commId });
 });
 
 // --- Isolated Cloudflare Customer Share Portal Controls ---

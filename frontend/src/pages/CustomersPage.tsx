@@ -106,6 +106,24 @@ interface PartyLedgerSummary {
   payment_count: number;
   total_profit: number | null;
   profit_margin_pct: number | null;
+  total_commissions?: number;
+  commissions_count?: number;
+}
+
+interface SupplierCommissionRow {
+  id: number;
+  supplier_id: number;
+  date: string;
+  target_month: string;
+  earned_date: string;
+  title: string;
+  memo_nos_summary: string;
+  amount: number;
+  settlement_mode: 'due_adjust' | 'cash_received';
+  account_id: number | null;
+  account_name: string;
+  party_payment_id: number | null;
+  note: string;
 }
 
 interface CustomerShareStatus {
@@ -123,7 +141,7 @@ interface UnifiedTxRow {
   key: string;
   date: string;
   sortTs: string;
-  kind: 'opening' | 'memo' | 'payment' | 'return';
+  kind: 'opening' | 'memo' | 'payment' | 'return' | 'commission';
   ref: string;
   detail: string;
   billed: number;
@@ -215,6 +233,19 @@ export default function CustomersPage() {
   const [memoStatusFilter, setMemoStatusFilter] = useState<'all' | 'open' | 'paid'>('all');
   const [payments, setPayments] = useState<PartyPaymentRow[]>([]);
   const [memos, setMemos] = useState<PartyMemoRow[]>([]);
+  const [commissions, setCommissions] = useState<SupplierCommissionRow[]>([]);
+  const [showCommDrawer, setShowCommDrawer] = useState(false);
+  const [commSaving, setCommSaving] = useState(false);
+  const [commReqId, setCommReqId] = useState(() => `com-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`);
+  const [commForm, setCommForm] = useState({
+    target_month: new Date().toISOString().slice(0, 7),
+    date: new Date().toISOString().slice(0, 10),
+    memo_ids: [] as number[],
+    amount: '',
+    settlement_mode: 'due_adjust' as 'due_adjust' | 'cash_received',
+    account_id: '1',
+    note: '',
+  });
   const [allocMode, setAllocMode] = useState<'fifo' | 'against' | 'onacct'>('fifo');
   const [draftAllocs, setDraftAllocs] = useState<Record<number, string>>({});
   const [payNotice, setPayNotice] = useState('');
@@ -289,7 +320,19 @@ export default function CustomersPage() {
     setLedgerSummary(null);
     setLedgerLoading(true);
     setShowPayDrawer(openPaymentForm);
+    setShowCommDrawer(false);
+    setCommissions([]);
     setShowSharePanel(false);
+    setCommReqId(`com-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`);
+    setCommForm({
+      target_month: new Date().toISOString().slice(0, 7),
+      date: new Date().toISOString().slice(0, 10),
+      memo_ids: [],
+      amount: '',
+      settlement_mode: 'due_adjust',
+      account_id: '1',
+      note: '',
+    });
     setShareStatus(null);
     setShareCopied(false);
     setLedgerTab('all');
@@ -311,7 +354,7 @@ export default function CustomersPage() {
     });
     try {
       const pType = targetTab === 'suppliers' ? 'supplier' : 'customer';
-      const [payRes, accRes, shRes] = await Promise.all([
+      const [payRes, accRes, shRes, commRes] = await Promise.all([
         api<{ items: PartyPaymentRow[]; memos: PartyMemoRow[]; summary?: PartyLedgerSummary }>(
           `/api/parties/${pType}/${p.id}/payments`
         ),
@@ -319,12 +362,16 @@ export default function CustomersPage() {
         pType === 'customer' && canEditParty
           ? api<CustomerShareStatus>(`/api/parties/customer/${p.id}/share`).catch(() => null)
           : Promise.resolve(null),
+        pType === 'supplier'
+          ? api<{ items: SupplierCommissionRow[] }>(`/api/parties/supplier/${p.id}/commissions`).catch(() => ({ items: [] }))
+          : Promise.resolve(null),
       ]);
       setPayments(payRes.items || []);
       setMemos(payRes.memos || []);
       setLedgerSummary(payRes.summary || null);
       setAccounts(accRes.accounts || []);
       if (shRes) setShareStatus(shRes);
+      if (commRes) setCommissions(commRes.items || []);
     } finally {
       setLedgerLoading(false);
     }
@@ -344,15 +391,19 @@ export default function CustomersPage() {
 
   const refreshLedger = async (partyId: number) => {
     const pType = tab === 'suppliers' ? 'supplier' : 'customer';
-    const [payRes, listRes] = await Promise.all([
+    const [payRes, listRes, commRes] = await Promise.all([
       api<{ items: PartyPaymentRow[]; memos: PartyMemoRow[]; summary?: PartyLedgerSummary }>(
         `/api/parties/${pType}/${partyId}/payments`
       ),
       api<{ items: Party[] }>(`/api/parties/${tab}`),
+      pType === 'supplier'
+        ? api<{ items: SupplierCommissionRow[] }>(`/api/parties/supplier/${partyId}/commissions`).catch(() => ({ items: [] }))
+        : Promise.resolve(null),
     ]);
     setPayments(payRes.items || []);
     setMemos(payRes.memos || []);
     if (payRes.summary) setLedgerSummary(payRes.summary);
+    if (commRes) setCommissions(commRes.items || []);
     setItems(listRes.items || []);
     const updated = listRes.items.find((x) => x.id === partyId);
     if (updated) setLedgerParty(updated);
@@ -1282,22 +1333,31 @@ export default function CustomersPage() {
         for (const pay of payments) {
           if (pay.payment_type === 'cash_paid') continue;
           const isRet = pay.memo_type === 'return';
+          const isCom = pay.memo_type === 'commission';
           const dStr = String(pay.paid_at || '').slice(0, 10);
           const linkedLabel =
             pay.allocations && pay.allocations.length > 0
               ? pay.allocations.map((a) => `${a.memo_no} (${money(a.amount)})`).join(', ')
-              : pay.memo_no && !isRet
+              : pay.memo_no && !isRet && !isCom
               ? `For ${pay.memo_no}`
               : '';
           rawTx.push({
             key: `pay-${pay.id}`,
             date: dStr,
             sortTs: `${pay.paid_at || dStr} 99:${String(pay.id).padStart(6, '0')}`,
-            kind: isRet ? 'return' : 'payment',
-            ref: isRet ? `Return ${pay.memo_no || ''}`.trim() : pay.account_name || 'Cash',
+            kind: isCom ? 'commission' : isRet ? 'return' : 'payment',
+            ref: isCom ? `Commission ${pay.memo_no || ''}`.trim() : isRet ? `Return ${pay.memo_no || ''}`.trim() : pay.account_name || 'Cash',
             detail:
               [linkedLabel, pay.note || ''].filter(Boolean).join(' · ') ||
-              (isRet ? 'Return due adjustment' : pay.payment_type === 'advance' ? 'Advance deposit' : isSup ? 'Supplier payment' : 'Customer due collection'),
+              (isCom
+                ? 'Supplier commission due adjustment'
+                : isRet
+                ? 'Return due adjustment'
+                : pay.payment_type === 'advance'
+                ? 'Advance deposit'
+                : isSup
+                ? 'Supplier payment'
+                : 'Customer due collection'),
             billed: 0,
             paid: Number(pay.amount || 0),
             rawPay: pay,
@@ -1355,7 +1415,7 @@ export default function CustomersPage() {
         const draftAllocSum = Math.round(draftAllocList.reduce((s, x) => s + x.amount, 0) * 100) / 100;
         const draftUnalloc = Math.round((payAmtNum - draftAllocSum) * 100) / 100;
         const unlinkedCount = payments.filter(
-          (p) => p.payment_type !== 'cash_paid' && p.memo_type !== 'return' && (p.allocations?.length ?? 0) === 0
+          (p) => p.payment_type !== 'cash_paid' && p.memo_type !== 'return' && p.memo_type !== 'commission' && (p.allocations?.length ?? 0) === 0
         ).length;
 
         const initials = (ledgerParty.name || '?')
@@ -1436,6 +1496,7 @@ export default function CustomersPage() {
                         setDraftAllocs({});
                         setPayNetErr('');
                       } else {
+                        setShowCommDrawer(false);
                         setShowPayDrawer(true);
                       }
                     }}
@@ -1448,6 +1509,23 @@ export default function CustomersPage() {
                     {showPayDrawer ? <X className="w-3.5 h-3.5" /> : <Wallet className="w-3.5 h-3.5" />}
                     {showPayDrawer ? 'Cancel' : isSup ? '+ Pay Supplier' : '+ Receive Payment'}
                   </button>
+                  {isSup && canSeeSuppliers && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowPayDrawer(false);
+                        setShowCommDrawer((v) => !v);
+                      }}
+                      className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-bold transition shadow-xs ${
+                        showCommDrawer
+                          ? 'bg-rose-50 hover:bg-rose-100 text-rose-600 border border-rose-200'
+                          : 'bg-emerald-600 hover:bg-emerald-700 text-white'
+                      }`}
+                    >
+                      {showCommDrawer ? <X className="w-3.5 h-3.5" /> : <span>🎁</span>}
+                      <span>{showCommDrawer ? 'Cancel' : 'Receive Commission'}</span>
+                    </button>
+                  )}
                   {canShareLinks && (
                     <button
                       type="button"
@@ -1807,15 +1885,24 @@ export default function CustomersPage() {
                   )}
                 </div>
 
-                {/* Transparent Opening Balance Banner (only shown when non-zero) */}
-                {Math.abs(openingDue) > 0.005 && (
+                {/* Transparent Opening Balance / Supplier Commission Summary Banner */}
+                {(Math.abs(openingDue) > 0.005 || (isSup && Number(ledgerSummary?.total_commissions || 0) > 0.005)) && (
                   <div className="px-3.5 py-2 rounded-xl bg-[#f8f9fc] border border-[#eef0f6] text-xs text-slate-600 flex flex-wrap items-center justify-between gap-2 tabular-nums">
-                    <span>
-                      Opening Balance (Brought Forward):{' '}
-                      <b className={openingDue > 0 ? 'text-rose-600' : 'text-emerald-600'}>
-                        {openingDue < 0 ? `Adv ${money(Math.abs(openingDue))}` : money(openingDue)}
-                      </b>
-                    </span>
+                    <div className="flex flex-wrap items-center gap-3">
+                      {Math.abs(openingDue) > 0.005 && (
+                        <span>
+                          Opening Balance (Brought Forward):{' '}
+                          <b className={openingDue > 0 ? 'text-rose-600' : 'text-emerald-600'}>
+                            {openingDue < 0 ? `Adv ${money(Math.abs(openingDue))}` : money(openingDue)}
+                          </b>
+                        </span>
+                      )}
+                      {isSup && Number(ledgerSummary?.total_commissions || 0) > 0.005 && (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 text-[11px] font-bold">
+                          🎁 Total Commission: {money(Number(ledgerSummary?.total_commissions || 0))} ({ledgerSummary?.commissions_count || commissions.length})
+                        </span>
+                      )}
+                    </div>
                     <span className="text-[11px] text-slate-400">
                       Opening + {isSup ? 'Purchased' : 'Sales'} − {isSup ? 'Paid' : 'Received'} = Current Balance
                     </span>
@@ -1836,6 +1923,274 @@ export default function CustomersPage() {
                   <div className="bg-amber-50 border border-amber-300 text-amber-900 px-3.5 py-2.5 rounded-xl text-xs font-medium flex items-center gap-2">
                     <WifiOff className="w-4 h-4 text-amber-600 shrink-0" />
                     <span>{payNetErr}</span>
+                  </div>
+                )}
+
+                {/* Collapsible Post-Month Supplier Commission Form */}
+                {isSup && showCommDrawer && (() => {
+                  const monthMemos = memos.filter((m) => String(m.date || '').startsWith(commForm.target_month));
+                  const toggleMemo = (id: number) =>
+                    setCommForm((prev) => ({
+                      ...prev,
+                      memo_ids: prev.memo_ids.includes(id)
+                        ? prev.memo_ids.filter((x) => x !== id)
+                        : [...prev.memo_ids, id],
+                    }));
+                  return (
+                    <form
+                      onSubmit={async (e) => {
+                        e.preventDefault();
+                        if (commSaving || !commForm.amount || Number(commForm.amount) <= 0) return;
+                        setCommSaving(true);
+                        try {
+                          const res = await api<{ title: string; amount: number; target_month: string; deduplicated?: boolean }>(
+                            `/api/parties/supplier/${ledgerParty.id}/commissions`,
+                            {
+                              method: 'POST',
+                              body: JSON.stringify({
+                                client_request_id: commReqId,
+                                target_month: commForm.target_month,
+                                date: commForm.date,
+                                memo_ids: commForm.memo_ids,
+                                amount: Number(commForm.amount),
+                                settlement_mode: commForm.settlement_mode,
+                                account_id: commForm.settlement_mode === 'cash_received' ? Number(commForm.account_id || 1) : null,
+                                note: commForm.note,
+                              }),
+                            }
+                          );
+                          await refreshLedger(ledgerParty.id);
+                          setPayNotice(
+                            res.deduplicated
+                              ? `Commission already recorded — duplicate prevented!`
+                              : `Saved ${res.title} (${money(Number(res.amount || commForm.amount))}) — credited to ${res.target_month} Profit report!`
+                          );
+                          setShowCommDrawer(false);
+                          setCommForm((prev) => ({ ...prev, memo_ids: [], amount: '', note: '' }));
+                          setCommReqId(`com-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`);
+                        } catch (err) {
+                          alert(err instanceof Error ? err.message : 'Failed to save supplier commission');
+                        } finally {
+                          setCommSaving(false);
+                        }
+                      }}
+                      className="rounded-2xl border border-emerald-300 bg-emerald-50/50 p-4 space-y-3"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                          <div className="text-xs font-extrabold text-emerald-950">
+                            🎁 Receive Supplier Commission / Monthly Rebate — {ledgerParty.name}
+                          </div>
+                          <div className="text-[11px] text-emerald-800/80">
+                            Credited to the <b>Earned Month</b> Profit report with supplier title · Does <b>not</b> alter product purchase rates
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setShowCommDrawer(false)}
+                          className="text-[11px] font-semibold text-rose-500 hover:text-rose-700"
+                        >
+                          Cancel
+                        </button>
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-end">
+                        <div className="sm:col-span-3">
+                          <label className="block text-[11px] font-semibold text-slate-600 mb-1">Earned Month (Profit) *</label>
+                          <input
+                            type="month"
+                            required
+                            value={commForm.target_month}
+                            onChange={(e) => setCommForm({ ...commForm, target_month: e.target.value, memo_ids: [] })}
+                            className="w-full px-2.5 py-2 rounded-xl border border-emerald-200 bg-white text-xs font-semibold"
+                          />
+                        </div>
+                        <div className="sm:col-span-3">
+                          <label className="block text-[11px] font-semibold text-slate-600 mb-1">Commission Amount (৳) *</label>
+                          <input
+                            type="number"
+                            step="0.01"
+                            min="0.01"
+                            required
+                            placeholder="0.00"
+                            value={commForm.amount}
+                            onChange={(e) => {
+                              setCommForm({ ...commForm, amount: e.target.value });
+                              setCommReqId(`com-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`);
+                            }}
+                            className="w-full px-3 py-2 rounded-xl border border-emerald-300 bg-white text-sm font-extrabold text-emerald-900"
+                          />
+                        </div>
+                        <div className="sm:col-span-3">
+                          <label className="block text-[11px] font-semibold text-slate-600 mb-1">Received Date *</label>
+                          <input
+                            type="date"
+                            required
+                            value={commForm.date}
+                            onChange={(e) => setCommForm({ ...commForm, date: e.target.value })}
+                            className="w-full px-2.5 py-2 rounded-xl border border-emerald-200 bg-white text-xs"
+                          />
+                        </div>
+                        <div className="sm:col-span-3">
+                          <button
+                            type="submit"
+                            disabled={commSaving}
+                            className="w-full px-3 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-xs font-bold shadow-sm"
+                          >
+                            {commSaving ? 'Saving...' : 'Save Commission'}
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-center">
+                        <div className="sm:col-span-5 inline-flex rounded-xl bg-white border border-emerald-200 p-0.5 text-xs">
+                          <button
+                            type="button"
+                            onClick={() => setCommForm({ ...commForm, settlement_mode: 'due_adjust' })}
+                            className={`flex-1 px-2.5 py-1.5 rounded-lg font-semibold transition ${
+                              commForm.settlement_mode === 'due_adjust' ? 'bg-emerald-600 text-white' : 'text-slate-600 hover:text-slate-900'
+                            }`}
+                          >
+                            Adjust Supplier Due
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setCommForm({ ...commForm, settlement_mode: 'cash_received' })}
+                            className={`flex-1 px-2.5 py-1.5 rounded-lg font-semibold transition ${
+                              commForm.settlement_mode === 'cash_received' ? 'bg-emerald-600 text-white' : 'text-slate-600 hover:text-slate-900'
+                            }`}
+                          >
+                            Cash / Bank Received
+                          </button>
+                        </div>
+                        {commForm.settlement_mode === 'cash_received' && (
+                          <div className="sm:col-span-3">
+                            <select
+                              value={commForm.account_id}
+                              onChange={(e) => setCommForm({ ...commForm, account_id: e.target.value })}
+                              className="w-full px-2.5 py-1.5 rounded-xl border border-emerald-200 bg-white text-xs font-semibold"
+                            >
+                              {accounts.map((a) => (
+                                <option key={a.id} value={a.id}>{a.name}</option>
+                              ))}
+                            </select>
+                          </div>
+                        )}
+                        <div className={commForm.settlement_mode === 'cash_received' ? 'sm:col-span-4' : 'sm:col-span-7'}>
+                          <input
+                            type="text"
+                            placeholder="Note (e.g. Monthly target achieved 2% rebate)..."
+                            value={commForm.note}
+                            onChange={(e) => setCommForm({ ...commForm, note: e.target.value })}
+                            className="w-full px-3 py-1.5 rounded-xl border border-emerald-200 bg-white text-xs"
+                          />
+                        </div>
+                      </div>
+
+                      {monthMemos.length > 0 && (
+                        <div className="rounded-xl bg-white border border-emerald-200/80 p-2.5 space-y-1.5">
+                          <div className="flex items-center justify-between text-[11px] text-slate-600">
+                            <span className="font-semibold">
+                              Link Purchase Memos from {commForm.target_month} (optional — leave unchecked for all memos of month)
+                            </span>
+                            {commForm.memo_ids.length > 0 && (
+                              <button
+                                type="button"
+                                onClick={() => setCommForm({ ...commForm, memo_ids: [] })}
+                                className="text-emerald-700 font-semibold hover:underline"
+                              >
+                                Clear ({commForm.memo_ids.length})
+                              </button>
+                            )}
+                          </div>
+                          <div className="flex flex-wrap gap-1.5 max-h-24 overflow-y-auto">
+                            {monthMemos.map((mm) => {
+                              const checked = commForm.memo_ids.includes(mm.id);
+                              return (
+                                <label
+                                  key={mm.id}
+                                  className={`inline-flex items-center gap-1.5 px-2 py-1 rounded-lg border text-[11px] cursor-pointer transition ${
+                                    checked
+                                      ? 'bg-emerald-100 border-emerald-400 text-emerald-900 font-bold'
+                                      : 'bg-[#f8f9fc] border-[#eceef5] text-slate-700 hover:border-emerald-300'
+                                  }`}
+                                >
+                                  <input
+                                    type="checkbox"
+                                    checked={checked}
+                                    onChange={() => toggleMemo(mm.id)}
+                                    className="rounded border-slate-300"
+                                  />
+                                  <span>{mm.memo_no}</span>
+                                  <span className="text-slate-400 font-normal">({money(mm.total_amount)})</span>
+                                </label>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      )}
+                    </form>
+                  );
+                })()}
+
+                {/* Saved Supplier Commissions List */}
+                {isSup && commissions.length > 0 && (
+                  <div className="rounded-2xl border border-emerald-200 bg-emerald-50/30 overflow-hidden">
+                    <div className="px-4 py-2.5 bg-emerald-50/80 border-b border-emerald-200/70 flex items-center justify-between text-xs">
+                      <span className="font-bold text-emerald-900">
+                        🎁 Supplier Commissions / Target Rebates ({commissions.length})
+                      </span>
+                      <span className="font-extrabold text-emerald-700 tabular-nums">
+                        Total: {money(commissions.reduce((s, c) => s + Number(c.amount || 0), 0))}
+                      </span>
+                    </div>
+                    <div className="divide-y divide-emerald-100 text-xs tabular-nums">
+                      {commissions.map((sc) => (
+                        <div key={sc.id} className="px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 hover:bg-white/70">
+                          <div className="min-w-0">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800 text-[9.5px] font-bold uppercase">
+                                Commission
+                              </span>
+                              <span className="font-bold text-slate-900">{sc.title}</span>
+                            </div>
+                            <div className="text-[11px] text-slate-500 mt-0.5">
+                              Earned Month: <b className="text-emerald-700">{sc.target_month}</b> · Received: {sc.date} ·{' '}
+                              {sc.settlement_mode === 'cash_received'
+                                ? `Cash into ${sc.account_name || 'Cash'}`
+                                : 'Adjusted Supplier Due'}
+                              {sc.note ? ` · ${sc.note}` : ''}
+                            </div>
+                          </div>
+                          <div className="flex items-center gap-2 shrink-0">
+                            <span className="font-extrabold text-emerald-700">+{money(Number(sc.amount || 0))}</span>
+                            {isAdmin && (
+                              <button
+                                type="button"
+                                onClick={async () => {
+                                  if (!confirm(`Delete "${sc.title}" (${money(Number(sc.amount || 0))})?\n\nProfit report, Supplier Due / Cash Book will be updated automatically.`)) {
+                                    return;
+                                  }
+                                  try {
+                                    await api(`/api/parties/supplier/${ledgerParty.id}/commissions/${sc.id}`, {
+                                      method: 'DELETE',
+                                    });
+                                    await refreshLedger(ledgerParty.id);
+                                    setPayNotice(`Deleted commission "${sc.title}".`);
+                                  } catch (err) {
+                                    alert(err instanceof Error ? err.message : 'Failed to delete commission');
+                                  }
+                                }}
+                                title="Delete Commission"
+                                className="p-1.5 rounded-lg text-rose-500 hover:bg-rose-50"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
                   </div>
                 )}
 
@@ -2291,6 +2646,8 @@ export default function CustomersPage() {
                                     className={`inline-block px-2 py-0.5 rounded-md text-[10px] font-semibold ${
                                       r.kind === 'memo'
                                         ? 'bg-indigo-50 text-indigo-600'
+                                        : r.kind === 'commission'
+                                        ? 'bg-emerald-100 text-emerald-800'
                                         : r.kind === 'payment'
                                         ? 'bg-emerald-50 text-emerald-700'
                                         : r.kind === 'return'
@@ -2300,6 +2657,8 @@ export default function CustomersPage() {
                                   >
                                     {r.kind === 'memo'
                                       ? isSup ? 'Purchase' : 'Sale'
+                                      : r.kind === 'commission'
+                                      ? 'COMMISSION'
                                       : r.kind === 'payment'
                                       ? 'Payment'
                                       : r.kind === 'return'
@@ -2428,16 +2787,26 @@ export default function CustomersPage() {
                           </thead>
                           <tbody className="divide-y divide-[#f5f6fa] tabular-nums">
                             {pagedPayments.map((pay) => {
-                              const isStandalone = pay.payment_type !== 'cash_paid' && pay.memo_type !== 'return';
+                              const isCommission = pay.memo_type === 'commission';
+                              const isStandalone = pay.payment_type !== 'cash_paid' && pay.memo_type !== 'return' && !isCommission;
                               const allocs = pay.allocations || [];
                               return (
-                                <tr key={pay.id} className="hover:bg-[#f8f9fc]">
+                                <tr key={pay.id} className={`hover:bg-[#f8f9fc] ${isCommission ? 'bg-emerald-50/35' : ''}`}>
                                   <td className="px-3.5 py-2.5">
-                                    <div className="text-slate-700 font-medium">{pay.paid_at}</div>
+                                    <div className="text-slate-700 font-medium flex items-center gap-1.5">
+                                      <span>{pay.paid_at}</span>
+                                      {isCommission && (
+                                        <span className="px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800 text-[9.5px] font-bold uppercase">
+                                          Commission
+                                        </span>
+                                      )}
+                                    </div>
                                     {pay.note && <div className="text-[11px] text-slate-400 truncate max-w-[180px]" title={pay.note}>{pay.note}</div>}
                                   </td>
                                   <td className="px-3.5 py-2.5">
-                                    {allocs.length > 0 ? (
+                                    {isCommission ? (
+                                      <span className="text-emerald-700 font-semibold">{pay.memo_no || 'Commission Credit'}</span>
+                                    ) : allocs.length > 0 ? (
                                       <div className="flex flex-wrap gap-1">
                                         {allocs.map((a) => (
                                           <span key={a.id} className="px-2 py-0.5 rounded-lg bg-indigo-50 text-indigo-600 text-[11px] font-semibold">
@@ -2453,7 +2822,7 @@ export default function CustomersPage() {
                                       <span className="text-amber-600 font-medium">Unlinked</span>
                                     )}
                                   </td>
-                                  <td className="px-3.5 py-2.5 text-slate-500">{pay.account_name || 'Cash'}</td>
+                                  <td className="px-3.5 py-2.5 text-slate-500">{isCommission ? 'Due Credit' : pay.account_name || 'Cash'}</td>
                                   <td className="px-3.5 py-2.5 text-right font-bold text-slate-900">
                                     {money(Number(pay.amount))}
                                   </td>

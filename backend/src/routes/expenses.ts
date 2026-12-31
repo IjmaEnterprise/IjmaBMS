@@ -6,6 +6,7 @@ import { syncAccountBalances } from '../lib/cashflow';
 import { assertPeriodOpen } from '../lib/journal';
 import { logAudit } from '../lib/audit';
 import { triggerPortalShareAutoSync } from '../lib/portalShare';
+import { ALL_STOCK_VALUE_SQL, ensureSupplierCommissionsTable } from '../lib/supplierCommissions';
 import {
   ensureLiabilityFundTables,
   summarizeFundHolders,
@@ -375,7 +376,8 @@ expenses.get('/pnl', requireAnyPerm('page_expenses', 'page_cash', 'page_reports'
   const from = c.req.query('from') || new Date().toISOString().slice(0, 7) + '-01';
   const to = c.req.query('to') || new Date().toISOString().slice(0, 10);
 
-  const [salesRow, retRow, mfsRow, cardRow, expRes] = await Promise.all([
+  await ensureSupplierCommissionsTable(c.env.DB);
+  const [salesRow, retRow, mfsRow, cardRow, supCommRow, expRes] = await Promise.all([
     c.env.DB.prepare(
       `SELECT COALESCE(SUM(net_total), 0) as total_sales, COALESCE(SUM(total_profit), 0) as gross_profit
        FROM sales WHERE date >= ? AND date <= ?`
@@ -409,6 +411,14 @@ expenses.get('/pnl', requireAnyPerm('page_expenses', 'page_cash', 'page_reports'
       .first<{ profit: number }>()
       .catch(() => ({ profit: 0 })),
     c.env.DB.prepare(
+      `SELECT COALESCE(SUM(amount), 0) as profit
+       FROM supplier_commissions
+       WHERE earned_date >= ? AND earned_date <= ?`
+    )
+      .bind(from, to)
+      .first<{ profit: number }>()
+      .catch(() => ({ profit: 0 })),
+    c.env.DB.prepare(
       `SELECT COALESCE(accounting_type, 'operating_expense') as accounting_type, COALESCE(SUM(amount), 0) as total
        FROM expenses WHERE date >= ? AND date <= ? GROUP BY COALESCE(accounting_type, 'operating_expense')`
     )
@@ -424,7 +434,8 @@ expenses.get('/pnl', requireAnyPerm('page_expenses', 'page_cash', 'page_reports'
     Number(salesRow?.gross_profit || 0) -
     Number(retRow?.ret_prof || 0) +
     Number(mfsRow?.profit || 0) +
-    Number(cardRow?.profit || 0);
+    Number(cardRow?.profit || 0) +
+    Number(supCommRow?.profit || 0);
   const operatingExpenses = map['operating_expense'] || 0;
   const fixedAssets = map['fixed_asset'] || 0;
   const ownerDrawings = map['owner_drawing'] || 0;
@@ -855,9 +866,10 @@ expenses.delete('/funds/tx/:id', requirePerm('tab_capital_funds'), requirePerm('
 expenses.get('/balance-sheet', requireAnyPerm('tab_capital_balance', 'tab_capital_sources'), async (c) => {
   const user = c.get('user');
   const hideProfit = !hasPerm(user, 'view_profit');
+  await ensureSupplierCommissionsTable(c.env.DB);
   const cashLedger = await syncAccountBalances(c.env.DB);
   const [stockRow, cardStockRow, mfsDueRow, cardDueRow] = await Promise.all([
-    c.env.DB.prepare('SELECT COALESCE(SUM(MAX(0, stock_qty) * COALESCE(NULLIF(cost_wac, 0), last_purchase_cost, 0)), 0) as total FROM variants').first<{ total: number }>(),
+    c.env.DB.prepare(`SELECT ${ALL_STOCK_VALUE_SQL} as total`).first<{ total: number }>(),
     c.env.DB.prepare('SELECT COALESCE(SUM(MAX(0, stock_qty) * COALESCE(avg_cost, 0)), 0) as total FROM recharge_cards').first<{ total: number }>().catch(() => ({ total: 0 })),
     c.env.DB.prepare("SELECT COALESCE(SUM(due_amount), 0) as total FROM mobile_transactions WHERE status = 'completed' AND due_amount > 0").first<{ total: number }>().catch(() => ({ total: 0 })),
     c.env.DB.prepare("SELECT COALESCE(SUM(due_amount), 0) as total FROM card_transactions WHERE tx_type = 'sell' AND due_amount > 0").first<{ total: number }>().catch(() => ({ total: 0 })),
@@ -961,7 +973,7 @@ expenses.get('/balance-sheet', requireAnyPerm('tab_capital_balance', 'tab_capita
   const totalPayablePool = +(totalPurchasesBilled + totalSupplierOpening).toFixed(2);
   const supplierPaidPct = totalPayablePool > 0 ? Math.min(100, +((totalPurchasesPaid / totalPayablePool) * 100).toFixed(1)) : 0;
 
-  const [capRow, fundLiabRow, salesProfitRow, saleRetProfitRow, mfsProfitRow, cardProfitRow, expRes] = await Promise.all([
+  const [capRow, fundLiabRow, salesProfitRow, saleRetProfitRow, mfsProfitRow, cardProfitRow, supCommProfitRow, expRes] = await Promise.all([
     c.env.DB.prepare('SELECT COALESCE(SUM(amount), 0) as total FROM capital_entries').first<{ total: number }>(),
     c.env.DB.prepare(
       `SELECT COALESCE(SUM(CASE WHEN direction = 'in' THEN amount ELSE -amount END), 0) as total FROM fund_transactions`
@@ -985,6 +997,9 @@ expenses.get('/balance-sheet', requireAnyPerm('tab_capital_balance', 'tab_capita
     c.env.DB.prepare(
       "SELECT COALESCE(SUM(profit_amount), 0) as total FROM card_transactions WHERE tx_type = 'sell'"
     )
+      .first<{ total: number }>()
+      .catch(() => ({ total: 0 })),
+    c.env.DB.prepare('SELECT COALESCE(SUM(amount), 0) as total FROM supplier_commissions')
       .first<{ total: number }>()
       .catch(() => ({ total: 0 })),
     c.env.DB.prepare(
@@ -1011,7 +1026,8 @@ expenses.get('/balance-sheet', requireAnyPerm('tab_capital_balance', 'tab_capita
     Number(salesProfitRow?.total || 0) -
     Number(saleRetProfitRow?.total || 0) +
     Number(mfsProfitRow?.total || 0) +
-    Number(cardProfitRow?.total || 0) -
+    Number(cardProfitRow?.total || 0) +
+    Number(supCommProfitRow?.total || 0) -
     operatingExpenses;
   const ownerDrawings = expMap['owner_drawing'] || 0;
   const visibleNetProfit = hideProfit ? 0 : netProfit;

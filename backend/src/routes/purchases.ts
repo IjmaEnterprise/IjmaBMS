@@ -1,7 +1,7 @@
 import { Hono } from 'hono';
 import { authMiddleware, requirePerm } from '../middleware/auth';
 import { hasPerm, isAccountAllowed } from '../lib/permissions';
-import { recalculateVariants } from '../lib/inventory';
+import { ensureFreeGiftColumns, recalculateVariants } from '../lib/inventory';
 import { assertPeriodOpen } from '../lib/journal';
 import { assertPurchaseReductionSafe, StockShortageError } from '../lib/stockGuard';
 import { logAudit } from '../lib/audit';
@@ -21,6 +21,7 @@ purchases.use('*', authMiddleware);
 
 let purColsEnsured = false;
 async function ensurePurchaseItemSplitCols(db: D1Database) {
+  await ensureFreeGiftColumns(db);
   if (purColsEnsured) return;
   try {
     const [piInfo, pInfo] = await Promise.all([
@@ -168,6 +169,7 @@ purchases.post('/', requirePerm('page_purchases'), async (c) => {
       spec1_pct?: number;
       spec2_pct?: number;
       selling_price?: number;
+      is_free_gift?: boolean;
     }>;
   }>();
 
@@ -210,14 +212,15 @@ purchases.post('/', requirePerm('page_purchases'), async (c) => {
 
   const computedLines = body.items.map((item) => {
     const qty = Number(item.qty);
-    const unitPrice = Number(item.unit_price);
-    const discPct = Math.min(100, Math.max(0, Number(item.discount_pct ?? 0)));
-    const basicPct = Math.min(100, Math.max(0, item.basic_pct !== undefined ? Number(item.basic_pct) : discPct));
-    const spec1Pct = Math.min(100, Math.max(0, item.spec1_pct !== undefined ? Number(item.spec1_pct) : 0));
-    const spec2Pct = Math.min(100, Math.max(0, item.spec2_pct !== undefined ? Number(item.spec2_pct) : 0));
-    const orderVal = qty * unitPrice;
-    const discAmt = Number(((orderVal * discPct) / 100).toFixed(2));
-    const netVal = Number((orderVal - discAmt).toFixed(2));
+    const isFreeGift = Boolean(item.is_free_gift);
+    const unitPrice = isFreeGift ? 0 : Number(item.unit_price);
+    const discPct = isFreeGift ? 0 : Math.min(100, Math.max(0, Number(item.discount_pct ?? 0)));
+    const basicPct = isFreeGift ? 0 : Math.min(100, Math.max(0, item.basic_pct !== undefined ? Number(item.basic_pct) : discPct));
+    const spec1Pct = isFreeGift ? 0 : Math.min(100, Math.max(0, item.spec1_pct !== undefined ? Number(item.spec1_pct) : 0));
+    const spec2Pct = isFreeGift ? 0 : Math.min(100, Math.max(0, item.spec2_pct !== undefined ? Number(item.spec2_pct) : 0));
+    const orderVal = isFreeGift ? 0 : qty * unitPrice;
+    const discAmt = isFreeGift ? 0 : Number(((orderVal * discPct) / 100).toFixed(2));
+    const netVal = isFreeGift ? 0 : Number((orderVal - discAmt).toFixed(2));
 
     subtotal += orderVal;
     groupDiscountTotal += discAmt;
@@ -233,6 +236,7 @@ purchases.post('/', requirePerm('page_purchases'), async (c) => {
       spec2_pct: spec2Pct,
       discount_amount: discAmt,
       net_value: netVal,
+      is_free_gift: isFreeGift,
       selling_price: Number(item.selling_price ?? 0),
       update_sale_price: Boolean((item as { update_sale_price?: boolean }).update_sale_price),
     };
@@ -318,15 +322,16 @@ purchases.post('/', requirePerm('page_purchases'), async (c) => {
   const purchaseId = Number(purRes.meta.last_row_id);
 
   for (const line of computedLines) {
-    const lineFinalCost = Number((line.net_value * allocationFactor).toFixed(2));
-    const exactUnitCost = line.qty > 0 ? Number((lineFinalCost / line.qty).toFixed(2)) : 0;
+    const lineFinalCost = line.is_free_gift ? 0 : Number((line.net_value * allocationFactor).toFixed(2));
+    const exactUnitCost = line.is_free_gift ? 0 : line.qty > 0 ? Number((lineFinalCost / line.qty).toFixed(2)) : 0;
+    const giftInt = line.is_free_gift ? 1 : 0;
 
     await c.env.DB.prepare(
       `INSERT INTO purchase_items (
          purchase_id, variant_id, qty, unit_price, discount_pct,
          basic_pct, spec1_pct, spec2_pct,
-         discount_amount, net_value, exact_unit_cost, line_final_cost, selling_price
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+         discount_amount, net_value, exact_unit_cost, line_final_cost, selling_price, is_free_gift
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     )
       .bind(
         purchaseId,
@@ -341,7 +346,8 @@ purchases.post('/', requirePerm('page_purchases'), async (c) => {
         line.net_value,
         exactUnitCost,
         lineFinalCost,
-        line.selling_price
+        line.selling_price,
+        giftInt
       )
       .run();
 
@@ -359,9 +365,9 @@ purchases.post('/', requirePerm('page_purchases'), async (c) => {
     }
 
     await c.env.DB.prepare(
-      "INSERT INTO stock_moves (variant_id, date, type, qty_delta, unit_cost, ref_type, ref_id, note) VALUES (?, ?, 'purchase', ?, ?, 'purchase', ?, ?)"
+      "INSERT INTO stock_moves (variant_id, date, type, qty_delta, unit_cost, ref_type, ref_id, note, is_free_gift) VALUES (?, ?, 'purchase', ?, ?, 'purchase', ?, ?, ?)"
     )
-      .bind(line.variant_id, date, line.qty, exactUnitCost, purchaseId, `Purchase ${memoNo}`)
+      .bind(line.variant_id, date, line.qty, exactUnitCost, purchaseId, line.is_free_gift ? `Purchase ${memoNo} (Free Gift)` : `Purchase ${memoNo}`, giftInt)
       .run();
   }
 
@@ -471,6 +477,7 @@ purchases.put('/:id', requirePerm('page_purchases'), requirePerm('edit_delete_re
       spec1_pct?: number;
       spec2_pct?: number;
       selling_price?: number;
+      is_free_gift?: boolean;
     }>;
   }>();
 
@@ -571,14 +578,15 @@ purchases.put('/:id', requirePerm('page_purchases'), requirePerm('edit_delete_re
 
   const computedLines = body.items.map((item) => {
     const qty = Number(item.qty);
-    const unitPrice = Number(item.unit_price);
-    const discPct = Math.min(100, Math.max(0, Number(item.discount_pct ?? 0)));
-    const basicPct = Math.min(100, Math.max(0, item.basic_pct !== undefined ? Number(item.basic_pct) : discPct));
-    const spec1Pct = Math.min(100, Math.max(0, item.spec1_pct !== undefined ? Number(item.spec1_pct) : 0));
-    const spec2Pct = Math.min(100, Math.max(0, item.spec2_pct !== undefined ? Number(item.spec2_pct) : 0));
-    const orderVal = qty * unitPrice;
-    const discAmt = Number(((orderVal * discPct) / 100).toFixed(2));
-    const netVal = Number((orderVal - discAmt).toFixed(2));
+    const isFreeGift = Boolean(item.is_free_gift);
+    const unitPrice = isFreeGift ? 0 : Number(item.unit_price);
+    const discPct = isFreeGift ? 0 : Math.min(100, Math.max(0, Number(item.discount_pct ?? 0)));
+    const basicPct = isFreeGift ? 0 : Math.min(100, Math.max(0, item.basic_pct !== undefined ? Number(item.basic_pct) : discPct));
+    const spec1Pct = isFreeGift ? 0 : Math.min(100, Math.max(0, item.spec1_pct !== undefined ? Number(item.spec1_pct) : 0));
+    const spec2Pct = isFreeGift ? 0 : Math.min(100, Math.max(0, item.spec2_pct !== undefined ? Number(item.spec2_pct) : 0));
+    const orderVal = isFreeGift ? 0 : qty * unitPrice;
+    const discAmt = isFreeGift ? 0 : Number(((orderVal * discPct) / 100).toFixed(2));
+    const netVal = isFreeGift ? 0 : Number((orderVal - discAmt).toFixed(2));
     subtotal += orderVal;
     groupDiscountTotal += discAmt;
     netAmount += netVal;
@@ -592,6 +600,7 @@ purchases.put('/:id', requirePerm('page_purchases'), requirePerm('edit_delete_re
       spec2_pct: spec2Pct,
       discount_amount: discAmt,
       net_value: netVal,
+      is_free_gift: isFreeGift,
       selling_price: Number(item.selling_price ?? 0),
       update_sale_price: Boolean((item as { update_sale_price?: boolean }).update_sale_price),
     };
@@ -634,20 +643,21 @@ purchases.put('/:id', requirePerm('page_purchases'), requirePerm('edit_delete_re
     .run();
 
   for (const line of computedLines) {
-    const lineFinalCost = Number((line.net_value * allocationFactor).toFixed(2));
-    const exactUnitCost = line.qty > 0 ? Number((lineFinalCost / line.qty).toFixed(2)) : 0;
+    const lineFinalCost = line.is_free_gift ? 0 : Number((line.net_value * allocationFactor).toFixed(2));
+    const exactUnitCost = line.is_free_gift ? 0 : line.qty > 0 ? Number((lineFinalCost / line.qty).toFixed(2)) : 0;
+    const giftInt = line.is_free_gift ? 1 : 0;
 
     await c.env.DB.prepare(
       `INSERT INTO purchase_items (
          purchase_id, variant_id, qty, unit_price, discount_pct,
          basic_pct, spec1_pct, spec2_pct,
-         discount_amount, net_value, exact_unit_cost, line_final_cost, selling_price
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+         discount_amount, net_value, exact_unit_cost, line_final_cost, selling_price, is_free_gift
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     )
       .bind(
         id, line.variant_id, line.qty, line.unit_price, line.discount_pct,
         line.basic_pct, line.spec1_pct, line.spec2_pct,
-        line.discount_amount, line.net_value, exactUnitCost, lineFinalCost, line.selling_price
+        line.discount_amount, line.net_value, exactUnitCost, lineFinalCost, line.selling_price, giftInt
       )
       .run();
 
@@ -659,9 +669,9 @@ purchases.put('/:id', requirePerm('page_purchases'), requirePerm('edit_delete_re
     }
 
     await c.env.DB.prepare(
-      "INSERT INTO stock_moves (variant_id, date, type, qty_delta, unit_cost, ref_type, ref_id, note) VALUES (?, ?, 'purchase', ?, ?, 'purchase', ?, ?)"
+      "INSERT INTO stock_moves (variant_id, date, type, qty_delta, unit_cost, ref_type, ref_id, note, is_free_gift) VALUES (?, ?, 'purchase', ?, ?, 'purchase', ?, ?, ?)"
     )
-      .bind(line.variant_id, date, line.qty, exactUnitCost, id, `Purchase ${memoNo} (Edited)`)
+      .bind(line.variant_id, date, line.qty, exactUnitCost, id, line.is_free_gift ? `Purchase ${memoNo} (Free Gift)` : `Purchase ${memoNo} (Edited)`, giftInt)
       .run();
   }
 
