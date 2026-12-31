@@ -8,6 +8,7 @@ export interface Env {
   JWT_SECRET: string;
   CUSTOMER_PORTAL_URL?: string;
   PORTAL_SYNC_SECRET?: string;
+  CUSTOMER_PORTAL?: Fetcher;
 }
 
 export interface JwtUser {

@@ -1141,7 +1141,8 @@ async function pushUniversalSnapshotToPortal(
   }
 
   try {
-    const resp = await fetch(`${portalUrl}/internal/sync-doc/${encodeURIComponent(type)}/${encodeURIComponent(token)}`, {
+    const portalFetch = env.CUSTOMER_PORTAL ? env.CUSTOMER_PORTAL.fetch.bind(env.CUSTOMER_PORTAL) : fetch;
+    const resp = await portalFetch(`${portalUrl}/internal/sync-doc/${encodeURIComponent(type)}/${encodeURIComponent(token)}`, {
       method: 'PUT',
       headers: {
         'Content-Type': 'application/json',
@@ -1189,7 +1190,8 @@ async function deleteUniversalTokenFromPortal(
   const { portalUrl, syncSecret } = resolvePortalConfig(env);
   if (!portalUrl || !syncSecret) return { ok: false, error: 'Portal not configured' };
   try {
-    const resp = await fetch(`${portalUrl}/internal/sync-doc/${encodeURIComponent(type)}/${encodeURIComponent(token)}`, {
+    const portalFetch = env.CUSTOMER_PORTAL ? env.CUSTOMER_PORTAL.fetch.bind(env.CUSTOMER_PORTAL) : fetch;
+    const resp = await portalFetch(`${portalUrl}/internal/sync-doc/${encodeURIComponent(type)}/${encodeURIComponent(token)}`, {
       method: 'DELETE',
       headers: { 'X-Portal-Sync-Secret': syncSecret },
     });

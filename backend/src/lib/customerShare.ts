@@ -424,7 +424,8 @@ async function pushSnapshotToPortal(
   }
 
   try {
-    const resp = await fetch(`${portalUrl}/internal/sync/${encodeURIComponent(token)}`, {
+    const portalFetch = env.CUSTOMER_PORTAL ? env.CUSTOMER_PORTAL.fetch.bind(env.CUSTOMER_PORTAL) : fetch;
+    const resp = await portalFetch(`${portalUrl}/internal/sync/${encodeURIComponent(token)}`, {
       method: 'PUT',
       headers: {
         'Content-Type': 'application/json',
@@ -468,7 +469,8 @@ async function deleteTokenFromPortal(env: Env, token: string): Promise<{ ok: boo
   const { portalUrl, syncSecret } = resolvePortalConfig(env);
   if (!portalUrl || !syncSecret || !token) return { ok: true };
   try {
-    const resp = await fetch(`${portalUrl}/internal/sync/${encodeURIComponent(token)}`, {
+    const portalFetch = env.CUSTOMER_PORTAL ? env.CUSTOMER_PORTAL.fetch.bind(env.CUSTOMER_PORTAL) : fetch;
+    const resp = await portalFetch(`${portalUrl}/internal/sync/${encodeURIComponent(token)}`, {
       method: 'DELETE',
       headers: { 'X-Portal-Sync-Secret': syncSecret },
     });

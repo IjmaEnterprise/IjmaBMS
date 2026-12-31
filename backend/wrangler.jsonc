@@ -14,5 +14,11 @@
       "database_name": "ijma_bms_db",
       "database_id": "7fb95c3a-9e8b-4db5-b1e8-2586e29bba50"
     }
+  ],
+  "services": [
+    {
+      "binding": "CUSTOMER_PORTAL",
+      "service": "ijma-customer-khata"
+    }
   ]
 }
