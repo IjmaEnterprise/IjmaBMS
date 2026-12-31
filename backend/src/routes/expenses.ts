@@ -1,7 +1,7 @@
 import { Hono } from 'hono';
 import type { AppVariables, Env } from '../types';
-import { authMiddleware, requireAnyPerm } from '../middleware/auth';
-import { isAccountAllowed } from '../lib/permissions';
+import { authMiddleware, requireAnyPerm, requirePerm } from '../middleware/auth';
+import { hasPerm, isAccountAllowed } from '../lib/permissions';
 import { syncAccountBalances } from '../lib/cashflow';
 import { assertPeriodOpen } from '../lib/journal';
 import { logAudit } from '../lib/audit';
@@ -17,16 +17,16 @@ import {
 } from '../lib/liabilityFunds';
 
 const expenses = new Hono<{ Bindings: Env; Variables: AppVariables }>();
-expenses.use('*', authMiddleware, requireAnyPerm('page_expenses', 'page_capital', 'page_cash'));
+expenses.use('*', authMiddleware);
 
-expenses.get('/categories', async (c) => {
+expenses.get('/categories', requirePerm('page_expenses'), async (c) => {
   const { results } = await c.env.DB.prepare(
     'SELECT * FROM expense_categories ORDER BY accounting_type ASC, name ASC'
   ).all();
   return c.json({ items: results });
 });
 
-expenses.post('/categories', async (c) => {
+expenses.post('/categories', requirePerm('page_expenses'), async (c) => {
   const body = await c.req.json<{ name: string; accounting_type?: string }>();
   const name = (body.name || '').trim();
   if (!name) return c.json({ error: 'Category name required' }, 400);
@@ -46,7 +46,7 @@ expenses.post('/categories', async (c) => {
   }
 });
 
-expenses.get('/', async (c) => {
+expenses.get('/', requirePerm('page_expenses'), async (c) => {
   const { results } = await c.env.DB.prepare(
     `SELECT e.*, a.name as account_name
      FROM expenses e
@@ -82,7 +82,7 @@ expenses.get('/', async (c) => {
   });
 });
 
-expenses.post('/', async (c) => {
+expenses.post('/', requirePerm('page_expenses'), async (c) => {
   const user = c.get('user');
   const body = await c.req.json<{
     date?: string;
@@ -139,7 +139,7 @@ expenses.post('/', async (c) => {
   return c.json({ id: expenseId }, 201);
 });
 
-expenses.put('/:id', async (c) => {
+expenses.put('/:id', requirePerm('page_expenses'), requirePerm('edit_delete_records'), async (c) => {
   const user = c.get('user');
   const id = Number(c.req.param('id'));
   const existing = await c.env.DB.prepare('SELECT date, amount, account_id, accounting_type, category FROM expenses WHERE id = ?')
@@ -201,7 +201,7 @@ expenses.put('/:id', async (c) => {
   return c.json({ ok: true });
 });
 
-expenses.delete('/:id', async (c) => {
+expenses.delete('/:id', requirePerm('page_expenses'), requirePerm('edit_delete_records'), async (c) => {
   const user = c.get('user');
   const id = Number(c.req.param('id'));
   const existing = await c.env.DB.prepare('SELECT date, category, amount, account_id, accounting_type, note FROM expenses WHERE id = ?')
@@ -227,7 +227,7 @@ expenses.delete('/:id', async (c) => {
 });
 
 // --- Staff & Salary ---
-expenses.get('/staff', async (c) => {
+expenses.get('/staff', requirePerm('page_expenses'), async (c) => {
   const month = new Date().toISOString().slice(0, 7);
   const { results: staff } = await c.env.DB.prepare('SELECT * FROM staff_members WHERE is_active = 1 ORDER BY name ASC').all();
   const { results: pays } = await c.env.DB.prepare(
@@ -242,7 +242,7 @@ expenses.get('/staff', async (c) => {
   return c.json({ staff, payments: pays, month });
 });
 
-expenses.post('/staff', async (c) => {
+expenses.post('/staff', requirePerm('page_expenses'), async (c) => {
   const body = await c.req.json<{ name: string; phone?: string; role?: string; monthly_salary?: number }>();
   if (!body.name?.trim()) return c.json({ error: 'Name required' }, 400);
   const res = await c.env.DB.prepare(
@@ -253,13 +253,16 @@ expenses.post('/staff', async (c) => {
   return c.json({ id: res.meta.last_row_id }, 201);
 });
 
-expenses.post('/staff/:id/pay', async (c) => {
+expenses.post('/staff/:id/pay', requirePerm('page_expenses'), async (c) => {
   const staffId = Number(c.req.param('id'));
   const user = c.get('user');
   const body = await c.req.json<{ amount: number; payment_type?: string; account_id?: number; date?: string; note?: string }>();
   const amount = Math.round(Number(body.amount || 0) * 100) / 100;
   if (!Number.isFinite(amount) || amount <= 0) return c.json({ error: 'Amount must be > 0' }, 400);
   const accountId = Number(body.account_id || 1);
+  if (!isAccountAllowed(user, accountId)) {
+    return c.json({ error: 'Forbidden: you do not have access to the selected payment account' }, 403);
+  }
   const date = (body.date || new Date().toISOString().slice(0, 10)).slice(0, 10);
   try {
     await assertPeriodOpen(c.env.DB, date);
@@ -289,7 +292,7 @@ expenses.post('/staff/:id/pay', async (c) => {
 });
 
 // --- Recurring Bills ---
-expenses.get('/bills', async (c) => {
+expenses.get('/bills', requirePerm('page_expenses'), async (c) => {
   const { results } = await c.env.DB.prepare(
     `SELECT rb.*, a.name as account_name
      FROM recurring_bills rb
@@ -299,7 +302,7 @@ expenses.get('/bills', async (c) => {
   return c.json({ items: results, current_month: new Date().toISOString().slice(0, 7) });
 });
 
-expenses.post('/bills', async (c) => {
+expenses.post('/bills', requirePerm('page_expenses'), async (c) => {
   const body = await c.req.json<{ name: string; category?: string; amount: number; account_id?: number; due_day?: number }>();
   if (!body.name?.trim() || Number(body.amount) <= 0) return c.json({ error: 'Name and amount required' }, 400);
   const res = await c.env.DB.prepare(
@@ -310,7 +313,7 @@ expenses.post('/bills', async (c) => {
   return c.json({ id: res.meta.last_row_id }, 201);
 });
 
-expenses.post('/bills/:id/pay', async (c) => {
+expenses.post('/bills/:id/pay', requirePerm('page_expenses'), async (c) => {
   const id = Number(c.req.param('id'));
   const user = c.get('user');
   const bill = await c.env.DB.prepare('SELECT * FROM recurring_bills WHERE id = ?').bind(id).first<{
@@ -320,6 +323,9 @@ expenses.post('/bills/:id/pay', async (c) => {
     account_id: number;
   }>();
   if (!bill) return c.json({ error: 'Bill not found' }, 404);
+  if (!isAccountAllowed(user, bill.account_id)) {
+    return c.json({ error: 'Forbidden: you do not have access to the bill payment account' }, 403);
+  }
 
   const date = new Date().toISOString().slice(0, 10);
   const month = date.slice(0, 7);
@@ -342,14 +348,16 @@ expenses.post('/bills/:id/pay', async (c) => {
   return c.json({ ok: true });
 });
 
-expenses.delete('/bills/:id', async (c) => {
+expenses.delete('/bills/:id', requirePerm('page_expenses'), requirePerm('edit_delete_records'), async (c) => {
   const id = Number(c.req.param('id'));
   await c.env.DB.prepare('DELETE FROM recurring_bills WHERE id = ?').bind(id).run();
   return c.json({ ok: true });
 });
 
 // --- Profit & Loss (P&L) ---
-expenses.get('/pnl', async (c) => {
+expenses.get('/pnl', requireAnyPerm('page_expenses', 'page_cash', 'page_reports'), async (c) => {
+  const user = c.get('user');
+  const hideProfit = !hasPerm(user, 'view_profit');
   const from = c.req.query('from') || new Date().toISOString().slice(0, 7) + '-01';
   const to = c.req.query('to') || new Date().toISOString().slice(0, 10);
 
@@ -381,9 +389,9 @@ expenses.get('/pnl', async (c) => {
     from,
     to,
     total_sales: +totalSales.toFixed(2),
-    gross_profit: +grossProfit.toFixed(2),
+    gross_profit: hideProfit ? 0 : +grossProfit.toFixed(2),
     operating_expenses: +operatingExpenses.toFixed(2),
-    net_profit: +(grossProfit - operatingExpenses).toFixed(2),
+    net_profit: hideProfit ? 0 : +(grossProfit - operatingExpenses).toFixed(2),
     fixed_assets: +fixedAssets.toFixed(2),
     owner_drawings: +ownerDrawings.toFixed(2),
     owner_capital: +ownerCapital.toFixed(2),
@@ -391,7 +399,7 @@ expenses.get('/pnl', async (c) => {
 });
 
 // --- Account-to-Account Transfer (Cash -> GP/BL Flexiload, bKash, Bank, etc.) ---
-expenses.get('/transfers', async (c) => {
+expenses.get('/transfers', requireAnyPerm('page_cash', 'page_expenses'), async (c) => {
   const { results } = await c.env.DB.prepare(
     `SELECT t.id, t.date, t.amount, t.note, a_from.name as from_account, a_to.name as to_account
      FROM account_transactions t
@@ -403,7 +411,7 @@ expenses.get('/transfers', async (c) => {
   return c.json({ items: results });
 });
 
-expenses.post('/transfer', async (c) => {
+expenses.post('/transfer', requireAnyPerm('page_cash', 'page_expenses'), async (c) => {
   const user = c.get('user');
   const body = await c.req.json<{
     from_account_id: number;
@@ -415,15 +423,20 @@ expenses.post('/transfer', async (c) => {
 
   const fromId = Number(body.from_account_id);
   const toId = Number(body.to_account_id);
-  const amount = Number(body.amount || 0);
+  const amount = Math.round(Number(body.amount || 0) * 100) / 100;
   if (!fromId || !toId || fromId === toId) return c.json({ error: 'Select two different accounts' }, 400);
-  if (amount <= 0) return c.json({ error: 'Amount must be > 0' }, 400);
+  if (!Number.isFinite(amount) || amount <= 0) return c.json({ error: 'Amount must be > 0' }, 400);
+  if (!isAccountAllowed(user, fromId) || !isAccountAllowed(user, toId)) {
+    return c.json({ error: 'Forbidden: you do not have access to one of the selected accounts' }, 403);
+  }
 
-  const date = body.date || new Date().toISOString().slice(0, 10);
+  const date = (body.date || new Date().toISOString().slice(0, 10)).slice(0, 10);
+  try {
+    await assertPeriodOpen(c.env.DB, date);
+  } catch (err) {
+    return c.json({ error: err instanceof Error ? err.message : 'Accounting period is locked' }, 400);
+  }
   const note = (body.note || '').trim();
-
-  await c.env.DB.prepare('UPDATE accounts SET opening_balance = opening_balance - ? WHERE id = ?').bind(amount, fromId).run();
-  await c.env.DB.prepare('UPDATE accounts SET opening_balance = opening_balance + ? WHERE id = ?').bind(amount, toId).run();
 
   await c.env.DB.prepare(
     "INSERT INTO account_transactions (account_id, date, direction, category, amount, ref_type, ref_id, note, user_id) VALUES (?, ?, 'out', 'transfer', ?, 'account', ?, ?, ?)"
@@ -437,11 +450,13 @@ expenses.post('/transfer', async (c) => {
     .bind(toId, date, amount, fromId, note || 'Account transfer', user.id)
     .run();
 
+  await syncAccountBalances(c.env.DB);
+  await logAudit(c.env.DB, user.id, 'transfer', 'account_transactions', null, JSON.stringify({ from_account_id: fromId, to_account_id: toId, amount, date, note }));
   return c.json({ ok: true }, 201);
 });
 
 // --- Capital & Fund Inflow ---
-expenses.get('/capital', async (c) => {
+expenses.get('/capital', requirePerm('tab_capital_sources'), async (c) => {
   const { results } = await c.env.DB.prepare(
     `SELECT ce.*, a.name as account_name
      FROM capital_entries ce
@@ -452,7 +467,7 @@ expenses.get('/capital', async (c) => {
   return c.json({ items: results, total: +total.toFixed(2) });
 });
 
-expenses.post('/capital', async (c) => {
+expenses.post('/capital', requirePerm('tab_capital_sources'), async (c) => {
   const user = c.get('user');
   const body = await c.req.json<{ date?: string; source: string; amount: number; account_id?: number; note?: string }>();
   const source = (body.source || '').trim();
@@ -461,6 +476,9 @@ expenses.post('/capital', async (c) => {
     return c.json({ error: 'Source and amount > 0 required' }, 400);
   }
   const accountId = Number(body.account_id || 1);
+  if (!isAccountAllowed(user, accountId)) {
+    return c.json({ error: 'Forbidden: you do not have access to the selected account' }, 403);
+  }
   const acc = await c.env.DB.prepare('SELECT id FROM accounts WHERE id = ?').bind(accountId).first<{ id: number }>();
   if (!acc) return c.json({ error: 'Selected account not found' }, 400);
 
@@ -486,7 +504,7 @@ expenses.post('/capital', async (c) => {
   return c.json({ id: capId }, 201);
 });
 
-expenses.delete('/capital/:id', async (c) => {
+expenses.delete('/capital/:id', requirePerm('tab_capital_sources'), requirePerm('edit_delete_records'), async (c) => {
   const user = c.get('user');
   const id = Number(c.req.param('id'));
   const existing = await c.env.DB.prepare('SELECT id, date, source, amount, account_id, note FROM capital_entries WHERE id = ?')
@@ -508,7 +526,7 @@ expenses.delete('/capital/:id', async (c) => {
   return c.json({ ok: true });
 });
 
-expenses.put('/capital/:id', async (c) => {
+expenses.put('/capital/:id', requirePerm('tab_capital_sources'), requirePerm('edit_delete_records'), async (c) => {
   const user = c.get('user');
   const id = Number(c.req.param('id'));
   const existing = await c.env.DB.prepare('SELECT id, date, source, amount, account_id, note FROM capital_entries WHERE id = ?')
@@ -523,6 +541,9 @@ expenses.put('/capital/:id', async (c) => {
     return c.json({ error: 'Source and amount > 0 required' }, 400);
   }
   const accountId = Number(body.account_id || 1);
+  if (!isAccountAllowed(user, accountId)) {
+    return c.json({ error: 'Forbidden: you do not have access to the selected account' }, 403);
+  }
   const acc = await c.env.DB.prepare('SELECT id FROM accounts WHERE id = ?').bind(accountId).first<{ id: number }>();
   if (!acc) return c.json({ error: 'Selected account not found' }, 400);
 
@@ -552,7 +573,7 @@ expenses.put('/capital/:id', async (c) => {
 });
 
 // Reclassify a Capital entry (Owner Equity) -> Member Deposit / Liability (0.00 cash impact)
-expenses.post('/capital/:id/move-to-liability', async (c) => {
+expenses.post('/capital/:id/move-to-liability', requirePerm('tab_capital_sources'), requirePerm('tab_capital_funds'), async (c) => {
   await ensureLiabilityFundTables(c.env.DB);
   const id = Number(c.req.param('id'));
   const user = c.get('user');
@@ -599,7 +620,7 @@ expenses.post('/capital/:id/move-to-liability', async (c) => {
 });
 
 // --- Member Deposits, Temporary Funds & Loans (Liabilities) ---
-expenses.get('/funds', async (c) => {
+expenses.get('/funds', requirePerm('tab_capital_funds'), async (c) => {
   await ensureLiabilityFundTables(c.env.DB);
   const holderIdParam = c.req.query('holder_id');
   const filterHolderId = holderIdParam ? Number(holderIdParam) : null;
@@ -637,7 +658,7 @@ expenses.get('/funds', async (c) => {
   });
 });
 
-expenses.post('/funds/holders', async (c) => {
+expenses.post('/funds/holders', requirePerm('tab_capital_funds'), async (c) => {
   await ensureLiabilityFundTables(c.env.DB);
   const body = await c.req.json<{ name: string; phone?: string; holder_type?: string; note?: string }>();
   const name = (body.name || '').trim();
@@ -656,7 +677,7 @@ expenses.post('/funds/holders', async (c) => {
   return c.json({ id: Number(res.meta.last_row_id), name, phone, holder_type: holderType, note }, 201);
 });
 
-expenses.post('/funds/tx', async (c) => {
+expenses.post('/funds/tx', requirePerm('tab_capital_funds'), async (c) => {
   await ensureLiabilityFundTables(c.env.DB);
   const user = c.get('user');
   const body = await c.req.json<{
@@ -681,6 +702,9 @@ expenses.post('/funds/tx', async (c) => {
 
   if (!holderId && !holderName) return c.json({ error: 'Person name is required' }, 400);
   if (!Number.isFinite(amount) || amount <= 0) return c.json({ error: 'Amount must be greater than 0' }, 400);
+  if (!isAccountAllowed(user, accountId)) {
+    return c.json({ error: 'Forbidden: you do not have access to the selected payment account' }, 403);
+  }
 
   if (!holderId && holderName) {
     const existingHolder = await c.env.DB.prepare(
@@ -742,7 +766,7 @@ expenses.post('/funds/tx', async (c) => {
   return c.json({ id: Number(res.meta.last_row_id), ok: true }, 201);
 });
 
-expenses.delete('/funds/tx/:id', async (c) => {
+expenses.delete('/funds/tx/:id', requirePerm('tab_capital_funds'), requirePerm('edit_delete_records'), async (c) => {
   await ensureLiabilityFundTables(c.env.DB);
   const id = Number(c.req.param('id'));
   const existing = await c.env.DB.prepare(
@@ -781,7 +805,9 @@ expenses.delete('/funds/tx/:id', async (c) => {
 });
 
 // --- Complete Balance Sheet ---
-expenses.get('/balance-sheet', async (c) => {
+expenses.get('/balance-sheet', requireAnyPerm('tab_capital_balance', 'tab_capital_sources'), async (c) => {
+  const user = c.get('user');
+  const hideProfit = !hasPerm(user, 'view_profit');
   const cashLedger = await syncAccountBalances(c.env.DB);
   const stockRow = await c.env.DB.prepare('SELECT COALESCE(SUM(MAX(0, stock_qty) * COALESCE(NULLIF(cost_wac, 0), last_purchase_cost, 0)), 0) as total FROM variants').first<{ total: number }>();
   const custDueRow = await c.env.DB.prepare(
@@ -929,7 +955,7 @@ expenses.get('/balance-sheet', async (c) => {
       supplier_due: +supplierDue.toFixed(2),
       member_deposits_payable: +memberDepositsPayable.toFixed(2),
       total_capital: +totalCapital.toFixed(2),
-      net_profit: +netProfit.toFixed(2),
+      net_profit: hideProfit ? 0 : +netProfit.toFixed(2),
       owner_drawings: +ownerDrawings.toFixed(2),
       total_liabilities_equity: +(supplierDue + memberDepositsPayable + totalCapital + netProfit - ownerDrawings).toFixed(2),
     },

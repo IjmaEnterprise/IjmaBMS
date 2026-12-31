@@ -258,17 +258,24 @@ export default function ExpensesPage() {
   const printVoucher = (r: ExpenseRow) => {
     const w = window.open('', '_blank', 'width=440,height=540');
     if (!w) return;
-    w.document.write(`<!doctype html><html><head><meta charset="utf-8"><title>Voucher #EXP-${r.id}</title>
+    const escHtml = (v: unknown) =>
+      String(v ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+    w.document.write(`<!doctype html><html><head><meta charset="utf-8"><title>Voucher #EXP-${Number(r.id)}</title>
       <style>body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;padding:24px;font-size:13px;color:#0f172a}h2{margin:0 0 4px}table{width:100%;border-collapse:collapse;margin-top:14px}td{padding:8px 0;border-bottom:1px solid #e2e8f0}</style>
       </head><body>
       <h2>PAYMENT VOUCHER</h2>
-      <div style="color:#64748b;font-size:12px">Voucher #EXP-${r.id} · Date: ${r.date}</div>
+      <div style="color:#64748b;font-size:12px">Voucher #EXP-${Number(r.id)} · Date: ${escHtml(r.date)}</div>
       <table>
-        <tr><td>Category</td><td align="right"><b>${r.category}</b></td></tr>
-        <tr><td>Type</td><td align="right" style="text-transform:capitalize">${r.accounting_type.replace('_', ' ')}</td></tr>
-        <tr><td>Account</td><td align="right">${r.account_name || 'Cash'}</td></tr>
+        <tr><td>Category</td><td align="right"><b>${escHtml(r.category)}</b></td></tr>
+        <tr><td>Type</td><td align="right" style="text-transform:capitalize">${escHtml(r.accounting_type.replace('_', ' '))}</td></tr>
+        <tr><td>Account</td><td align="right">${escHtml(r.account_name || 'Cash')}</td></tr>
         <tr><td>Amount</td><td align="right"><b>৳ ${fmt2(r.amount)}</b></td></tr>
-        <tr><td>Note</td><td align="right">${r.note || '—'}</td></tr>
+        <tr><td>Note</td><td align="right">${escHtml(r.note || '—')}</td></tr>
       </table>
       <div style="margin-top:44px;display:flex;justify-content:space-between;font-size:12px;color:#475569">
         <span>Prepared By</span><span>Received By</span>

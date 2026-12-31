@@ -27,7 +27,7 @@ import { assertStockAvailable, StockShortageError } from '../lib/stockGuard';
 import type { AppVariables, Env } from '../types';
 
 const sales = new Hono<{ Bindings: Env; Variables: AppVariables }>();
-sales.use('*', authMiddleware);
+sales.use('*', authMiddleware, requireAnyPerm('page_sales', 'page_returns', 'tab_khata_customers'));
 
 let salesIdempChecked = false;
 async function ensureSalesIdempotencyCol(db: D1Database) {
@@ -830,6 +830,9 @@ sales.post('/cash-counter/close', requirePerm('tab_sales_counter'), async (c) =>
 
   const date = (body.date || new Date().toISOString().slice(0, 10)).slice(0, 10);
   const accountId = Number(body.account_id || 1);
+  if (!isAccountAllowed(user, accountId)) {
+    return c.json({ error: 'Forbidden: you do not have access to the selected payment account' }, 403);
+  }
   const customerName = (body.customer_name || 'নগদ বিক্রি').trim() || 'নগদ বিক্রি';
 
   try {
@@ -1084,7 +1087,7 @@ sales.get('/:id', async (c) => {
   return c.json({ sale, items, linked_payments: linkedPayments, goj_per_coil: gojPerCoil });
 });
 
-sales.put('/:id', requireAnyPerm('edit_delete_records'), async (c) => {
+sales.put('/:id', requirePerm('tab_sales_memo'), requirePerm('edit_delete_records'), async (c) => {
   await ensureReferrerTables(c.env.DB);
   const id = Number(c.req.param('id'));
   const user = c.get('user');
@@ -1176,18 +1179,35 @@ sales.put('/:id', requireAnyPerm('edit_delete_records'), async (c) => {
     }
   }
 
+  const canEditPrice = hasPerm(user, 'edit_price_margin');
+  const canDiscount = hasPerm(user, 'manage_discount');
+  if (!canDiscount && lessCommission > 0.005) {
+    return c.json({ error: 'Forbidden: you do not have permission to apply bill-level discount / less' }, 403);
+  }
+  if (!canDiscount && body.items.some((it) => Number(it.discount_pct ?? 0) > 0.005)) {
+    return c.json({ error: 'Forbidden: you do not have permission to apply item discounts' }, 403);
+  }
+  const editReqAccountId = paidAmount > 0 ? Number(body.account_id || 1) : (body.account_id ? Number(body.account_id) : null);
+  if (editReqAccountId && !isAccountAllowed(user, editReqAccountId)) {
+    return c.json({ error: 'Forbidden: you do not have access to the selected payment account' }, 403);
+  }
+
   // 1. Resolve new lines & verify stock availability BEFORE modifying/deleting old lines!
   const gojPerCoil = await getGojPerCoil(c.env.DB);
   const editVariantIds = Array.from(new Set(body.items.map((it) => Number(it.variant_id)).filter((n) => n > 0)));
   const unitByVariant = new Map<number, string>();
+  const priceByVariant = new Map<number, number>();
   if (editVariantIds.length > 0) {
     const placeholders = editVariantIds.map(() => '?').join(', ');
     const { results: vRows } = await c.env.DB.prepare(
-      `SELECT id, unit FROM variants WHERE id IN (${placeholders})`
+      `SELECT id, unit, sale_price FROM variants WHERE id IN (${placeholders})`
     )
       .bind(...editVariantIds)
-      .all<{ id: number; unit: string }>();
-    for (const v of vRows) unitByVariant.set(v.id, v.unit || 'Pcs');
+      .all<{ id: number; unit: string; sale_price: number }>();
+    for (const v of vRows) {
+      unitByVariant.set(v.id, v.unit || 'Pcs');
+      priceByVariant.set(v.id, Number(v.sale_price || 0));
+    }
   }
 
   let subtotal = 0;
@@ -1203,8 +1223,18 @@ sales.put('/:id', requireAnyPerm('edit_delete_records'), async (c) => {
 
   for (const item of body.items) {
     const baseUnit = unitByVariant.get(Number(item.variant_id)) || 'Pcs';
-    const priced = resolveLinePricing(item, baseUnit, gojPerCoil);
-    const discPct = Math.min(100, Math.max(0, Number(item.discount_pct ?? 0)));
+    const masterPrice = priceByVariant.get(Number(item.variant_id)) || 0;
+    const effectiveItem =
+      !canEditPrice && masterPrice > 0
+        ? {
+            ...item,
+            unit_price: masterPrice,
+            sell_price:
+              Math.round((masterPrice / getUnitFactor(item.sell_unit, baseUnit, gojPerCoil)) * 100) / 100,
+          }
+        : item;
+    const priced = resolveLinePricing(effectiveItem, baseUnit, gojPerCoil);
+    const discPct = canDiscount ? Math.min(100, Math.max(0, Number(item.discount_pct ?? 0))) : 0;
     subtotal += priced.gross;
     itemDiscount += priced.discount_amount;
     resolvedLines.push({
@@ -1388,7 +1418,7 @@ sales.put('/:id', requireAnyPerm('edit_delete_records'), async (c) => {
 });
 
 // Safe Cancel / Delete Sale Memo (requires edit_delete_records)
-sales.delete('/:id', requirePerm('edit_delete_records'), async (c) => {
+sales.delete('/:id', requirePerm('tab_sales_memo'), requirePerm('edit_delete_records'), async (c) => {
   const id = Number(c.req.param('id'));
   const user = c.get('user');
   let reason = '';

@@ -8,7 +8,7 @@ import type { AppVariables, Env } from '../types';
 const dashboard = new Hono<{ Bindings: Env; Variables: AppVariables }>();
 dashboard.use('*', authMiddleware);
 
-dashboard.get('/', async (c) => {
+dashboard.get('/', requirePerm('page_dashboard'), async (c) => {
   // Single parallel wave: SQL-aggregated Forward Cash Ledger + single-pass GROUP BY dues (zero DB writes!)
   const nowDt = new Date();
   const today = nowDt.toISOString().slice(0, 10);
@@ -21,6 +21,7 @@ dashboard.get('/', async (c) => {
   const currentMonth = today.slice(0, 7);
   const user = c.get('user');
   const hideCost = !hasPerm(user, 'view_profit');
+  const hideStockCost = !hasPerm(user, 'view_cost') && !hasPerm(user, 'view_profit');
   const hideCash = !hasPerm(user, 'view_cash_balance');
   const hideSuppliers = !hasPerm(user, 'tab_khata_suppliers');
 
@@ -417,7 +418,7 @@ dashboard.get('/', async (c) => {
 
   return c.json({
     total_items: stockStats?.total_items ?? 0,
-    total_stock_value: +Number(stockStats?.total_stock_value ?? 0).toFixed(2),
+    total_stock_value: hideStockCost ? 0 : +Number(stockStats?.total_stock_value ?? 0).toFixed(2),
     low_stock_count: stockStats?.low_stock_count ?? 0,
     customer_due: customerDueTotal,
     supplier_due: hideSuppliers ? 0 : supplierDueTotal,
@@ -519,7 +520,7 @@ dashboard.get('/', async (c) => {
     },
     accounts: activeAccounts
       .filter((a) => isAccountAllowed(user, a.id))
-      .map((a) => (hideCash ? { ...a, balance: 0 } : a)),
+      .map((a) => (hideCash ? { ...a, opening_balance: 0 } : a)),
     cards_by_operator: cardsByOperator,
     chart_days: Array.from(chartDayMap.values()).sort((a, b) => a.date.localeCompare(b.date)),
     today_sold_items: todaySoldItems,
@@ -578,13 +579,16 @@ dashboard.get('/chart', requirePerm('page_dashboard'), async (c) => {
 
 dashboard.get('/daybook', requirePerm('page_cash'), async (c) => {
   try {
+  const user = c.get('user');
+  const hideProfit = !hasPerm(user, 'view_profit');
+  const hideCash = !hasPerm(user, 'view_cash_balance');
   const from = c.req.query('from') || new Date().toISOString().slice(0, 10);
   const to = c.req.query('to') || new Date().toISOString().slice(0, 10);
 
   const liveLedger = await syncAccountBalances(c.env.DB);
   const accounts = liveLedger.accounts
-    .filter((a) => a.is_active)
-    .map((a) => ({ id: a.id, name: a.name, type: a.type, opening_balance: a.balance }));
+    .filter((a) => a.is_active && isAccountAllowed(user, a.id))
+    .map((a) => ({ id: a.id, name: a.name, type: a.type, opening_balance: hideCash ? 0 : a.balance }));
 
   const { results: salesRows } = await c.env.DB.prepare(
     'SELECT id, memo_no, customer_name, date, net_total as final_payable, paid_amount, total_profit FROM sales WHERE date >= ? AND date <= ?'
@@ -819,32 +823,35 @@ dashboard.get('/daybook', requirePerm('page_cash'), async (c) => {
     };
   }
 
+  const safeTotals = hideProfit ? { ...totals, sales_profit: 0, mfs_profit: 0 } : totals;
+  const safeDays = hideProfit ? days.map((d) => ({ ...d, sales_profit: 0, mfs_profit: 0 })) : days;
+
   return c.json({
     from,
     to,
     accounts,
     cards_by_operator: cardsByOperator,
-    opening_balance: +openingBalance.toFixed(2),
-    closing_balance: +closingBalance.toFixed(2),
-    total_cash_in: +totalCashIn.toFixed(2),
-    total_cash_out: +totalCashOut.toFixed(2),
-    net_cash_flow: +netCashFlow.toFixed(2),
-    totals,
-    days,
+    opening_balance: hideCash ? 0 : +openingBalance.toFixed(2),
+    closing_balance: hideCash ? 0 : +closingBalance.toFixed(2),
+    total_cash_in: hideCash ? 0 : +totalCashIn.toFixed(2),
+    total_cash_out: hideCash ? 0 : +totalCashOut.toFixed(2),
+    net_cash_flow: hideCash ? 0 : +netCashFlow.toFixed(2),
+    totals: safeTotals,
+    days: safeDays,
     entries,
   });
   } catch (err) {
-    return c.json({ error: err instanceof Error ? err.message : String(err) }, 500);
+    console.error('[dashboard/daybook]', err);
+    return c.json({ error: 'Failed to load daybook' }, 500);
   }
 });
 
 // Daily Board: Sales vs Purchases (Server-Side Aggregation)
-dashboard.get('/daily-board', async (c) => {
+dashboard.get('/daily-board', requirePerm('page_dashboard'), async (c) => {
   try {
     const user = c.get('user');
     const hideCost = !hasPerm(user, 'view_profit');
-  const hideCash = !hasPerm(user, 'view_cash_balance');
-  const hideSuppliers = !hasPerm(user, 'tab_khata_suppliers');
+    const hidePurchases = !hasPerm(user, 'page_purchases');
     const today = new Date().toISOString().slice(0, 10);
     const d7 = new Date();
     d7.setDate(d7.getDate() - 6);
@@ -945,11 +952,13 @@ dashboard.get('/daily-board', async (c) => {
       }
       getDay(String(r.date)).sold_items.push(entry);
     }
-    for (const r of purRows.filter(matchFilter)) {
-      getDay(String(r.date)).purchased_items.push({
-        ...r,
-        paid_status: Number(r.paid_amount || 0) >= Number(r.final_payable || 0) ? 'Paid' : 'Due',
-      });
+    if (!hidePurchases) {
+      for (const r of purRows.filter(matchFilter)) {
+        getDay(String(r.date)).purchased_items.push({
+          ...r,
+          paid_status: Number(r.paid_amount || 0) >= Number(r.final_payable || 0) ? 'Paid' : 'Due',
+        });
+      }
     }
     for (const r of expRows) {
       const d = getDay(String(r.date));
@@ -962,13 +971,13 @@ dashboard.get('/daily-board', async (c) => {
       .sort((a, b) => b.date.localeCompare(a.date))
       .map((d) => {
         const netSales = +d.sold_items.reduce((s, x) => s + Number(x.amount || 0), 0).toFixed(2);
-        const grossProfit = +d.sold_items.reduce((s, x) => s + Number(x.profit || 0), 0).toFixed(2);
-        const cogs = +(netSales - grossProfit).toFixed(2);
-        const grossMarginPct = netSales > 0 ? +((grossProfit / netSales) * 100).toFixed(1) : 0;
-        const netPurchases = +d.purchased_items.reduce((s, x) => s + Number(x.amount || 0), 0).toFixed(2);
+        const grossProfit = hideCost ? 0 : +d.sold_items.reduce((s, x) => s + Number(x.profit || 0), 0).toFixed(2);
+        const cogs = hideCost ? 0 : +(netSales - grossProfit).toFixed(2);
+        const grossMarginPct = !hideCost && netSales > 0 ? +((grossProfit / netSales) * 100).toFixed(1) : 0;
+        const netPurchases = hidePurchases ? 0 : +d.purchased_items.reduce((s, x) => s + Number(x.amount || 0), 0).toFixed(2);
         const operatingExpenses = +d.expenses.reduce((s, x) => s + Number(x.amount || 0), 0).toFixed(2);
         const otherOutflows = +d.other_outflows.reduce((s, x) => s + Number(x.amount || 0), 0).toFixed(2);
-        const netDayResult = +(grossProfit - operatingExpenses).toFixed(2);
+        const netDayResult = hideCost ? 0 : +(grossProfit - operatingExpenses).toFixed(2);
 
         return {
           ...d,
@@ -1005,7 +1014,8 @@ dashboard.get('/daily-board', async (c) => {
 
     return c.json({ from, to, days, range_summary: rangeSummary });
   } catch (err) {
-    return c.json({ error: err instanceof Error ? err.message : String(err) }, 500);
+    console.error('[dashboard/daily-board]', err);
+    return c.json({ error: 'Failed to load daily board' }, 500);
   }
 });
 

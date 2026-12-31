@@ -61,6 +61,15 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       .finally(() => setLoading(false));
   }, [i18n]);
 
+  useEffect(() => {
+    const onUnauthorized = () => {
+      clearToken();
+      setUser(null);
+    };
+    window.addEventListener('bms:unauthorized', onUnauthorized);
+    return () => window.removeEventListener('bms:unauthorized', onUnauthorized);
+  }, []);
+
   const login = async (username: string, password: string) => {
     const res = await api<{ token: string; user: User }>('/api/auth/login', {
       method: 'POST',

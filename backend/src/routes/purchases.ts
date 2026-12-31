@@ -265,9 +265,6 @@ purchases.post('/', requirePerm('page_purchases'), async (c) => {
   }
   const date = body.date || new Date().toISOString().slice(0, 10);
   const payAccountId = paidAmount > 0 ? Number(body.account_id || 1) : (body.account_id ? Number(body.account_id) : null);
-  if (paidAmount > 0 && !isAccountAllowed(user, payAccountId)) {
-    return c.json({ error: 'Forbidden: you do not have access to the selected payment account' }, 403);
-  }
 
   let resolvedSupplierName = (body.supplier_name ?? '').trim();
   if (body.supplier_id && !resolvedSupplierName) {
@@ -435,7 +432,7 @@ purchases.post('/', requirePerm('page_purchases'), async (c) => {
 });
 
 // Atomic Edit / Replace Purchase Memo (Chronological FIFO Cost Replay + Period Lock)
-purchases.put('/:id', requirePerm('edit_delete_records'), async (c) => {
+purchases.put('/:id', requirePerm('page_purchases'), requirePerm('edit_delete_records'), async (c) => {
   try {
   const id = Number(c.req.param('id'));
   const user = c.get('user');
@@ -495,6 +492,10 @@ purchases.put('/:id', requirePerm('edit_delete_records'), async (c) => {
   const paidCheck = Number(body.paid_amount ?? 0);
   if (!Number.isFinite(paidCheck) || paidCheck < 0) {
     return c.json({ error: 'Paid amount cannot be negative' }, 400);
+  }
+  const preCheckAccId = paidCheck > 0 ? Number(body.account_id || 1) : (body.account_id ? Number(body.account_id) : null);
+  if (preCheckAccId && !isAccountAllowed(user, preCheckAccId)) {
+    return c.json({ error: 'Forbidden: you do not have access to the selected payment account' }, 403);
   }
   const previewNet = body.items.reduce((s, it) => {
     const ov = Number(it.qty) * Number(it.unit_price);
@@ -609,9 +610,6 @@ purchases.put('/:id', requirePerm('edit_delete_records'), async (c) => {
   const dueAmount = Number((finalPayable - paidAmount).toFixed(2));
   const memoNo = (body.memo_no || old.memo_no).trim();
   const payAccountId = paidAmount > 0 ? Number(body.account_id || 1) : (body.account_id ? Number(body.account_id) : null);
-  if (paidAmount > 0 && !isAccountAllowed(user, payAccountId)) {
-    return c.json({ error: 'Forbidden: you do not have access to the selected payment account' }, 403);
-  }
 
   let resolvedSupplierName = (body.supplier_name ?? '').trim();
   if (body.supplier_id && !resolvedSupplierName) {
@@ -657,8 +655,8 @@ purchases.put('/:id', requirePerm('edit_delete_records'), async (c) => {
       )
       .run();
 
-    // When editing a purchase memo, NEVER silently overwrite the product's current master sale_price unless explicitly edited!
-    if (line.selling_price > 0 && line.update_sale_price) {
+    // When editing a purchase memo, NEVER silently overwrite the product's current master sale_price unless explicitly edited & permitted!
+    if (line.selling_price > 0 && line.update_sale_price && hasPerm(user, 'edit_price_margin')) {
       await c.env.DB.prepare('UPDATE variants SET sale_price = ? WHERE id = ?')
         .bind(line.selling_price, line.variant_id)
         .run();
@@ -742,12 +740,13 @@ purchases.put('/:id', requirePerm('edit_delete_records'), async (c) => {
     party_recalc: partyRecalc,
   });
   } catch (err) {
-    return c.json({ error: err instanceof Error ? err.message : String(err) }, 500);
+    console.error('Purchase edit error:', err);
+    return c.json({ error: 'Failed to update purchase memo' }, 500);
   }
 });
 
-// Admin-only Safe Cancel / Delete Purchase Memo (blocks if items were already sold or linked Khata payments exist!)
-purchases.delete('/:id', requirePerm('edit_delete_records'), async (c) => {
+// Safe Cancel / Delete Purchase Memo (blocks if items were already sold or linked Khata payments exist!)
+purchases.delete('/:id', requirePerm('page_purchases'), requirePerm('edit_delete_records'), async (c) => {
   const id = Number(c.req.param('id'));
   const user = c.get('user');
   let reason = '';

@@ -150,6 +150,34 @@ app.delete('/internal/sync/:token', async (c) => {
   return c.json({ ok: true, deleted: true });
 });
 
+const FORBIDDEN_PUBLIC_KEYS = new Set([
+  'total_profit',
+  'line_profit',
+  'profit',
+  'profit_amount',
+  'cost_wac',
+  'cost_snapshot',
+  'last_purchase_cost',
+  'password_hash',
+  'jwt_secret',
+  'permissions',
+]);
+
+function stripForbiddenKeys<T>(val: T): T {
+  if (Array.isArray(val)) {
+    return val.map((item) => stripForbiddenKeys(item)) as unknown as T;
+  }
+  if (val && typeof val === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+      if (FORBIDDEN_PUBLIC_KEYS.has(k.toLowerCase())) continue;
+      out[k] = stripForbiddenKeys(v);
+    }
+    return out as T;
+  }
+  return val;
+}
+
 // Universal Authenticated Push / Delete Endpoints (Supplier, Sale Memo, Purchase Memo, Capital Source, Fund Holder)
 app.put('/internal/sync-doc/:kind/:token', async (c) => {
   const secret = c.req.header('X-Portal-Sync-Secret') || '';
@@ -175,8 +203,10 @@ app.put('/internal/sync-doc/:kind/:token', async (c) => {
     return c.json({ error: 'Malformed snapshot payload' }, 400);
   }
 
-  await c.env.KHATA_SNAPSHOTS.put(`${prefix}:${token}`, JSON.stringify(body));
-  return c.json({ ok: true, synced_at: body.synced_at || new Date().toISOString() });
+  // Defense-in-depth: recursively strip any sensitive internal keys before writing to public KV
+  const cleanBody = stripForbiddenKeys(body);
+  await c.env.KHATA_SNAPSHOTS.put(`${prefix}:${token}`, JSON.stringify(cleanBody));
+  return c.json({ ok: true, synced_at: cleanBody.synced_at || new Date().toISOString() });
 });
 
 app.delete('/internal/sync-doc/:kind/:token', async (c) => {

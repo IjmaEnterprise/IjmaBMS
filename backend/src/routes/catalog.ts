@@ -667,8 +667,10 @@ catalog.post('/variants/:id/adjust', requirePerm('edit_delete_records'), async (
   );
 });
 
-// Shop-Wide Manual Stock Adjustment History (Admin-only)
+// Shop-Wide Manual Stock Adjustment History
 catalog.get('/adjustments', requirePerm('page_products'), async (c) => {
+  const user = c.get('user');
+  const hideCost = !hasPerm(user, 'view_cost');
   const gojPerCoil = await getGojPerCoil(c.env.DB);
   const { results } = await c.env.DB.prepare(
     `SELECT sm.id, sm.variant_id, sm.date, sm.qty_delta, sm.unit_cost, sm.note,
@@ -702,8 +704,8 @@ catalog.get('/adjustments', requirePerm('page_products'), async (c) => {
     return {
       ...r,
       qty_delta: qtyDelta,
-      unit_cost: unitCost,
-      value_impact: valueImpact,
+      unit_cost: hideCost ? 0 : unitCost,
+      value_impact: hideCost ? 0 : valueImpact,
     };
   });
 
@@ -964,10 +966,11 @@ catalog.post('/import', requirePerm('page_products'), async (c) => {
 });
 
 // 360° Product Stock, Purchase & Sales History (enriched with Supplier, Customer, Memo #, Discount %, Running Stock)
-catalog.get('/variants/:id/history', async (c) => {
+catalog.get('/variants/:id/history', requireAnyPerm('page_products', 'page_sales', 'page_purchases'), async (c) => {
   const id = Number(c.req.param('id'));
   const user = c.get('user');
   const hideCost = !hasPerm(user, 'view_cost');
+  const hideProfit = !hasPerm(user, 'view_profit');
   const gojPerCoil = await getGojPerCoil(c.env.DB);
   const vRow = await c.env.DB.prepare("SELECT COALESCE(unit, 'Pcs') as unit, stock_qty FROM variants WHERE id = ?")
     .bind(id)
@@ -1063,6 +1066,7 @@ catalog.get('/variants/:id/history', async (c) => {
         : '';
     return {
       ...m,
+      unit_cost: hideCost ? undefined : m.unit_cost,
       memo_no: memoNo,
       party_name: party,
       running_balance: running,
@@ -1090,7 +1094,7 @@ catalog.get('/variants/:id/history', async (c) => {
       display_unit: disp.display_unit,
       display_price: disp.display_price,
       line_total: Number(s.line_total || 0),
-      line_profit: hideCost ? undefined : Number(s.line_profit || 0),
+      line_profit: hideProfit ? undefined : Number(s.line_profit || 0),
     };
   });
 

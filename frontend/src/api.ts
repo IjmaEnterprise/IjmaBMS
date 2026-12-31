@@ -82,6 +82,12 @@ export async function api<T = unknown>(
   const data = await res.json().catch(() => ({}));
 
   if (!res.ok) {
+    if (res.status === 401 && !path.startsWith('/api/auth/login')) {
+      clearToken();
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new Event('bms:unauthorized'));
+      }
+    }
     throw new ApiError((data as { error?: string }).error || `Request failed (${res.status})`, {
       status: res.status,
       isNetworkError: false,

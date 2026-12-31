@@ -12,7 +12,7 @@ import { logAudit } from '../lib/audit';
 import { triggerCustomerShareAutoSync } from '../lib/customerShare';
 
 const returns = new Hono<{ Bindings: Env; Variables: AppVariables }>();
-returns.use('*', authMiddleware);
+returns.use('*', authMiddleware, requirePerm('page_returns'));
 
 let returnsColsEnsured = false;
 async function ensureReturnsHardeningCols(db: D1Database) {

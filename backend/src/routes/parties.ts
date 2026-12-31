@@ -50,7 +50,8 @@ async function ensurePartyPaymentIdemCol(db: D1Database) {
 }
 
 // Dynamic chronological Previous Due lookup for Sales & Purchase forms (New & Edit)
-parties.get('/previous-due', async (c) => {
+parties.get('/previous-due', requireAnyPerm('page_sales', 'page_purchases', 'tab_khata_customers', 'tab_khata_suppliers'), async (c) => {
+  const user = c.get('user');
   const type = c.req.query('type');
   const partyId = Number(c.req.query('party_id') || 0);
   const date = (c.req.query('date') || new Date().toISOString().slice(0, 10)).slice(0, 10);
@@ -59,6 +60,12 @@ parties.get('/previous-due', async (c) => {
 
   if (type !== 'customer' && type !== 'supplier') {
     return c.json({ error: 'type must be customer or supplier' }, 400);
+  }
+  if (type === 'supplier' && !hasPerm(user, 'page_purchases') && !hasPerm(user, 'tab_khata_suppliers') && !hasPerm(user, 'tab_capital_sources')) {
+    return c.json({ error: 'Forbidden' }, 403);
+  }
+  if (type === 'customer' && !hasPerm(user, 'page_sales') && !hasPerm(user, 'tab_khata_customers') && !hasPerm(user, 'page_returns')) {
+    return c.json({ error: 'Forbidden' }, 403);
   }
   if (!partyId) {
     return c.json({ previous_due: 0, current_due: 0, date });
@@ -74,7 +81,7 @@ parties.get('/previous-due', async (c) => {
 });
 
 // --- Customers (Retailers) ---
-parties.get('/customers', async (c) => {
+parties.get('/customers', requireAnyPerm('tab_khata_customers', 'page_sales', 'page_returns'), async (c) => {
   const { results } = await c.env.DB.prepare(
     `SELECT c.*,
        ROUND(
@@ -366,6 +373,9 @@ parties.get('/:type/:id/payments', async (c) => {
     return c.json({ error: 'Invalid party type' }, 400);
   }
   if (type === 'supplier' && !hasPerm(user, 'tab_khata_suppliers') && !hasPerm(user, 'page_purchases') && !hasPerm(user, 'tab_capital_sources')) {
+    return c.json({ error: 'Forbidden' }, 403);
+  }
+  if (type === 'customer' && !hasPerm(user, 'tab_khata_customers') && !hasPerm(user, 'page_sales') && !hasPerm(user, 'page_returns')) {
     return c.json({ error: 'Forbidden' }, 403);
   }
   const memoType = type === 'supplier' ? 'purchase' : 'sale';

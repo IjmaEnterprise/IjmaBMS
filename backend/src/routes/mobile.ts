@@ -1,10 +1,12 @@
 import { Hono } from 'hono';
 import type { AppVariables, Env } from '../types';
 import { authMiddleware, requirePerm } from '../middleware/auth';
+import { hasPerm, isAccountAllowed } from '../lib/permissions';
+import { assertPeriodOpen } from '../lib/journal';
 import { syncAccountBalances } from '../lib/cashflow';
 
 const mobile = new Hono<{ Bindings: Env; Variables: AppVariables }>();
-mobile.use('*', authMiddleware);
+mobile.use('*', authMiddleware, requirePerm('page_mobile'));
 
 const round2 = (n: number) => +Number(n || 0).toFixed(2);
 const round6 = (n: number) => +Number(n || 0).toFixed(6);
@@ -30,11 +32,21 @@ async function ensureAccountWalletColumns(db: D1Database) {
 
 mobile.get('/', async (c) => {
   await ensureAccountWalletColumns(c.env.DB);
+  const user = c.get('user');
+  const hideProfit = !hasPerm(user, 'view_profit');
+  const hideCash = !hasPerm(user, 'view_cash_balance');
   const { date, from, to, account_id, sub_type, status } = c.req.query();
   const today = date || new Date().toISOString().slice(0, 10);
 
   await syncAccountBalances(c.env.DB);
-  const { results: accounts } = await c.env.DB.prepare('SELECT * FROM accounts ORDER BY id ASC').all();
+  const { results: rawAccounts } = await c.env.DB.prepare('SELECT * FROM accounts ORDER BY id ASC').all<{
+    id: number;
+    opening_balance: number;
+    [k: string]: unknown;
+  }>();
+  const accounts = rawAccounts
+    .filter((a) => isAccountAllowed(user, a.id))
+    .map((a) => (hideCash ? { ...a, opening_balance: 0 } : a));
 
   const where: string[] = [];
   const params: unknown[] = [];
@@ -92,8 +104,14 @@ mobile.get('/', async (c) => {
 
   return c.json({
     accounts,
-    transactions: txs,
-    summary: { ...summary, total_due: round2(dueRow?.total_due || 0) },
+    transactions: hideProfit
+      ? (txs as Record<string, unknown>[]).map((t) => ({ ...t, profit_amount: undefined }))
+      : txs,
+    summary: {
+      ...summary,
+      profit: hideProfit ? 0 : summary.profit,
+      total_due: round2(dueRow?.total_due || 0),
+    },
     reconciliations,
   });
 });
@@ -114,10 +132,18 @@ mobile.post('/load', async (c) => {
 
   const accountId = Number(body.account_id);
   const sourceId = Number(body.source_account_id || 1);
+  if (!isAccountAllowed(user, accountId) || !isAccountAllowed(user, sourceId)) {
+    return c.json({ error: 'Forbidden: you do not have access to one of the selected accounts' }, 403);
+  }
   const cashPaid = round2(body.cash_paid);
   const feeAmount = round2(body.fee_amount || 0);
   const receivedAmount = round2(body.received_amount);
-  const date = body.date || new Date().toISOString().slice(0, 10);
+  const date = (body.date || new Date().toISOString().slice(0, 10)).slice(0, 10);
+  try {
+    await assertPeriodOpen(c.env.DB, date);
+  } catch (err) {
+    return c.json({ error: err instanceof Error ? err.message : 'Accounting period is locked' }, 400);
+  }
 
   if (!accountId || cashPaid <= 0 || receivedAmount <= 0) {
     return c.json({ error: 'Wallet, cash paid, and received amount > 0 are required' }, 400);
@@ -205,10 +231,18 @@ mobile.post('/tx', async (c) => {
   const subType = body.sub_type || 'recharge';
   const accountId = Number(body.account_id);
   const cashAccountId = Number(body.source_account_id || 1);
+  if (!isAccountAllowed(user, accountId) || !isAccountAllowed(user, cashAccountId)) {
+    return c.json({ error: 'Forbidden: you do not have access to one of the selected accounts' }, 403);
+  }
   const amount = round2(body.amount);
   const feeAmount = round2(body.fee_amount || 0);
   const simComm = round2(body.sim_commission || 0);
-  const date = body.date || new Date().toISOString().slice(0, 10);
+  const date = (body.date || new Date().toISOString().slice(0, 10)).slice(0, 10);
+  try {
+    await assertPeriodOpen(c.env.DB, date);
+  } catch (err) {
+    return c.json({ error: err instanceof Error ? err.message : 'Accounting period is locked' }, 400);
+  }
 
   if (!accountId || amount <= 0) {
     return c.json({ error: 'Wallet and amount > 0 are required' }, 400);
@@ -293,7 +327,7 @@ mobile.post('/tx', async (c) => {
 });
 
 // Edit/Update a completed transaction (reverts old balance impact, applies new)
-mobile.put('/tx/:id', async (c) => {
+mobile.put('/tx/:id', requirePerm('edit_delete_records'), async (c) => {
   const id = Number(c.req.param('id'));
   const old = await c.env.DB.prepare('SELECT * FROM mobile_transactions WHERE id = ?')
     .bind(id)
@@ -502,10 +536,14 @@ mobile.post('/tx/:id/restore', requirePerm('edit_delete_records'), async (c) => 
 
 // Collect partial or full due on a transaction
 mobile.post('/tx/:id/collect-due', async (c) => {
+  const user = c.get('user');
   const body = await c.req.json<{ amount: number; account_id?: number }>();
   const id = Number(c.req.param('id'));
   const collectAmt = round2(body.amount);
   const cashAccountId = Number(body.account_id || 1);
+  if (!isAccountAllowed(user, cashAccountId)) {
+    return c.json({ error: 'Forbidden: you do not have access to the selected payment account' }, 403);
+  }
 
   const tx = await c.env.DB.prepare('SELECT id, due_amount, paid_amount FROM mobile_transactions WHERE id = ?')
     .bind(id)
@@ -544,10 +582,18 @@ mobile.post('/transfer', async (c) => {
 
   const fromId = Number(body.from_account_id);
   const toId = Number(body.to_account_id);
+  if (!isAccountAllowed(user, fromId) || !isAccountAllowed(user, toId)) {
+    return c.json({ error: 'Forbidden: you do not have access to one of the selected accounts' }, 403);
+  }
   const amount = round2(body.amount);
   const feeAmount = round2(body.fee_amount || 0);
   const simComm = round2(body.sim_commission || 0);
-  const date = body.date || new Date().toISOString().slice(0, 10);
+  const date = (body.date || new Date().toISOString().slice(0, 10)).slice(0, 10);
+  try {
+    await assertPeriodOpen(c.env.DB, date);
+  } catch (err) {
+    return c.json({ error: err instanceof Error ? err.message : 'Accounting period is locked' }, 400);
+  }
 
   if (!fromId || !toId || fromId === toId || amount <= 0) {
     return c.json({ error: 'Valid source, destination, and amount > 0 required' }, 400);
@@ -609,6 +655,14 @@ mobile.post('/reconcile', requirePerm('page_mobile'), async (c) => {
 
   if (!accountId || !reason) {
     return c.json({ error: 'Account and reason are required' }, 400);
+  }
+  if (!isAccountAllowed(user, accountId)) {
+    return c.json({ error: 'Forbidden: you do not have access to the selected account' }, 403);
+  }
+  try {
+    await assertPeriodOpen(c.env.DB, date.slice(0, 10));
+  } catch (err) {
+    return c.json({ error: err instanceof Error ? err.message : 'Accounting period is locked' }, 400);
   }
 
   const acc = await c.env.DB.prepare('SELECT id, name, opening_balance FROM accounts WHERE id = ?')
@@ -675,6 +729,9 @@ async function recalculateCardStockAndAvg(db: D1Database, cardId: number): Promi
 }
 
 mobile.get('/cards', async (c) => {
+  const user = c.get('user');
+  const hideProfit = !hasPerm(user, 'view_profit');
+  const hideCost = !hasPerm(user, 'view_cost');
   const [{ results: rawCards }, { results: txs }] = await Promise.all([
     c.env.DB.prepare(
       `SELECT rc.*,
@@ -703,11 +760,17 @@ mobile.get('/cards', async (c) => {
     const soldQty = Number(rc.sold_qty || 0);
     return {
       ...rc,
+      avg_cost: hideCost ? 0 : rc.avg_cost,
+      total_bought_cost: hideCost ? 0 : rc.total_bought_cost,
       missing_buy_record: buyCnt === 0 && (stockQty > 0 || soldQty > 0),
     };
   });
 
-  return c.json({ cards, transactions: txs });
+  const safeTxs = hideProfit
+    ? (txs as Record<string, unknown>[]).map((t) => ({ ...t, profit_amount: 0 }))
+    : txs;
+
+  return c.json({ cards, transactions: safeTxs });
 });
 
 mobile.post('/cards', async (c) => {
@@ -726,6 +789,9 @@ mobile.post('/cards', async (c) => {
   const qty = Math.max(0, Math.floor(Number(b.qty || 0)));
   const totalPaid = round2(Math.max(0, Number(b.total_paid || 0)));
   const accountId = Number(b.account_id || 1);
+  if (qty > 0 && !isAccountAllowed(user, accountId)) {
+    return c.json({ error: 'Forbidden: you do not have access to the selected payment account' }, 403);
+  }
   const avgCost = qty > 0 && totalPaid > 0 ? round2(totalPaid / qty) : 0;
 
   const res = await c.env.DB.prepare(
@@ -768,7 +834,15 @@ mobile.put('/cards/:id', async (c) => {
   if (!old) return c.json({ error: 'Card not found' }, 404);
 
   const accountId = Number(b.account_id || 1);
+  if (!isAccountAllowed(user, accountId)) {
+    return c.json({ error: 'Forbidden: you do not have access to the selected payment account' }, 403);
+  }
   const buyDate = (b.date || new Date().toISOString().slice(0, 10)).slice(0, 10);
+  try {
+    await assertPeriodOpen(c.env.DB, buyDate);
+  } catch (err) {
+    return c.json({ error: err instanceof Error ? err.message : 'Accounting period is locked' }, 400);
+  }
 
   // Always update card variant metadata
   await c.env.DB.prepare(
@@ -849,6 +923,14 @@ mobile.post('/cards/tx', async (c) => {
   const accountId = Number(b.account_id || 1);
   const date = (b.date || new Date().toISOString().slice(0, 10)).slice(0, 10);
   if (!cardId || qty <= 0) return c.json({ error: 'Card and qty > 0 required' }, 400);
+  if (!isAccountAllowed(user, accountId)) {
+    return c.json({ error: 'Forbidden: you do not have access to the selected payment account' }, 403);
+  }
+  try {
+    await assertPeriodOpen(c.env.DB, date);
+  } catch (err) {
+    return c.json({ error: err instanceof Error ? err.message : 'Accounting period is locked' }, 400);
+  }
 
   const card = await c.env.DB.prepare('SELECT * FROM recharge_cards WHERE id = ?')
     .bind(cardId)
@@ -895,11 +977,11 @@ mobile.post('/cards/tx', async (c) => {
     } else {
       await recalculateCardStockAndAvg(c.env.DB, cardId);
     }
-    return c.json({ id: res.meta.last_row_id, profit_amount: profitAmt }, 201);
+    return c.json({ id: res.meta.last_row_id, profit_amount: hasPerm(user, 'view_profit') ? profitAmt : 0 }, 201);
   }
 });
 
-mobile.put('/cards/tx/:id', async (c) => {
+mobile.put('/cards/tx/:id', requirePerm('edit_delete_records'), async (c) => {
   const id = Number(c.req.param('id'));
   const old = await c.env.DB.prepare('SELECT * FROM card_transactions WHERE id = ?')
     .bind(id)
@@ -919,7 +1001,17 @@ mobile.put('/cards/tx/:id', async (c) => {
   const qty = Math.floor(Number(b.qty || 0));
   if (qty <= 0) return c.json({ error: 'Qty > 0 required' }, 400);
 
+  const user = c.get('user');
   const accountId = Number(b.account_id || old.account_id || 1);
+  if (!isAccountAllowed(user, accountId)) {
+    return c.json({ error: 'Forbidden: you do not have access to the selected payment account' }, 403);
+  }
+  const editDate = (b.date || new Date().toISOString().slice(0, 10)).slice(0, 10);
+  try {
+    await assertPeriodOpen(c.env.DB, editDate);
+  } catch (err) {
+    return c.json({ error: err instanceof Error ? err.message : 'Accounting period is locked' }, 400);
+  }
   const totalAmt = round2(Math.max(0, Number(b.total_amount || 0)));
   const unitPrice = round2(b.unit_price || (qty > 0 ? totalAmt / qty : 0));
   const paidAmt = b.paid_amount !== undefined ? round2(Math.max(0, b.paid_amount)) : totalAmt;
@@ -950,7 +1042,7 @@ mobile.put('/cards/tx/:id', async (c) => {
   return c.json({ ok: true });
 });
 
-mobile.delete('/cards/tx/:id', async (c) => {
+mobile.delete('/cards/tx/:id', requirePerm('edit_delete_records'), async (c) => {
   const id = Number(c.req.param('id'));
   const old = await c.env.DB.prepare('SELECT card_id, tx_type, qty FROM card_transactions WHERE id = ?')
     .bind(id)
@@ -986,7 +1078,9 @@ mobile.post('/wallets', requirePerm('tab_settings_accounts'), async (c) => {
   const name = (body.name || '').trim();
   if (!name) return c.json({ error: 'Wallet name is required' }, 400);
   const group = body.wallet_group === 'sim' ? 'sim' : 'mfs';
-  const imageData = typeof body.image_data === 'string' && body.image_data.length <= 200_000 ? body.image_data : '';
+  const rawImg = typeof body.image_data === 'string' ? body.image_data.trim() : '';
+  const imageData =
+    rawImg.length <= 200_000 && /^data:image\/(png|jpeg|jpg|webp|gif);base64,/i.test(rawImg) ? rawImg : '';
 
   const res = await c.env.DB.prepare(
     `INSERT INTO accounts (name, type, opening_balance, is_active, wallet_group, image_data)

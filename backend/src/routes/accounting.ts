@@ -1,6 +1,6 @@
 import { Hono } from 'hono';
 import { authMiddleware, requireAnyPerm, requirePerm } from '../middleware/auth';
-import { hasPerm } from '../lib/permissions';
+import { hasPerm, isAccountAllowed } from '../lib/permissions';
 import { postJournalEntry, reverseJournalEntry, toPaisa } from '../lib/journal';
 import { getGojPerCoil, parseReturnUnitTag, toDisplaySaleItem } from '../lib/units';
 import { computeForwardCashLedger } from '../lib/cashflow';
@@ -137,7 +137,7 @@ accounting.get('/audit-logs', requireAnyPerm('tab_settings_controls', 'page_repo
   return c.json({ logs: results });
 });
 
-accounting.get('/opening-audit', async (c) => {
+accounting.get('/opening-audit', requirePerm('tab_reports_opening'), async (c) => {
   const { results: stockItems } = await c.env.DB.prepare(
     `SELECT v.id, p.name_en as product_name, v.name_en as variant_name, COALESCE(v.unit, 'Pcs') as unit, v.stock_qty as qty,
             COALESCE(NULLIF(v.cost_wac, 0), v.last_purchase_cost, 0) as unit_cost,
@@ -250,7 +250,7 @@ accounting.post('/opening-lock', requirePerm('tab_settings_controls'), async (c)
 });
 
 // Daily Cash & Credit Book (2-Page Notebook Spread + Whole Week / Date Range Register)
-accounting.get('/cash-book', async (c) => {
+accounting.get('/cash-book', requireAnyPerm('page_cash', 'tab_reports_monthly'), async (c) => {
   try {
     const today = new Date().toISOString().slice(0, 10);
     const defaultFromDate = new Date();
@@ -277,12 +277,15 @@ accounting.get('/cash-book', async (c) => {
     });
     return c.json(data);
   } catch (err) {
-    return c.json({ error: err instanceof Error ? err.message : String(err) }, 500);
+    console.error('Cash book error:', err);
+    return c.json({ error: 'Failed to load cash book' }, 500);
   }
 });
 
 // Forward Cash Summary & Historical Date Opening/Closing Checker
-accounting.get('/cash-summary', async (c) => {
+accounting.get('/cash-summary', requireAnyPerm('page_cash', 'tab_capital_balance', 'tab_reports_monthly'), async (c) => {
+  const user = c.get('user');
+  const hideCash = !hasPerm(user, 'view_cash_balance');
   const today = new Date().toISOString().slice(0, 10);
   const date = c.req.query('date') || today;
   const [openingLedger, closingLedger] = await Promise.all([
@@ -291,7 +294,7 @@ accounting.get('/cash-summary', async (c) => {
   ]);
 
   const accounts = closingLedger.accounts
-    .filter((a) => a.is_active)
+    .filter((a) => a.is_active && isAccountAllowed(user, a.id))
     .map((a) => {
       const openBal = openingLedger.balances[a.id] ?? 0;
       const closeBal = a.balance;
@@ -299,29 +302,29 @@ accounting.get('/cash-summary', async (c) => {
         id: a.id,
         name: a.name,
         type: a.type,
-        opening_balance: openBal,
-        day_change: +(closeBal - openBal).toFixed(2),
-        closing_balance: closeBal,
+        opening_balance: hideCash ? 0 : openBal,
+        day_change: hideCash ? 0 : +(closeBal - openBal).toFixed(2),
+        closing_balance: hideCash ? 0 : closeBal,
       };
     });
 
   return c.json({
     date,
-    opening_cash: openingLedger.cash_and_bank_total,
-    closing_cash: closingLedger.cash_and_bank_total,
-    day_net_cash: +(closingLedger.cash_and_bank_total - openingLedger.cash_and_bank_total).toFixed(2),
-    opening_mfs: openingLedger.mfs_total,
-    closing_mfs: closingLedger.mfs_total,
-    opening_total_liquid: openingLedger.all_liquid_total,
-    closing_total_liquid: closingLedger.all_liquid_total,
+    opening_cash: hideCash ? 0 : openingLedger.cash_and_bank_total,
+    closing_cash: hideCash ? 0 : closingLedger.cash_and_bank_total,
+    day_net_cash: hideCash ? 0 : +(closingLedger.cash_and_bank_total - openingLedger.cash_and_bank_total).toFixed(2),
+    opening_mfs: hideCash ? 0 : openingLedger.mfs_total,
+    closing_mfs: hideCash ? 0 : closingLedger.mfs_total,
+    opening_total_liquid: hideCash ? 0 : openingLedger.all_liquid_total,
+    closing_total_liquid: hideCash ? 0 : closingLedger.all_liquid_total,
     accounts,
-    opening_breakdown: openingLedger.cash_breakdown,
-    closing_breakdown: closingLedger.cash_breakdown,
+    opening_breakdown: hideCash ? null : openingLedger.cash_breakdown,
+    closing_breakdown: hideCash ? null : closingLedger.cash_breakdown,
   });
 });
 
 // T-Account Cash & Wallet Book (Dr. Left = Receipts, Cr. Right = Payments)
-accounting.get('/t-ledger', async (c) => {
+accounting.get('/t-ledger', requirePerm('page_cash'), async (c) => {
   try {
   const today = new Date().toISOString().slice(0, 10);
   const from = c.req.query('from') || today.slice(0, 8) + '01';
@@ -443,12 +446,15 @@ accounting.get('/t-ledger', async (c) => {
 
   return c.json({ from, to, opening_balance: openingBal, dr, cr, total_dr: totalDr, total_cr: totalCr, closing_balance: closingBal, is_balanced: Math.abs(totalDr - totalCr) < 0.01 });
   } catch (err) {
-    return c.json({ error: err instanceof Error ? err.message : String(err) }, 500);
+    console.error('T-ledger error:', err);
+    return c.json({ error: 'Failed to load T-ledger' }, 500);
   }
 });
 
 // Financial Statements: P&L (COGS = Actual Cost of Goods Sold) & Balance Sheet Summary
-accounting.get('/statements', async (c) => {
+accounting.get('/statements', requireAnyPerm('page_cash', 'page_reports'), async (c) => {
+  const user = c.get('user');
+  const hideProfit = !hasPerm(user, 'view_profit');
   const today = new Date().toISOString().slice(0, 10);
   const from = c.req.query('from') || today.slice(0, 4) + '-01-01';
   const to = c.req.query('to') || today;
@@ -482,18 +488,20 @@ accounting.get('/statements', async (c) => {
     to,
     pnl: {
       net_sales: netSales,
-      cogs,
-      sales_gross_profit: salesGrossProfit,
-      mfs_card_profit: otherIncome,
-      total_gross_profit: totalGrossProfit,
+      cogs: hideProfit ? 0 : cogs,
+      sales_gross_profit: hideProfit ? 0 : salesGrossProfit,
+      mfs_card_profit: hideProfit ? 0 : otherIncome,
+      total_gross_profit: hideProfit ? 0 : totalGrossProfit,
       operating_expenses: operatingExpenses,
-      net_profit: netProfit,
+      net_profit: hideProfit ? 0 : netProfit,
     },
   });
 });
 
 // Monthly & Yearly Performance
-accounting.get('/performance', async (c) => {
+accounting.get('/performance', requirePerm('tab_reports_growth'), async (c) => {
+  const user = c.get('user');
+  const hideProfit = !hasPerm(user, 'view_profit');
   const mode = c.req.query('mode') === 'yearly' ? 'yearly' : 'monthly';
   const year = c.req.query('year') || new Date().toISOString().slice(0, 4);
   const groupExpr = mode === 'yearly' ? "substr(date, 1, 4)" : "substr(date, 1, 7)";
@@ -522,14 +530,26 @@ accounting.get('/performance', async (c) => {
     const netMargin = netSales > 0 ? +((netProfit / netSales) * 100).toFixed(1) : 0;
     const prevSales = idx > 0 ? Number(salesRows[idx - 1].net_sales || 0) : 0;
     const growthPct = prevSales > 0 ? +(((netSales - prevSales) / prevSales) * 100).toFixed(1) : null;
-    return { period: r.period, net_sales: netSales, cogs, gross_profit: grossProfit, gross_margin: grossMargin, expenses, net_profit: netProfit, net_margin: netMargin, growth_pct: growthPct };
+    return {
+      period: r.period,
+      net_sales: netSales,
+      cogs: hideProfit ? 0 : cogs,
+      gross_profit: hideProfit ? 0 : grossProfit,
+      gross_margin: hideProfit ? 0 : grossMargin,
+      expenses,
+      net_profit: hideProfit ? 0 : netProfit,
+      net_margin: hideProfit ? 0 : netMargin,
+      growth_pct: growthPct,
+    };
   });
 
   return c.json({ mode, year, rows });
 });
 
 // Sales Analytics: Executive Summary, Top Categories, Top Companies, Top Customers & Best-Selling Products
-accounting.get('/analytics', async (c) => {
+accounting.get('/analytics', requireAnyPerm('tab_reports_analytics', 'tab_reports_ledger'), async (c) => {
+  const user = c.get('user');
+  const hideProfit = !hasPerm(user, 'view_profit');
   const today = new Date().toISOString().slice(0, 10);
   const from = c.req.query('from') || today.slice(0, 4) + '-01-01';
   const to = c.req.query('to') || today;
@@ -611,27 +631,33 @@ accounting.get('/analytics', async (c) => {
   const totalProfit = Number(sumRow?.total_profit || 0);
   const memoCount = Number(sumRow?.memo_count || 0);
 
+  const stripProfit = <T extends Record<string, unknown>>(rows: T[]) =>
+    hideProfit ? rows.map((r) => ({ ...r, profit: 0 })) : rows;
+
   return c.json({
     from,
     to,
     goj_per_coil: gojPerCoil,
     summary: {
       total_sales: totalSales,
-      total_profit: totalProfit,
-      margin_pct: totalSales > 0.005 ? +((totalProfit / totalSales) * 100).toFixed(1) : 0,
+      total_profit: hideProfit ? 0 : totalProfit,
+      margin_pct: hideProfit ? 0 : totalSales > 0.005 ? +((totalProfit / totalSales) * 100).toFixed(1) : 0,
       memo_count: memoCount,
       avg_bill: memoCount > 0 ? +(totalSales / memoCount).toFixed(2) : 0,
       unique_customers: Number(sumRow?.unique_customers || 0),
     },
-    top_categories: catRes.results,
-    top_brands: brandRes.results,
-    top_customers: custRes.results,
-    top_products: prodRes.results,
+    top_categories: stripProfit(catRes.results as Record<string, unknown>[]),
+    top_brands: stripProfit(brandRes.results as Record<string, unknown>[]),
+    top_customers: stripProfit(custRes.results as Record<string, unknown>[]),
+    top_products: stripProfit(prodRes.results as Record<string, unknown>[]),
   });
 });
 
 // Product Ledger (Complete Kardex): Opening, Purchases, Sales, Returns & Manual Adjustments with exact chronological Running Balance
-accounting.get('/product-ledger/:variantId', async (c) => {
+accounting.get('/product-ledger/:variantId', requirePerm('tab_reports_ledger'), async (c) => {
+  const user = c.get('user');
+  const hideProfit = !hasPerm(user, 'view_profit');
+  const hideCost = !hasPerm(user, 'view_cost');
   const variantId = Number(c.req.param('variantId'));
   const gojPerCoil = await getGojPerCoil(c.env.DB);
 
@@ -869,7 +895,13 @@ accounting.get('/product-ledger/:variantId', async (c) => {
   const costWac = Number(variantRow?.cost_wac ?? 0);
 
   return c.json({
-    items: withBalance.reverse(),
+    items: withBalance
+      .reverse()
+      .map((it) => ({
+        ...it,
+        unit_cost: hideCost && (it.kind === 'purchase' || it.kind === 'opening' || it.kind === 'adjust') ? 0 : it.unit_cost,
+        profit: hideProfit ? null : it.profit,
+      })),
     base_unit: baseUnit,
     goj_per_coil: gojPerCoil,
     product: variantRow
@@ -881,21 +913,23 @@ accounting.get('/product-ledger/:variantId', async (c) => {
           unit: baseUnit,
           stock_qty: stockQty,
           reorder_qty: Number(variantRow.reorder_qty ?? 5),
-          cost_wac: +costWac.toFixed(2),
+          cost_wac: hideCost ? 0 : +costWac.toFixed(2),
           sell_price: +Number(variantRow.sell_price ?? 0).toFixed(2),
-          stock_value: +(Math.max(0, stockQty) * costWac).toFixed(2),
+          stock_value: hideCost ? 0 : +(Math.max(0, stockQty) * costWac).toFixed(2),
           total_in_qty: +totalInBase.toFixed(4),
           total_out_qty: +totalOutBase.toFixed(4),
-          total_purchased_val: +totalPurchasedVal.toFixed(2),
+          total_purchased_val: hideCost ? 0 : +totalPurchasedVal.toFixed(2),
           total_sales_val: +totalSalesVal.toFixed(2),
-          total_profit: +totalProfit.toFixed(2),
+          total_profit: hideProfit ? 0 : +totalProfit.toFixed(2),
         }
       : null,
   });
 });
 
 // Corporate Monthly / Period Financial Statement (5 Reconciled Accounting Schedules: IAS 1 + IAS 7 + Position)
-accounting.get('/monthly-statement', async (c) => {
+accounting.get('/monthly-statement', requirePerm('tab_reports_monthly'), async (c) => {
+  const user = c.get('user');
+  const hideProfit = !hasPerm(user, 'view_profit');
   const today = new Date().toISOString().slice(0, 10);
   const from = (c.req.query('from') || `${today.slice(0, 7)}-01`).slice(0, 10);
   const to = (c.req.query('to') || today).slice(0, 10);
@@ -1241,14 +1275,14 @@ accounting.get('/monthly-statement', async (c) => {
     },
     profit_loss: {
       net_sales: salesNet,
-      cogs,
-      product_gross_profit: productGrossProfit,
-      gross_margin_pct: grossMarginPct,
-      mfs_card_profit: mfsCardProfit,
-      total_gross_income: totalGrossIncome,
+      cogs: hideProfit ? 0 : cogs,
+      product_gross_profit: hideProfit ? 0 : productGrossProfit,
+      gross_margin_pct: hideProfit ? 0 : grossMarginPct,
+      mfs_card_profit: hideProfit ? 0 : mfsCardProfit,
+      total_gross_income: hideProfit ? 0 : totalGrossIncome,
       operating_expenses: totalOpex,
-      net_profit: netProfit,
-      net_margin_pct: netMarginPct,
+      net_profit: hideProfit ? 0 : netProfit,
+      net_margin_pct: hideProfit ? 0 : netMarginPct,
       expense_categories: expenseCategories,
     },
     liabilities_funding: {

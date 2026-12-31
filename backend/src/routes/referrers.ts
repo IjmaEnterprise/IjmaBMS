@@ -1,5 +1,5 @@
 import { Hono } from 'hono';
-import { authMiddleware, requirePerm } from '../middleware/auth';
+import { authMiddleware, requireAnyPerm, requirePerm } from '../middleware/auth';
 import { hasPerm } from '../lib/permissions';
 import { ensureReferrerTables, importAndLinkPastReferences } from '../lib/referrers';
 import { logAudit } from '../lib/audit';
@@ -9,8 +9,13 @@ const referrers = new Hono<{ Bindings: Env; Variables: AppVariables }>();
 referrers.use('*', authMiddleware);
 
 const MAX_PHOTO_CHARS = 350_000; // ~250 KB base64 safety cap
+const SAFE_DATA_IMG_RE = /^data:image\/(png|jpeg|jpg|webp|gif);base64,/i;
 
-referrers.get('/', async (c) => {
+function isSafePhotoData(val: string): boolean {
+  return !val || SAFE_DATA_IMG_RE.test(val);
+}
+
+referrers.get('/', requireAnyPerm('tab_khata_technicians', 'page_sales'), async (c) => {
   await ensureReferrerTables(c.env.DB);
   const user = c.get('user');
   const hideProfit = !hasPerm(user, 'view_profit');
@@ -152,7 +157,7 @@ referrers.get('/', async (c) => {
   });
 });
 
-referrers.get('/:id', async (c) => {
+referrers.get('/:id', requireAnyPerm('tab_khata_technicians', 'page_sales'), async (c) => {
   await ensureReferrerTables(c.env.DB);
   const id = Number(c.req.param('id'));
   const user = c.get('user');
@@ -259,6 +264,9 @@ referrers.post('/', requirePerm('tab_khata_technicians'), async (c) => {
   if (photoData.length > MAX_PHOTO_CHARS || idPhotoData.length > MAX_PHOTO_CHARS) {
     return c.json({ error: 'Photo is too large. Please pick a smaller image.' }, 400);
   }
+  if (!isSafePhotoData(photoData) || !isSafePhotoData(idPhotoData)) {
+    return c.json({ error: 'Only PNG, JPEG, WebP, or GIF images are allowed.' }, 400);
+  }
 
   const res = await c.env.DB.prepare(
     `INSERT INTO referrers (name, type, phone, address, id_type, id_number, photo_data, id_photo_data, note)
@@ -322,6 +330,9 @@ referrers.patch('/:id', requirePerm('tab_khata_technicians'), async (c) => {
   if (body.id_photo_data && body.id_photo_data.length > MAX_PHOTO_CHARS) {
     return c.json({ error: 'ID photo is too large.' }, 400);
   }
+  if ((body.photo_data && !isSafePhotoData(body.photo_data)) || (body.id_photo_data && !isSafePhotoData(body.id_photo_data))) {
+    return c.json({ error: 'Only PNG, JPEG, WebP, or GIF images are allowed.' }, 400);
+  }
 
   const updates: string[] = [];
   const binds: unknown[] = [];
@@ -357,7 +368,7 @@ referrers.patch('/:id', requirePerm('tab_khata_technicians'), async (c) => {
   return c.json({ ok: true });
 });
 
-referrers.delete('/:id', requirePerm('edit_delete_records'), async (c) => {
+referrers.delete('/:id', requirePerm('tab_khata_technicians'), requirePerm('edit_delete_records'), async (c) => {
   await ensureReferrerTables(c.env.DB);
   const id = Number(c.req.param('id'));
   const user = c.get('user');

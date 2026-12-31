@@ -543,6 +543,13 @@ export default function CustomersPage() {
     if (!ledgerParty) return;
     const w = window.open('', '_blank', 'width=820,height=700');
     if (!w) return;
+    const escHtml = (v: unknown) =>
+      String(v ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
     const dueLabel =
       ledgerParty.current_due < -0.01
         ? `Advance ৳ ${Math.abs(ledgerParty.current_due).toFixed(2)}`
@@ -550,26 +557,27 @@ export default function CustomersPage() {
     const memoRowsHtml = memos
       .map(
         (m) => `<tr>
-          <td>${m.date}</td>
-          <td><b>${m.memo_no}</b></td>
+          <td>${escHtml(m.date)}</td>
+          <td><b>${escHtml(m.memo_no)}</b></td>
           <td style="text-align:right">৳ ${Number(m.total_amount).toFixed(2)}</td>
           <td style="text-align:right">৳ ${Number(m.total_paid ?? m.paid_amount).toFixed(2)}</td>
           <td style="text-align:right"><b>৳ ${Number(m.bill_due ?? m.due_amount).toFixed(2)}</b></td>
-          <td style="text-align:right;text-transform:capitalize">${m.payment_status || ''}</td>
+          <td style="text-align:right;text-transform:capitalize">${escHtml(m.payment_status || '')}</td>
         </tr>`
       )
       .join('');
     const payRowsHtml = payments
       .map(
         (p) => `<tr>
-          <td>${p.paid_at}</td>
-          <td>${p.account_name || 'Cash'}</td>
-          <td>${p.note || p.memo_no || '—'}</td>
+          <td>${escHtml(p.paid_at)}</td>
+          <td>${escHtml(p.account_name || 'Cash')}</td>
+          <td>${escHtml(p.note || p.memo_no || '—')}</td>
           <td style="text-align:right"><b>৳ ${Number(p.amount).toFixed(2)}</b></td>
         </tr>`
       )
       .join('');
-    w.document.write(`<!doctype html><html><head><title>Khata Statement — ${ledgerParty.name}</title>
+    const metaText = [ledgerParty.shop, ledgerParty.phone, ledgerParty.address, ledgerParty.route].filter(Boolean).join(' · ') || '—';
+    w.document.write(`<!doctype html><html><head><meta charset="utf-8"><title>Khata Statement — ${escHtml(ledgerParty.name)}</title>
       <style>
         body{font-family:system-ui,-apple-system,sans-serif;padding:24px;color:#0f172a;font-size:12px}
         h2{margin:0 0 4px} .meta{color:#475569;margin-bottom:16px}
@@ -578,9 +586,9 @@ export default function CustomersPage() {
         th{background:#f8fafc;font-size:11px;text-transform:uppercase;color:#64748b}
         .badge{display:inline-block;padding:4px 10px;border-radius:6px;background:#eef2ff;color:#4338ca;font-weight:700}
       </style></head><body>
-      <h2>${ledgerParty.name} — ${tab === 'suppliers' ? 'Supplier' : 'Customer'} Khata Statement</h2>
-      <div class="meta">${[ledgerParty.shop, ledgerParty.phone, ledgerParty.address, ledgerParty.route].filter(Boolean).join(' · ') || '—'} · Printed ${new Date().toISOString().slice(0, 10)}</div>
-      <div style="margin-bottom:16px"><span class="badge">${dueLabel}</span></div>
+      <h2>${escHtml(ledgerParty.name)} — ${tab === 'suppliers' ? 'Supplier' : 'Customer'} Khata Statement</h2>
+      <div class="meta">${escHtml(metaText)} · Printed ${new Date().toISOString().slice(0, 10)}</div>
+      <div style="margin-bottom:16px"><span class="badge">${escHtml(dueLabel)}</span></div>
       <h3>Memos (${memos.length})</h3>
       <table><thead><tr><th>Date</th><th>Memo</th><th style="text-align:right">Bill</th><th style="text-align:right">Paid</th><th style="text-align:right">Due</th><th style="text-align:right">Status</th></tr></thead><tbody>${memoRowsHtml || '<tr><td colspan="6">No memos</td></tr>'}</tbody></table>
       <h3>Payments (${payments.length})</h3>

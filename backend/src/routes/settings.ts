@@ -27,12 +27,61 @@ settings.get('/', async (c) => {
   return c.json({ settings: map });
 });
 
+const SHOP_SETTING_KEYS = new Set([
+  'shop_name',
+  'shop_name_en',
+  'shop_name_bn',
+  'shop_tagline',
+  'shop_address',
+  'shop_phone',
+  'print_paper_size',
+  'print_header_note',
+  'print_footer_note',
+]);
+
+const PRICING_SETTING_KEYS = new Set([
+  'default_margin_pct',
+  'memo_series_prefix',
+  'memo_next_seq',
+  'cable_goj_per_coil',
+  'flexiload_comm_per_1000',
+  'card_comm_per_1000',
+  'mfs_comm_per_1000',
+  'prevent_negative_stock',
+]);
+
 settings.put('/', requireAnyPerm('tab_settings_shop', 'tab_settings_pricing'), async (c) => {
   const body = await c.req.json<Record<string, string>>();
   const user = c.get('user');
 
+  // Enforce strict per-tab key permissions (prevents shop-only users from altering margins or stock protection)
+  const canShop = hasPerm(user, 'tab_settings_shop');
+  const canPricing = hasPerm(user, 'tab_settings_pricing');
+  const canEditMargin = hasPerm(user, 'edit_price_margin');
+
+  const existingRes = await c.env.DB.prepare('SELECT key, value FROM settings').all<{ key: string; value: string }>();
+  const existingMap: Record<string, string> = {};
+  for (const r of existingRes.results) existingMap[r.key] = r.value;
+
+  const payload: Record<string, string> = {};
+  for (const [k, rawVal] of Object.entries(body)) {
+    const val = String(rawVal ?? '');
+    if (existingMap[k] === val) continue; // unchanged key
+    if (SHOP_SETTING_KEYS.has(k)) {
+      if (!canShop) return c.json({ error: `Forbidden: no permission to modify shop setting "${k}"` }, 403);
+      payload[k] = val;
+    } else if (PRICING_SETTING_KEYS.has(k)) {
+      if (!canPricing) return c.json({ error: `Forbidden: no permission to modify pricing/rule setting "${k}"` }, 403);
+      if (k === 'default_margin_pct' && !canEditMargin) {
+        return c.json({ error: 'Forbidden: you do not have permission to edit default margin %' }, 403);
+      }
+      payload[k] = val;
+    } else if (user.role === 'admin') {
+      payload[k] = val;
+    }
+  }
+
   // Keep portal-facing aliases in sync when shop profile fields are saved
-  const payload: Record<string, string> = { ...body };
   if (payload.shop_name_en !== undefined && payload.shop_name === undefined) {
     payload.shop_name = payload.shop_name_en;
   }
@@ -335,8 +384,12 @@ settings.post('/restore', requirePerm('tab_settings_controls'), async (c) => {
 
   const insertOrder = [...BACKUP_TABLES_INSERT_ORDER];
   const excludedRestore = new Set(['users', 'audit_log', 'audit_logs', 'd1_migrations']);
+  const { results: realTablesRes } = await c.env.DB.prepare(
+    "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_cf_%'"
+  ).all<{ name: string }>();
+  const validDbTables = new Set(realTablesRes.map((r) => r.name));
   for (const key of Object.keys(body.tables)) {
-    if (/^[a-zA-Z0-9_]+$/.test(key) && !excludedRestore.has(key) && !insertOrder.includes(key)) {
+    if (/^[a-zA-Z0-9_]+$/.test(key) && validDbTables.has(key) && !excludedRestore.has(key) && !insertOrder.includes(key)) {
       insertOrder.push(key);
     }
   }
